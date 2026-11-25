@@ -55,7 +55,7 @@ class DirectTransport:
                                                      for turn in history.turns)}
         raise RuntimeError('Prior accepted cid/rid/rcid not found in upstream history')
 
-    async def _send(self, messages):
+    async def _send(self, messages, *, offset=None):
         if self.lease is None:
             await self._open()
         client = self.lease.client
@@ -63,32 +63,55 @@ class DirectTransport:
         assert not files
         sent = full
         resume_cid = self.chat.cid if self.chat is not None else None
-        if self.mode == 'delta' and resume_cid:
+        if offset is None and self.mode == 'delta' and resume_cid:
             if messages[-1]['role'] == 'user':
-                boundary = len(messages) - 1
+                offset = len(messages) - 1
             elif messages[-1]['role'] == 'tool':
-                boundary = len(messages) - 1
-                while boundary and messages[boundary - 1]['role'] == 'tool':
-                    boundary -= 1
+                offset = len(messages) - 1
+                while offset and messages[offset - 1]['role'] == 'tool':
+                    offset -= 1
             else:
                 raise RuntimeError('Continuation requires a new user message or tool results')
-            sent, attachments = main.prepare_conversation([main.Message(**m) for m in messages[boundary:]])
+        if offset:
+            if not resume_cid or not 0 < offset < len(messages):
+                raise ValueError('A history suffix requires a live chat and a nonempty suffix')
+            sent, attachments = main.prepare_conversation([main.Message(**m) for m in messages[offset:]])
             assert not attachments and full.endswith(sent)
-        self.stats = {'full_prompt_bytes': len(full.encode()), 'sent_prompt_bytes': len(sent.encode()),
-                      'account_status_before': client.account_status.name,
-                      'metadata_before': metadata_summary(self.chat.metadata) if self.chat else [None] * 3}
-        with active_spec(self.spec):
-            if self.chat is not None:
-                response = await self.chat.send_message(sent, temporary=False, current_retry=0)
-            else:
-                response = await client.generate_content(sent, model=build_model_arg(self.spec),
-                                                         temporary=False, current_retry=0)
-        if len(self.tap.frames) != 1:
+        return await self._generate_prompt(sent, len(full.encode()))
+
+    async def _generate_prompt(self, sent, full_bytes):
+        client = self.lease.client
+        resume_cid = self.chat.cid if self.chat is not None else None
+        before = metadata_summary(self.chat.metadata) if self.chat else [None] * 3
+        self.stats.update(full_prompt_bytes=full_bytes, sent_prompt_bytes=len(sent.encode()),
+                          account_status_before=client.account_status.name, metadata_before=before)
+        start = len(self.tap.frames)
+
+        def verify_request(frame):
+            if (frame['feature'] != (self.spec.feature or None) or frame['model_hex'] != self.spec.hex_id
+                    or frame['temporary'] or frame['prompt_hash'] != fp(sent) or frame['metadata'] != before):
+                raise RuntimeError('Unexpected upstream request identity')
+
+        def before_request(frame):
+            if len(self.tap.frames) != start:
+                raise RuntimeError('Unexpected upstream resend')
+            verify_request(frame)
+
+        self.tap.request_observer = before_request
+        try:
+            with active_spec(self.spec):
+                if self.chat is not None:
+                    response = await self.chat.send_message(sent, temporary=False, current_retry=0)
+                else:
+                    response = await client.generate_content(sent, model=build_model_arg(self.spec),
+                                                              temporary=False, current_retry=0)
+        finally:
+            self.tap.request_observer = None
+        if len(self.tap.frames) != start + 1:
             raise RuntimeError('Unexpected number of upstream requests')
-        frame = self.tap.frames[0]
-        if (frame['upstream_http'] != 200 or frame['feature'] != (self.spec.feature or None)
-                or frame['model_hex'] != self.spec.hex_id or frame['temporary']
-                or frame['prompt_hash'] != fp(sent) or frame['metadata'] != self.stats['metadata_before']):
+        frame = self.tap.frames[start]
+        verify_request(frame)
+        if frame['upstream_http'] != 200:
             raise RuntimeError('Unexpected upstream request identity')
         metadata = response.metadata
         self.stats.update(account_status_after=client.account_status.name, metadata_after=metadata_summary(metadata))
@@ -100,12 +123,12 @@ class DirectTransport:
         return {'model': self.model, 'choices': [{'message': {'role': 'assistant', 'content': text},
                                                    'finish_reason': 'stop'}]}
 
-    def send(self, messages, timeout):
+    def send(self, messages, timeout, **options):
         self.stats = {}
         self.tap.frames.clear()
         start = time.monotonic()
         try:
-            data = self.runner.run(asyncio.wait_for(self._send(copy.deepcopy(messages)), timeout))
+            data = self.runner.run(asyncio.wait_for(self._send(copy.deepcopy(messages), **options), timeout))
             status = 200  # adapted success; actual upstream HTTP status is per wire frame
         except Exception as exc:
             status = 0

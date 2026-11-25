@@ -1,0 +1,78 @@
+{
+  "mode": "recorded_offline",
+  "baseline_tree": "a03b23acf26e131edab36edb56fe2837ecadbf7c",
+  "network_namespace_isolated": true,
+  "turns": 16,
+  "send_modes": {
+    "full": 2,
+    "suffix": 14
+  },
+  "executed_tools": {
+    "read_file": 4,
+    "run_command": 5,
+    "write_file": 5
+  },
+  "handoff": {
+    "turn": 6,
+    "session_event": "resumed",
+    "client_trimmed_messages": 3,
+    "anchor_messages": 2,
+    "sent_messages": 7,
+    "sent_roles": [
+      "tool",
+      "assistant",
+      "tool",
+      "assistant",
+      "tool",
+      "assistant",
+      "tool"
+    ],
+    "sent_prompt_bytes": 4184,
+    "full_prompt_bytes": 5884,
+    "session_cid": "dc18fa630b90"
+  },
+  "readme_preserved": true,
+  "verification": [
+    {
+      "turn": 11,
+      "project": {
+        "exit": 0,
+        "passed": 26,
+        "failed": 0
+      },
+      "oracle": {
+        "exit": 1,
+        "passed": 29,
+        "failed": 1
+      },
+      "diff_check_exit": 0
+    },
+    {
+      "turn": 16,
+      "project": {
+        "exit": 0,
+        "passed": 26,
+        "failed": 0
+      },
+      "oracle": {
+        "exit": 0,
+        "passed": 30,
+        "failed": 0
+      },
+      "diff_check_exit": 0
+    }
+  ],
+  "live_attempt": {
+    "status": "not_authenticated",
+    "step": "a_seed",
+    "account_status": "UNAUTHENTICATED",
+    "handoff_verified": false,
+    "authentication_recheck": {
+      "first_status_at": "2026-11-25T21:44:05+08:00",
+      "uses_explicit_experiment_cookie_only": true,
+      "generation_requests": 0,
+      "scoped_jar": {"account_status": "UNAUTHENTICATED", "access_token_present": false, "user_status_rpc": 1016},
+      "flattened_extra_cookies": {"account_status": "UNAUTHENTICATED", "access_token_present": false, "user_status_rpc": 1016}
+    }
+  }
+}

@@ -91,6 +91,20 @@ Task 被拒那次上游返回的就是 200，`error_code 1061` 藏在正文里�
 
 四个断言同时成立才算通过：`same_ids`、`wire_ok`、`independent_control`、`expected`。
 
+### 跨网关补齐缺失轮次
+
+客户端仍发标准 `model` 和 `messages`，无需 `session_id`。实验路由从新请求尾部逐条向前查找已确认的会话尾部，至少匹配两条连续消息；有重复就用更长的匹配消歧，不固定三条。客户端裁掉更早消息不影响续接；已保留的历史有冲突或两个断点无法区分时，停止而不是猜。命中后只补锚点之后的消息，包括中间轮次及已执行工具的结果。
+
+模型、工具配置和网关凭证不参与匹配。可信入口划定可访问的会话池，工具配置变化单独补发。原账号缺失、冷却或未登录时，优先查有权使用的其他断点。账号仍在池内但暂时不可用、又找不到备用断点时，保留原会话等待恢复。无断点或原账号已移除时，自动重放上限为 16 KiB。新会话的第一条消息不受此上限影响。
+
+SQLite 保存已确认的会话尾部、`[cid, rid, rcid]`、最后答复和在途请求。超时或 502 后，仅在原会话读回与请求正文、上一轮和完成状态都匹配的答复时推进；结果不明不重发。工具调用 ID 稳定，编码实验保存已执行结果，不重复执行。数据库含私有状态，不作为公开证据归档。
+
+终端与 JSONL 记录 `started`（新建）、`resumed`（续用）、`replaced`（已知旧会话换成新的）、`unconfirmed`（上游未确认）、`blocked`（未发生成请求）。`session_reason` 说明当前结果，`fallback_trigger` 标记为何走了备用断点或全量；`previous_cid`、`session_cid` 只含指纹。日志同时记录跳过和发送的消息数、实发和全量字节数，以及 Task 请求的 `feature=40`。
+
+- [早期直连证据](<evidence/task_gateway_catchup.jsonl>)：全是 Task，同一账号在 A、B 各开会话；回 A 复用原 `cid`，发 586 B 而不是 1,001 B，三个随机值全部答对。该证据沿用旧前缀方案，不验证倒查、换模型或进程重启。
+- [离线 SafeLedger 跨网关证据](<evidence/safeledger_catchup_offline.jsonl>)：重放既有模型答复，真实执行无网络沙箱工具。16 轮里 14 轮只补后缀；A 重启后用两个连续消息找回原进度，补七条；目标传输回归 39/39，独立验收 29/30 → 30/30。这里只验证客户端、断点和工具链路，不是新模型推理结果。
+- [新版直连鉴权](<evidence/safeledger_catchup_offline_verification.json#L65-L77>)：首轮报告 `UNAUTHENTICATED`。用原域名范围和扁平化两种 Cookie 方式，仅初始化连接，均得到同一状态且没有令牌。未完成换模型和重启后的真实 Task 续接验证。
+
 ## 7. 复现
 
 ```bash
@@ -119,6 +133,18 @@ VIBE_COOKIE_FILE=/path/to/cookies.txt VIBE_FEEDBACK=1 VIBE_TRANSPORT=delta \
   VIBE_RESUME_FROM=/tmp/out-gated VIBE_RESUME_LOG=/path/to/that-run.stderr \
   VIBE_OUT=/tmp/out-resumed .venv/bin/python experiments/vibe-ab/harness/run_hydrogen_vibe.py
 
+# 短直连探针：两个独立网关，重启 A 后裁剪历史、换入口凭证
+.venv/bin/python experiments/vibe-ab/harness/gateway_catchup_probe.py --out /tmp/task-gateway-catchup.jsonl
+
+# 本地回归：重放记录，工具和 oracle 真实运行，全程无网络
+VIBE_CATCHUP_OFFLINE=1 VIBE_TRANSPORT=catchup PROMPT_STYLE=client_bridge \
+  VIBE_OUT=/tmp/out-catchup-offline VIBE_MAX_TURNS=18 VIBE_WALL_LIMIT_S=120 \
+  unshare --net -- .venv/bin/python experiments/vibe-ab/harness/run_hydrogen_vibe.py
+
+# 实际跨网关编码：需可用的实验账号并能访问测试模型，直连 Gemini，不走 relay
+VIBE_TRANSPORT=catchup PROMPT_STYLE=client_bridge VIBE_OUT=/tmp/out-catchup-live \
+  VIBE_MAX_TURNS=40 VIBE_WALL_LIMIT_S=900 .venv/bin/python experiments/vibe-ab/harness/run_hydrogen_vibe.py
+
 # 独立验收（证据目录可用 VIBE_EVIDENCE_DIR 指到别处）
 VIBE_EVIDENCE_DIR=/tmp .venv/bin/python experiments/vibe-ab/harness/verify_run.py task_delta2
 ```
@@ -135,5 +161,5 @@ VIBE_EVIDENCE_DIR=/tmp .venv/bin/python experiments/vibe-ab/harness/verify_run.p
 - 样本量：每种传输只有 2 次，失败率不能当结论。
 - 单账号：并发、限流、额度竞争没测（本次消耗 2359 → 2082 credits）。
 - 验收反馈只跑了一轮修复（29/30 → 30/30）；修复循环的轮数上限、以及反复修不好时的退出策略没测。
-- 恢复靠 `VIBE_RESUME_LOG` 里的 `cid` 反查指纹，属于实验手法；生产应把 `[cid, rid, rcid]` 与工具结果一起持久化。
+- SQLite 续接只接入实验传输，不接线上 relay；多机器间如何分发检查点、会话失效与长时间并发尚未验证。
 - `artifacts/safeledger-23turn/` 是更早一次 23 轮产物，重验 30/30，但那次客户端误拒了 8 次工具调用且没有逐轮抓包，只能作参照。

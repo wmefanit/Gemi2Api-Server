@@ -10,13 +10,17 @@ if STYLE not in {'brief', 'structured', 'client_bridge', 'smoke'}:
 if STYLE == 'client_bridge':
     from gemini_tools import parse_tool_calls
 TRANSPORT = os.environ.get('VIBE_TRANSPORT', 'relay')
-if TRANSPORT not in {'relay', 'replay', 'delta'} or (TRANSPORT != 'relay' and STYLE != 'client_bridge'):
+if TRANSPORT not in {'relay', 'replay', 'delta', 'catchup'} or (TRANSPORT != 'relay' and STYLE != 'client_bridge'):
     raise SystemExit('unexpected prompt and transport combination')
 if MODEL not in {'gemini-4-hydrogen-task', 'gemini-4-hydrogen'} or (TRANSPORT == 'relay' and MODEL != 'gemini-4-hydrogen-task'):
     raise SystemExit('unexpected model and transport combination')
+CATCHUP = TRANSPORT == 'catchup'
+OFFLINE = os.environ.get('VIBE_CATCHUP_OFFLINE') == '1'
+if (CATCHUP and MODEL != 'gemini-4-hydrogen-task') or (OFFLINE and not CATCHUP):
+    raise SystemExit('unexpected cross-gateway trial configuration')
 OUT = pathlib.Path(os.environ['VIBE_OUT']).resolve()
 OUT.mkdir(mode=0o700, parents=False, exist_ok=False)
-if os.environ.get('VIBE_COOKIE_FILE'):
+if os.environ.get('VIBE_COOKIE_FILE') and not CATCHUP:
     import cookie_override
     cookie_override.install(os.environ['VIBE_COOKIE_FILE'])
 resume_from = os.environ.get('VIBE_RESUME_FROM')
@@ -196,7 +200,9 @@ if min(max_turns, wall_limit) < 1:
 meta = {'style': STYLE, 'model': MODEL, 'workspace': str(ROOT), 'baseline': BASELINE, 'tree': TREE,
         'readme_sha256': hashlib.sha256(files['README.md'].encode()).hexdigest(),
         'max_turns': max_turns, 'wall_limit_s': wall_limit, 'messages': messages,
-        'transport': TRANSPORT, 'uses_relay_bridge': uses_relay_bridge, 'tools': TOOLS if uses_relay_bridge else []}
+         'transport': TRANSPORT, 'uses_relay_bridge': uses_relay_bridge, 'tools': TOOLS if uses_relay_bridge else []}
+if CATCHUP:
+    meta.update(evidence_mode='recorded_offline' if OFFLINE else 'live', tools=TOOLS)
 if resume_setup:
     meta['resume_from'] = str(source)
 (OUT / 'setup.json').write_text(json.dumps(meta, indent=2), encoding='utf-8')
@@ -212,7 +218,14 @@ if os.environ.get('VIBE_PREFLIGHT_ONLY') == '1':
     raise SystemExit(0)
 start = time.monotonic()
 direct = None
-if TRANSPORT != 'relay':
+catchup = None
+if CATCHUP:
+    import atexit
+    from safeledger_catchup import CatchupRun
+
+    catchup = CatchupRun(OUT, os.environ.get('VIBE_COOKIE_FILE'), offline=OFFLINE)
+    atexit.register(catchup.close)
+elif TRANSPORT != 'relay':
     import atexit
     from session_transport import DirectTransport
     direct = DirectTransport(MODEL, TRANSPORT)
@@ -220,12 +233,12 @@ if TRANSPORT != 'relay':
 trace = []
 final_text = ''
 status = 'turn_limit'
-gate = os.environ.get('VIBE_FEEDBACK') == '1'
+gate = CATCHUP or os.environ.get('VIBE_FEEDBACK') == '1'
 feedback_count = 0
 last_report = None
 if gate:
-    if TRANSPORT != 'delta':
-        raise SystemExit('This verifier feedback trial requires delta transport')
+    if TRANSPORT not in {'delta', 'catchup'}:
+        raise SystemExit('This verifier feedback trial requires delta or catchup transport')
     os.environ['VIBE_EVIDENCE_DIR'] = str(OUT.parent)
     from verify_run import verify
 
@@ -288,13 +301,18 @@ for turn in range(turn_offset + 1, turn_offset + max_turns + 1):
     request_bytes = len(json.dumps(payload).encode())
     t0 = time.monotonic()
     upstream = {}
-    if direct is None:
+    if catchup:
+        http, data, upstream, enabled = catchup.run_turn(turn, messages, TOOLS, min(85, remaining))
+    elif direct is None:
         http, data = api('/v1/chat/completions', payload, timeout=min(210, remaining))
     else:
         http, data, upstream = direct.send(messages, timeout=min(110, remaining))
     latency = round(time.monotonic() - t0, 2)
     item = {'turn': turn, 'latency_s': latency, 'http': http, 'request_bytes': request_bytes,
-            'messages': len(messages), 'input_role': messages[-1]['role'], 'response': data, **upstream}
+             'messages': len(messages), 'input_role': messages[-1]['role'], 'response': data, **upstream}
+    if catchup:
+        item['evidence_mode'] = meta['evidence_mode']
+        item.pop('response')  # routing evidence contains counts, hashes and status, not conversation content
     if http != 200 or not isinstance(data, dict):
         status = 'transport_error'
     elif not data.get('choices'):
@@ -302,7 +320,7 @@ for turn in range(turn_offset + 1, turn_offset + max_turns + 1):
     else:
         choice = data['choices'][0]
         msg = choice.get('message') or {}
-        if STYLE == 'client_bridge':
+        if STYLE == 'client_bridge' and not catchup:
             parsed_text, parsed_calls = parse_tool_calls(msg.get('content') or '')
             msg = {**msg, 'content': parsed_text or None, 'tool_calls': parsed_calls}
         calls = msg.get('tool_calls') or []
@@ -317,10 +335,19 @@ for turn in range(turn_offset + 1, turn_offset + max_turns + 1):
             except (TypeError, ValueError) as exc:
                 args, result = {}, f'ERROR: malformed JSON arguments: {exc}'
             else:
-                result = execute(name, args)
+                if catchup:
+                    if name not in enabled:
+                        result = 'ERROR: tool is not enabled for the current request'
+                    else:
+                        result, executed = catchup.execute_once(upstream['session_cid'], call['id'], name, args, execute)
+                        item.setdefault('executed', []).append({'name': name, 'ran': executed,
+                                                               'result_sha256': hashlib.sha256(result.encode()).hexdigest()})
+                else:
+                    result = execute(name, args)
             messages.append({'role': 'tool', 'tool_call_id': call.get('id') or f't{turn}-{call_index}',
                              'name': name, 'content': result})
-            item.setdefault('executed', []).append({'name': name, 'arguments': args, 'result': result})
+            if not catchup:
+                item.setdefault('executed', []).append({'name': name, 'arguments': args, 'result': result})
         if not calls:
             final_text = msg.get('content') or ''
             if gate:
@@ -329,8 +356,10 @@ for turn in range(turn_offset + 1, turn_offset + max_turns + 1):
                 item['accepted'] = not failed
                 if failed:
                     feedback_count += 1
-                    item['feedback'] = feedback_message(failed)
-                    messages.append({'role': 'user', 'content': item['feedback']})
+                    feedback = feedback_message(failed)
+                    if not catchup:
+                        item['feedback'] = feedback
+                    messages.append({'role': 'user', 'content': feedback})
                 else:
                     status = 'accepted'
             else:
@@ -338,7 +367,14 @@ for turn in range(turn_offset + 1, turn_offset + max_turns + 1):
     with LOG.open('a', encoding='utf-8') as f:
         f.write(json.dumps(item, ensure_ascii=False) + '\n')
     trace.append(item)
-    print(f'TURN {turn} status={http} seconds={latency} calls={item.get("tool_calls", 0)} bytes={upstream.get("sent_prompt_bytes", request_bytes)}', flush=True)
+    session = ''
+    if catchup:
+        session = (f' gateway={upstream["gateway"]} session={upstream.get("session_event")} '
+                   f'reason={upstream.get("session_reason")} mode={upstream.get("send_mode")} '
+                   f'cid={upstream.get("previous_cid")}->{upstream.get("session_cid")}')
+        if upstream.get('fallback_trigger'):
+            session += f' fallback={upstream["fallback_trigger"]}'
+    print(f'TURN {turn} status={http} seconds={latency} calls={item.get("tool_calls", 0)} bytes={upstream.get("sent_prompt_bytes", request_bytes)}{session}', flush=True)
     if status != 'turn_limit':
         break
 
@@ -350,5 +386,10 @@ summary = {'status': status, 'elapsed_s': round(time.monotonic() - start, 2), 't
 if gate:
     summary['feedback_count'] = feedback_count
     summary['acceptance_passed'] = bool(last_report and not rejection(last_report))
+if catchup:
+    catchup.close()
+    summary.update(evidence_mode=meta['evidence_mode'], handoff_verified=catchup.handoff_verified)
 (OUT / 'summary.json').write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding='utf-8')
 print('END', f'{STYLE}/{TRANSPORT}', {k: v for k, v in summary.items() if k != 'final'}, flush=True)
+if catchup and not (summary['acceptance_passed'] and summary['handoff_verified']):
+    raise SystemExit(1)

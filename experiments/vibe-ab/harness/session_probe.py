@@ -40,6 +40,7 @@ class WireTap:
     def __init__(self, response_observer=None):
         self.frames = []
         self.response_observer = response_observer
+        self.request_observer = None
 
     @contextlib.contextmanager
     def installed(self, *, rewrite=True):
@@ -60,6 +61,8 @@ class WireTap:
                 frame = {'prompt_bytes': len(text.encode()), 'prompt_hash': fp(text),
                          'metadata': metadata_summary(inner[2]), 'feature': inner[49],
                          'model_hex': selection[4], 'model_mode': inner[79], 'temporary': bool(inner[45])}
+                if self.request_observer is not None:
+                    self.request_observer(frame)
                 self.frames.append(frame)
             async with post(session, method, url, *args, **kwargs) as response:
                 if frame is not None:

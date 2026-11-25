@@ -1,6 +1,8 @@
 import asyncio
 import json
 from contextlib import asynccontextmanager
+from copy import deepcopy
+from io import StringIO
 from types import SimpleNamespace
 
 import pytest
@@ -8,6 +10,8 @@ from curl_cffi.requests import AsyncSession
 from gemini_webapi import ChatSession
 
 import main
+from gateway_catchup import CatchupTransport
+from gateway_catchup_probe import record_step
 from gemini_models import MODEL_HEADER_KEY, build_model_arg
 from gemini_wire import active_spec, install
 from session_probe import WireTap, fp, metadata_summary
@@ -36,31 +40,46 @@ class StubClient:
         self.tap = tap
         self.spec = spec
         self.wire_feature = spec.feature
+        self.reply_text = 'stub'
         self.fork = fork
+
+    def start_chat(self, **kwargs):
+        return ChatSession(self, **kwargs)
 
     async def generate_content(self, prompt, chat=None, **kwargs):
         before = list(chat.metadata[:3]) if chat else None
         self.calls.append((prompt, before, kwargs))
-        self.tap.frames[:] = [{'upstream_http': 200, 'feature': self.wire_feature,
-                               'model_hex': self.spec.hex_id, 'temporary': kwargs['temporary'],
-                               'prompt_hash': fp(prompt), 'metadata': metadata_summary(before)}]
+        self.tap.frames.append({'upstream_http': 200, 'feature': self.wire_feature,
+                                'model_hex': self.spec.hex_id, 'temporary': kwargs['temporary'],
+                                'prompt_hash': fp(prompt), 'metadata': metadata_summary(before)})
         n = len(self.calls)
-        cid = f'new-{n}' if chat is None or self.fork else 'kept'
+        if chat is not None and not self.fork:
+            cid = chat.cid or ('kept' if n == 1 else f'fresh-{n}')
+        else:
+            cid = f'new-{n}'
         metadata = [cid, f'R{n}', f'RC{n}']
         if chat is not None:
             chat.metadata = metadata
-        return SimpleNamespace(text='stub', metadata=metadata)
+        return SimpleNamespace(text=self.reply_text, metadata=metadata)
 
 
-def stub_transport(mode, fork=False):
-    tr = object.__new__(DirectTransport)
+def stub_transport(mode, fork=False, transport_class=DirectTransport):
+    tr = object.__new__(transport_class)
     tr.mode, tr.model = mode, MODEL
+    tr.stats = {}
     tr.spec = main.resolve_model_spec(MODEL)
     tr.tap = WireTap()
     client = StubClient(tr.tap, tr.spec, fork)
     tr.lease = SimpleNamespace(client=client)
-    tr.chat = ChatSession(client, model=build_model_arg(tr.spec)) if mode == 'delta' else None
+    tr.chat = client.start_chat(model=build_model_arg(tr.spec)) if mode == 'delta' else None
     return tr, client
+
+
+def stub_catchup():
+    transport, client = stub_transport('delta', transport_class=CatchupTransport)
+    transport.checkpoint = None
+    transport.uncertain = False
+    return transport, client
 
 
 def test_first_prompt_identical_then_only_tool_batch_on_delta():
@@ -116,6 +135,119 @@ def test_delta_rejects_changed_cid():
 
     with pytest.raises(RuntimeError, match='conversation changed'):
         asyncio.run(exercise())
+
+
+def test_catchup_imports_both_missing_turns_then_sends_only_the_next_user_message():
+    transport, client = stub_catchup()
+    gap = [
+        {'role': 'user', 'content': 'A note sent to gateway B'},
+        {'role': 'assistant', 'content': 'B recorded the note'},
+        {'role': 'user', 'content': 'B should inspect the workspace'},
+        *NEXT[len(START):],
+        {'role': 'assistant', 'content': 'B saw the read and test results'},
+        {'role': 'user', 'content': 'A should continue from the test results'},
+    ]
+    next_user = {'role': 'user', 'content': 'Confirm the next step'}
+
+    async def exercise():
+        seed = await transport._send(START)
+        assert transport.stats['session_event'] == 'started'
+        assert transport.stats['session_reason'] == 'cold_start'
+        assert transport.stats['previous_cid'] is None and transport.stats['session_cid'] == fp('kept')
+        messages = [*START, seed['choices'][0]['message'], *gap]
+        resumed = await transport._send(messages)
+        assert transport.stats['session_event'] == 'resumed'
+        assert transport.stats['session_reason'] == 'checkpoint_match'
+        assert transport.stats['previous_cid'] == transport.stats['session_cid'] == fp('kept')
+        assert transport.stats['skipped_messages'] == len(START) + 1
+        assert transport.stats['sent_roles'] == [message['role'] for message in gap]
+        assert transport.stats['sent_prompt_bytes'] < transport.stats['full_prompt_bytes']
+        await transport._send([*messages, resumed['choices'][0]['message'], next_user])
+
+    asyncio.run(exercise())
+    expected, _ = main.prepare_conversation([main.Message(**message) for message in gap])
+    assert client.calls[1][:2] == (expected, ['kept', 'R1', 'RC1'])
+    assert 'A baseline task' not in client.calls[1][0]
+    assert '```tool_call' in client.calls[1][0] and 'actual traceback' in client.calls[1][0]
+    expected, _ = main.prepare_conversation([main.Message(**next_user)])
+    assert client.calls[2][:2] == (expected, ['kept', 'R2', 'RC2'])
+
+
+def test_catchup_returns_tool_call_and_continues_with_only_its_result():
+    transport, client = stub_catchup()
+    client.reply_text = '```tool_call\n{"name":"read_file","arguments":{"path":"README.md"}}\n```'
+
+    async def exercise():
+        seed = await transport._send(START)
+        choice, = seed['choices']
+        assert choice['finish_reason'] == 'tool_calls'
+        call, = choice['message']['tool_calls']
+        tool = {'role': 'tool', 'name': 'read_file', 'tool_call_id': call['id'], 'content': 'real output'}
+        client.reply_text = 'ACK'
+        await transport._send([*START, choice['message'], tool])
+        assert transport.stats['sent_roles'] == ['tool']
+        expected, _ = main.prepare_conversation([main.Message(**tool)])
+        assert client.calls[1][:2] == (expected, ['kept', 'R1', 'RC1'])
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(('mismatch', 'reason'), [
+    ('edited_prefix', 'prefix_mismatch'),
+    ('no_new_messages', 'insufficient_history'),
+    ('different_reply_id', 'metadata_mismatch'),
+    ('no_checkpoint', 'checkpoint_missing'),
+])
+def test_catchup_falls_back_to_a_fresh_chat_if_checkpoint_does_not_match(mismatch, reason, capsys):
+    transport, client = stub_catchup()
+
+    async def exercise():
+        seed = await transport._send(START)
+        messages = [*deepcopy(START), seed['choices'][0]['message'], {'role': 'user', 'content': 'Continue'}]
+        if mismatch == 'edited_prefix':
+            messages[0]['content'] = 'Edited instruction'
+        elif mismatch == 'no_new_messages':
+            messages = deepcopy(START)
+        elif mismatch == 'different_reply_id':
+            transport.chat.rid = 'different-rid'
+        else:
+            transport.checkpoint = None
+        await transport._send(messages)
+        expected, _ = main.prepare_conversation([main.Message(**message) for message in messages])
+        prompt, before, _ = client.calls[-1]
+        assert prompt == expected and metadata_summary(before) == [None, None, None]
+        assert transport.stats['send_mode'] == 'full' and transport.stats['skipped_messages'] == 0
+        assert transport.chat.cid == 'fresh-2'
+
+    asyncio.run(exercise())
+    log = StringIO()
+    record_step(log, 'fallback', status=200, **transport.stats)
+    row = json.loads(log.getvalue())
+    assert row['session_event'] == 'replaced' and row['session_reason'] == reason
+    assert row['previous_cid'] == fp('kept') and row['session_cid'] == fp('fresh-2')
+    assert capsys.readouterr().out == (
+        f'fallback 200 session=replaced reason={reason} cid={fp("kept")}->{fp("fresh-2")}\n'
+    )
+
+
+def test_catchup_does_not_advance_or_resend_after_an_unverified_reply():
+    transport, client = stub_catchup()
+
+    async def exercise():
+        seed = await transport._send(START)
+        checkpoint = transport.checkpoint
+        messages = [*START, seed['choices'][0]['message'], {'role': 'user', 'content': 'Continue'}]
+        client.wire_feature = None
+        with pytest.raises(RuntimeError, match='Unexpected upstream request identity'):
+            await transport._send(messages)
+        assert transport.checkpoint == checkpoint
+        assert transport.stats['session_event'] == 'unconfirmed'
+        assert transport.stats['previous_cid'] == fp('kept') and transport.stats['session_cid'] is None
+        with pytest.raises(RuntimeError, match='needs reconciliation'):
+            await transport._send(messages)
+        assert len(client.calls) == 2
+
+    asyncio.run(exercise())
 
 
 def wire_input():
