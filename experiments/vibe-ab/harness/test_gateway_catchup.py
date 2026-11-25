@@ -9,6 +9,7 @@ import pytest
 from gemini_webapi import ChatSession
 
 import gateway_catchup
+import task_catchup
 import task_readback
 from cookie_pool import CookiePoolUnavailable
 from gateway_catchup import MODEL, RoutedCatchupTransport
@@ -330,7 +331,7 @@ def test_502_readback_then_receipt_does_not_generate_twice(transports, monkeypat
         assert prompt_digest == digest(pool.calls[-1][0])
         return [previous[0], 'r-readback', 'rc-readback'], text
 
-    monkeypatch.setattr(gateway_catchup, 'completed_turn', readback)
+    monkeypatch.setattr(task_catchup, 'completed_turn', readback)
     recovered, stats = accepted(a, messages)
     assert stats['wire'][0]['upstream_http'] == 502
     assert stats['session_reason'] == 'reconciled' and stats['session_cid'] == seed['session_cid']
@@ -351,7 +352,7 @@ def test_unconfirmed_request_blocks_equivalent_resume_after_worker_restart(trans
     async def no_readback(*args):
         return None
 
-    monkeypatch.setattr(gateway_catchup, 'completed_turn', no_readback)
+    monkeypatch.setattr(task_catchup, 'completed_turn', no_readback)
     status, _, stats = send(a, messages)
     assert status == 0 and stats['session_event'] == 'unconfirmed'
     a, pool = transports()

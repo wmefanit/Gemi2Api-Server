@@ -161,5 +161,6 @@ VIBE_EVIDENCE_DIR=/tmp .venv/bin/python experiments/vibe-ab/harness/verify_run.p
 - 样本量：每种传输只有 2 次，失败率不能当结论。
 - 单账号：并发、限流、额度竞争没测（本次消耗 2359 → 2082 credits）。
 - 验收反馈只跑了一轮修复（29/30 → 30/30）；修复循环的轮数上限、以及反复修不好时的退出策略没测。
-- SQLite 续接只接入实验传输，不接线上 relay；多机器间如何分发检查点、会话失效与长时间并发尚未验证。
+- 实验服务通过 `TASK_CATCHUP_DB=/绝对路径/会话.sqlite` 启用 `/v1/chat/completions` 续接，需设置 `API_KEY`。多进程共用 SQLite 文件和 API 信任域；多机器之间如何分发检查点、会话失效与长时间并发尚未验证。
+- 短历史换新会话时记录 `gemini_catchup event=fallback_new_session`、原因和请求 ID。超过 16 KiB 且找不到断点的历史会返回 `409`。流式请求在断点确认后输出 SSE。
 - `artifacts/safeledger-23turn/` 是更早一次 23 轮产物，重验 30/30，但那次客户端误拒了 8 次工具调用且没有逐轮抓包，只能作参照。

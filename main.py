@@ -15,6 +15,7 @@ import uuid
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 from urllib.parse import quote, urlparse
@@ -67,10 +68,12 @@ from gemini_tools import (
 )
 from gemini_wire import active_spec as active_model_spec
 from gemini_wire import install as install_wire_shim
+from gemini_wire import observe_generation
 from gemini_wire import pop_spec as gemini_wire_pop_spec
 from gemini_wire import push_spec as gemini_wire_push_spec
 from request_cache import RequestRegistry
 from request_cache import fingerprint as request_fingerprint
+from task_catchup import MAX_REPLAY_BYTES, MODELS as CATCHUP_MODELS, CatchupRequest
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
@@ -134,6 +137,9 @@ async def _init_gemini_client_background():
 @asynccontextmanager
 async def lifespan(app: FastAPI):
 	"""Start Gemini client init in background; do not block FastAPI startup."""
+	if TASK_CATCHUP_DB and API_KEY:
+		get_task_session_store(TASK_CATCHUP_DB)
+		logger.info("gemini_catchup enabled route=/v1/chat/completions max_replay_bytes=%d", MAX_REPLAY_BYTES)
 	init_task = asyncio.create_task(_init_gemini_client_background())
 	try:
 		yield
@@ -238,6 +244,7 @@ SECURE_1PSID = os.environ.get("SECURE_1PSID", "")
 SECURE_1PSIDTS = os.environ.get("SECURE_1PSIDTS", "")
 GEMINI_PROXY = (os.environ.get("GEMINI_PROXY") or "").strip() or None
 API_KEY = os.environ.get("API_KEY", "")
+TASK_CATCHUP_DB = os.environ.get("TASK_CATCHUP_DB", "").strip()
 ENABLE_THINKING = os.environ.get("ENABLE_THINKING", "false").lower() == "true"
 TEMPORARY_CHAT = os.environ.get("TEMPORARY_CHAT", "false").lower() == "true"
 DISABLE_BUILTIN_MODELS = os.environ.get("DISABLE_BUILTIN_MODELS", "false").lower() == "true"
@@ -1073,6 +1080,7 @@ async def get_gemini_pool() -> CookiePool:
 
 		gemini_pool = CookiePool(
 			entries,
+			client_factory=CatchupGeminiClient if TASK_CATCHUP_DB and API_KEY else None,
 			install_shim=install_wire_shim,
 			validator=validate_gemini_client_session if COOKIE_VALIDATE_ON_INIT else None,
 			psidts_cache=load_cached_1psidts,
@@ -1257,6 +1265,179 @@ def extract_image_markdown(response, base_url: str) -> str:
 	return result
 
 
+@lru_cache(maxsize=1)
+def get_task_session_store(path: str):
+	from task_session_store import TaskSessionStore
+
+	return TaskSessionStore(path)
+
+
+def use_chat_catchup(request: ChatCompletionRequest, spec: ModelSpec, api_key: str) -> bool:
+	if not TASK_CATCHUP_DB or not api_key or TEMPORARY_CHAT or GEM_ID:
+		return False
+	if spec.feature != FEATURE_TASK and not any(
+		(spec.hex_id, spec.mode) == (item.hex_id, item.mode) for item in CATCHUP_MODELS.values()
+	):
+		return False
+	if any(
+		isinstance(message.content, list) and any(
+			item.type not in {"text", "input_text", "output_text"} or item.text is None for item in message.content
+		) for message in request.messages
+	):
+		logger.info("gemini_catchup bypass reason=non_text_content request_id=%r", REQUEST_ID.get())
+		return False
+	return True
+
+
+class CatchupGeminiClient(GeminiClient):
+	async def init(self, *args, **kwargs):
+		result = await super().init(*args, **kwargs)
+		# SDK 活动心跳重连时会换 HTTP session。新连接仍须经过发包校验。
+		if not install_wire_shim(self):
+			raise RuntimeError("Gemini request verification unavailable")
+		return result
+
+
+class ChatCatchupRequest(CatchupRequest):
+	"""让 HTTP 入口使用同一续接路由，并在发包前核对会话与单次发送约束。"""
+
+	def __init__(self, store, base_url):
+		self.store = store
+		self.base_url = base_url
+		self.max_replay_bytes = MAX_REPLAY_BYTES
+		self.stats = {}
+		self.pool = self.lease = self.chat = None
+		self.wire_count = 0
+		self.output = None
+
+	async def _pool(self):
+		if self.pool is None:
+			self.pool = await get_gemini_pool()
+		return self.pool
+
+	def _wire_count(self):
+		return self.wire_count
+
+	@staticmethod
+	def _configuration(transcript, offset, previous, tools, choice):
+		configuration, overlay = CatchupRequest._configuration(transcript, offset, previous, tools, choice)
+		if configuration['tools'] != previous.get('tools'):
+			instruction, _ = build_tools_instruction(tools, choice)
+			if instruction:
+				overlay.append(f"System: {instruction}")
+		return configuration, overlay
+
+	def _reply_options(self, tools, choice):
+		return {"tool_calls": bool(build_tools_instruction(tools, choice)[0]), "task": self.spec.feature == FEATURE_TASK}
+
+	def _reply_parts(self, text, pending, metadata):
+		options = pending['reply_options']
+		if options['task'] and text:
+			text = render_task_file_links(text, metadata[0])
+		text, calls = parse_tool_calls(text) if options['tool_calls'] else (text, [])
+		if self.output is not None and list(self.output.metadata[:3]) == metadata:
+			thoughts = getattr(self.output, "thoughts", None)
+			if ENABLE_THINKING and thoughts:
+				text = f"<think>\n{thoughts}\n</think>\n\n{text}"
+			text += extract_image_markdown(self.output, self.base_url)
+		return postprocess_text(text), calls
+
+	async def _generate_prompt(self, sent, full_bytes):
+		client = self.lease.client
+		if self.spec.feature:
+			await ensure_task_ready(client)
+		# 池里的 CatchupGeminiClient 自带重连钩子。关闭的连接留给 SDK 初始化。
+		if not isinstance(client, CatchupGeminiClient) and not install_wire_shim(client):
+			raise RuntimeError("Gemini request verification unavailable")
+		before = list(self.chat.metadata[:3])
+		start = self.wire_count
+
+		def verify(kwargs):
+			inner = json.loads(json.loads(kwargs['data']['f.req'])[1])
+			selection = json.loads(kwargs['headers'][MODEL_HEADER_KEY])
+			if (self.wire_count != start or inner[0][0] != sent or list(inner[2][:3]) != before
+				or inner[45] or (self.spec.feature and inner[49] != self.spec.feature)
+				or selection[4] != self.spec.hex_id or client.account_status.name == "UNAUTHENTICATED"):
+				raise RuntimeError("Unexpected upstream generation request")
+			self.wire_count += 1
+			if self.stats.get('fallback_trigger') and self.stats['send_mode'] == 'full':
+				logger.warning(
+					"gemini_catchup event=fallback_new_session request_id=%r reason=%s previous_cid=%s sent_messages=%d",
+					REQUEST_ID.get(), self.stats['fallback_trigger'], self.stats['previous_cid'], self.stats['sent_messages'],
+				)
+
+		try:
+			with active_model_spec(self.spec), observe_generation(verify):
+				self.output = await self.chat.send_message(sent, temporary=False, current_retry=0)
+		except Exception as error:
+			if self.wire_count != start:
+				self.lease.fail(error)
+			raise
+		if self.wire_count != start + 1:
+			raise RuntimeError("Unverified upstream generation request")
+		self.lease.succeed()
+		self.stats['prompt_tokens'] = len(sent.split())
+		return {'choices': [{'message': {'content': self.output.text or ''}}]}
+
+
+async def create_catchup_completion(request, spec, api_key, completion_id, created_time, base_url):
+	worker = ChatCatchupRequest(get_task_session_store(TASK_CATCHUP_DB), base_url)
+	# 一个 API key 对应一个信任域。请求体内的 user 与会话 id 不参与授权。
+	scope = hmac.new(api_key.encode(), b"gemi2api/task-catchup/v1", hashlib.sha256).hexdigest()
+	try:
+		result = await worker._send(
+			[message.model_dump(mode="json", exclude_none=True) for message in request.messages],
+			pool_scope=scope, model=request.model, spec=spec, tools=request.tools, tool_choice=request.tool_choice,
+			requires_history=bool((request.model_extra or {}).get('previous_response_id')),
+			generation_timeout=max(75, COOKIE_STALL_TIMEOUT + 10),
+		)
+	except Exception as error:
+		reason = worker.stats.get('session_reason', 'request_rejected')
+		if reason in {'store_busy', 'account_unavailable', 'original_account_unavailable', 'upstream_unauthenticated'}:
+			status = 503
+		elif reason in {'invalid_request', 'missing_tool_context'}:
+			status = 400
+		elif reason in {'missing_history', 'ambiguous_anchor', 'history_conflict', 'replay_limit',
+						'ambiguous_pending', 'prior_request_unconfirmed', 'reconciled_but_history_diverged'}:
+			status = 409
+		else:
+			status = 502
+		headers = {"Retry-After": "1"} if reason == 'store_busy' else None
+		raise HTTPException(status_code=status, detail={"code": reason}, headers=headers) from error
+	finally:
+		stats = worker.stats
+		logger.info(
+			"gemini_catchup request_id=%r event=%s reason=%s send_mode=%s anchor=%d sent=%d previous_cid=%s cid=%s",
+			REQUEST_ID.get(), stats.get('session_event'), stats.get('session_reason'), stats.get('send_mode'),
+			stats.get('anchor_messages', 0), stats.get('sent_messages', 0), stats.get('previous_cid'), stats.get('session_cid'),
+		)
+	choice = result['choices'][0]
+	message = choice['message']
+	reply_tokens = len((message.get('content') or '').split())
+	prompt_tokens = worker.stats.get('prompt_tokens', 0)
+	response = {"id": completion_id, "created": created_time, "model": request.model}
+	if request.stream:
+		async def stream_reply():
+			def chunk(delta, finish=None):
+				payload = {**response, "object": "chat.completion.chunk", "choices": [
+					{"index": 0, "delta": delta, "finish_reason": finish},
+				]}
+				return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+			yield chunk({"role": "assistant"})
+			if message.get('content'):
+				yield chunk({"content": message['content']})
+			if message.get('tool_calls'):
+				yield chunk({"tool_calls": tool_calls_for_stream(message['tool_calls'])})
+			yield chunk({}, choice['finish_reason'])
+			yield "data: [DONE]\n\n"
+
+		return StreamingResponse(stream_reply(), media_type="text/event-stream", headers={"X-Accel-Buffering": "no"})
+	return {**response, "object": "chat.completion", "choices": [{"index": 0, **choice}], "usage": {
+		"prompt_tokens": prompt_tokens, "completion_tokens": reply_tokens, "total_tokens": prompt_tokens + reply_tokens,
+	}}
+
+
 @app.post("/v1/chat/completions")
 async def create_chat_completion(
 	request: ChatCompletionRequest,
@@ -1270,23 +1451,6 @@ async def create_chat_completion(
 	"""
 	try:
 		# 多 Cookie 轮询：账号按请求从池里借，不再全局共用一份
-
-		# 转换消息为对话格式（启用 Gem 时跳过 system 消息）
-		conversation, temp_files = prepare_conversation(
-			request.messages,
-			skip_system=bool(GEM_ID),
-			tools=request.tools,
-			tool_choice=request.tool_choice,
-		)
-		tools_active = bool(build_tools_instruction(request.tools, request.tool_choice)[0])
-		logger.info(
-			"Chat completion request: stream=%s requested_model=%s messages=%s temp_files=%s tools=%s",
-			request.stream,
-			request.model,
-			len(request.messages),
-			len(temp_files),
-			len(request.tools or []) if tools_active else 0,
-		)
 		if getattr(request, "model_extra", None):
 			logger.info("Request extra keys: %s", {key: type(value).__name__ for key, value in request.model_extra.items()})
 
@@ -1319,6 +1483,18 @@ async def create_chat_completion(
 		completion_id = f"chatcmpl-{uuid.uuid4()}"
 		created_time = int(time.time())
 		base_url = PUBLIC_BASE_URL or str(raw_request.base_url).rstrip("/")
+		if use_chat_catchup(request, model_spec, api_key):
+			return await create_catchup_completion(request, model_spec, api_key, completion_id, created_time, base_url)
+
+		# 只有普通 relay 路径需要先拼装完整会话。
+		conversation, temp_files = prepare_conversation(
+			request.messages, skip_system=bool(GEM_ID), tools=request.tools, tool_choice=request.tool_choice,
+		)
+		tools_active = bool(build_tools_instruction(request.tools, request.tool_choice)[0])
+		logger.info(
+			"Chat completion request: stream=%s requested_model=%s messages=%s temp_files=%s tools=%s",
+			request.stream, request.model, len(request.messages), len(temp_files), len(request.tools or []) if tools_active else 0,
+		)
 
 		# Prepare generate_content arguments
 		# 模型以 dict 形式交给 gemini_webapi：hex / 档位写进模型头，

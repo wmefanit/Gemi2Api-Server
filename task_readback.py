@@ -1,4 +1,4 @@
-"""Conservative readback of an interrupted generation in the experiment only."""
+"""核对中断的 Task 生成是否在原会话完成。"""
 import json
 
 from gemini_webapi.constants import GRPC

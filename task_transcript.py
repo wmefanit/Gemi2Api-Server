@@ -1,4 +1,4 @@
-"""Build model- and tool-independent, ordered dialogue anchors for Task sessions."""
+"""为 Task 续接构造与模型和工具配置无关的有序消息锚点。"""
 import hashlib
 import json
 from collections import defaultdict

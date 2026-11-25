@@ -443,6 +443,7 @@ class CookiePool:
 		self,
 		entries: Sequence[CookieEntry],
 		*,
+		client_factory: Optional[Callable[..., GeminiClient]] = None,
 		install_shim: Optional[Callable[[GeminiClient], Any]] = None,
 		validator: Optional[Callable[[GeminiClient, str], Any]] = None,
 		psidts_cache: Optional[Callable[[str], str]] = None,
@@ -457,6 +458,7 @@ class CookiePool:
 		degrade_after: int = 3,
 	):
 		self.slots: List[ClientSlot] = [ClientSlot(entry, index) for index, entry in enumerate(entries)]
+		self.client_factory = client_factory
 		self.install_shim = install_shim
 		self.validator = validator
 		self.psidts_cache = psidts_cache
@@ -590,7 +592,7 @@ class CookiePool:
 				client = None
 				try:
 					logger.info("初始化账号 %s（%s 1PSIDTS）", slot.entry.name, source)
-					client = GeminiClient(slot.entry.psid, psidts, proxy=self.proxy)
+					client = (self.client_factory or GeminiClient)(slot.entry.psid, psidts, proxy=self.proxy)
 					if self.extra_cookies:
 						# 整段 Cookie 里的 OSID / __Secure-OSID / SID 等：多账号会话靠它们选中登录态
 						client.cookies = self.extra_cookies

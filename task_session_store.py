@@ -1,4 +1,4 @@
-"""Private SQLite index for confirmed Task conversation checkpoints."""
+"""Task 会话断点的私有 SQLite 存储。"""
 import fcntl
 import json
 import os

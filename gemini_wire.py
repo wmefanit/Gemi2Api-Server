@@ -29,6 +29,7 @@ logger = logging.getLogger(__name__)
 
 #: 当前请求要用的模型规格（每请求一份，asyncio 下用 ContextVar 隔离）
 _active_spec: contextvars.ContextVar[Optional[ModelSpec]] = contextvars.ContextVar("gemini_active_spec", default=None)
+_generation_observer = contextvars.ContextVar("gemini_generation_observer", default=None)
 
 #: 需要补槽位时数组要够长（Go 版固定发 99 槽）
 _WIRE_MIN_SLOTS = 99
@@ -42,6 +43,16 @@ def active_spec(spec: Optional[ModelSpec]):
 		yield spec
 	finally:
 		_active_spec.reset(token)
+
+
+@contextlib.contextmanager
+def observe_generation(observer):
+	"""检查当前请求改写后的生成包。检查抛错时，禁止把该包发给上游。"""
+	token = _generation_observer.set(observer)
+	try:
+		yield
+	finally:
+		_generation_observer.reset(token)
 
 
 def push_spec(spec: Optional[ModelSpec]):
@@ -77,10 +88,15 @@ def install(client) -> bool:
 
 	def stream(method, url, *args, **kwargs):
 		if "StreamGenerate" in str(url):
+			observer = _generation_observer.get()
 			try:
 				_rewrite_request(kwargs)
 			except Exception:
+				if observer is not None:
+					raise
 				logger.exception("Gemini wire: 改写 StreamGenerate 请求失败，按原样发送")
+			if observer is not None:
+				observer(kwargs)
 		return original_stream(method, url, *args, **kwargs)
 
 	try:
