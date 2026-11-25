@@ -72,7 +72,9 @@ class DirectTransport:
             data = self.runner.run(asyncio.wait_for(self._send(copy.deepcopy(messages)), timeout))
             status = 200  # adapted success; actual upstream HTTP status is per wire frame
         except Exception as exc:
-            status, data = 0, type(exc).__name__
+            status = 0
+            detail = ' '.join(str(exc).split())[:300]
+            data = f'{type(exc).__name__}: {detail}' if detail else type(exc).__name__
         self.stats.update(wire=list(self.tap.frames), duration_s=round(time.monotonic() - start, 2))
         return status, data, self.stats
 

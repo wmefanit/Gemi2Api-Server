@@ -16,6 +16,9 @@ if MODEL not in {'gemini-4-hydrogen-task', 'gemini-4-hydrogen'} or (TRANSPORT ==
     raise SystemExit('unexpected model and transport combination')
 OUT = pathlib.Path(os.environ['VIBE_OUT']).resolve()
 OUT.mkdir(mode=0o700, parents=False, exist_ok=False)
+if os.environ.get('VIBE_COOKIE_FILE'):
+    import cookie_override
+    cookie_override.install(os.environ['VIBE_COOKIE_FILE'])
 ROOT = pathlib.Path(tempfile.mkdtemp(prefix='hydrogen-vibe-ab-')).resolve()
 (ROOT / 'src' / 'safeledger').mkdir(parents=True)
 (ROOT / 'tests').mkdir()

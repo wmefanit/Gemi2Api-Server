@@ -1,11 +1,13 @@
 """Re-run actual tests and an independent read-only contract suite outside the agent."""
 import hashlib
 import json
+import os
 import pathlib
 import subprocess
 import sys
 
-BASE = pathlib.Path(__file__).resolve().parent
+BASE = pathlib.Path(__file__).resolve().parent          # oracle + sandbox helper live here
+EVID = pathlib.Path(os.environ.get('VIBE_EVIDENCE_DIR') or BASE)  # where the case directories are
 PY = '/mnt/data/app/miniconda3'
 
 
@@ -24,7 +26,7 @@ def run(repo, cmd):
 
 
 def verify(name):
-    root = BASE/name
+    root = EVID/name
     setup = json.loads((root/'setup.json').read_text())
     repo = pathlib.Path(setup['workspace']).resolve()
     if repo.parent != pathlib.Path('/tmp') or not repo.name.startswith('hydrogen-vibe-ab-'):

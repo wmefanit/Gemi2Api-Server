@@ -1,0 +1,26 @@
+{
+  "case": "task_replay",
+  "readme_preserved": true,
+  "results": {
+    "status": {
+      "exit": 0,
+      "output": " M src/safeledger/__init__.py\n M src/safeledger/ledger.py\n M tests/test_ledger.py\n"
+    },
+    "diff_check": {
+      "exit": 0,
+      "output": ""
+    },
+    "diff_stat": {
+      "exit": 0,
+      "output": " src/safeledger/__init__.py |   4 +-\n src/safeledger/ledger.py   | 116 +++++++++++++++++++++++++++++++++++++--------\n tests/test_ledger.py       | 106 ++++++++++++++++++++++++++++++++++++++++-\n 3 files changed, 202 insertions(+), 24 deletions(-)\n"
+    },
+    "project_tests": {
+      "exit": 0,
+      "output": ".........                                                                [100%]\n9 passed in 0.04s\n"
+    },
+    "oracle_tests": {
+      "exit": 1,
+      "output": "...........................F..                                           [100%]\n=================================== FAILURES ===================================\n_____________ test_immutable_history_filter_and_snapshot_isolation _____________\n/oracle/test_acceptance.py:102: in test_immutable_history_filter_and_snapshot_isolation\n    with pytest.raises((TypeError, AttributeError)):\nE   Failed: DID NOT RAISE (<class 'TypeError'>, <class 'AttributeError'>)\n=========================== short test summary info ============================\nFAILED ../dev::test_immutable_history_filter_and_snapshot_isolation - Failed:...\n1 failed, 29 passed in 0.06s\n"
+    }
+  }
+}
