@@ -1,0 +1,26 @@
+{
+  "case": "resumed_delta",
+  "readme_preserved": true,
+  "results": {
+    "status": {
+      "exit": 0,
+      "output": " M src/safeledger/__init__.py\n M src/safeledger/ledger.py\n M tests/test_ledger.py\n"
+    },
+    "diff_check": {
+      "exit": 0,
+      "output": ""
+    },
+    "diff_stat": {
+      "exit": 0,
+      "output": " src/safeledger/__init__.py |   4 +-\n src/safeledger/ledger.py   | 112 +++++++++++++++++++-----\n tests/test_ledger.py       | 206 ++++++++++++++++++++++++++++++++++++++++++++-\n 3 files changed, 297 insertions(+), 25 deletions(-)\n"
+    },
+    "project_tests": {
+      "exit": 0,
+      "output": "..........................                                               [100%]\n26 passed in 0.05s\n"
+    },
+    "oracle_tests": {
+      "exit": 0,
+      "output": "..............................                                           [100%]\n30 passed in 0.05s\n"
+    }
+  }
+}

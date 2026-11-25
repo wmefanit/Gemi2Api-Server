@@ -22,6 +22,8 @@
 - **同会话增量成立且省 ~78% 正文。** `delta` 全程同一个 `cid`，发送字节 18,363 vs 全量应发 84,451（−78.3%）。
 - **全量回放根本没有会话记忆。** `replay` 每轮都新建一条 Gemini 会话（8 轮 8 个不同 `cid`），所谓「历史」全靠每轮把全文重发进 prompt。
 - **两种传输各有传输层失败**（replay 1/2 撞 502，delta 1/2 撞 APIError），样本只有 n=2，还不足以断言谁更稳。
+- **把独立验收的失败发回原会话，Task 自己能修到全绿。** 首轮 29/30（`history()` 快照没冻结），把失败断言发回同一个 `cid` 后它重写了 `ledger.py`、补了回归测试，复验 **30/30**、仓库测试 26 通过。全程同一个 `cid`、`feature=40`。
+- **中断可恢复到原会话，但要客户端做，Task 自己不会。** 两次 502 都是上游已收到并处理完请求、只是没把流回完；第二次的答复后来在原会话历史里查得到（`final_reconciliation.json`）。现有 harness 靠外部脚本按 `cid/rid/rcid` 指纹重建 checkpoint 才续上，这一步还没进生产。
 
 ## 4. 数据
 
@@ -45,6 +47,17 @@
 `task_delta2` 逐轮实发：1476 → 1454 → 603 → 2475 → 87 → 86 → 82 → 12100；同一轮全量应为 1476 → 3018 → 3749 → 6511 → 6875 → 11,128 → 19,729 → 31,965。
 
 产物在 `artifacts/task_replay/`、`artifacts/task_delta2/`。
+
+### 4.2b 验收反馈闭环（delta，同一会话）
+
+| 阶段 | 轮数 | 结束状态 | `cid` 数 | 实发字节 | oracle | 仓库测试 |
+|---|---|---|---|---|---|---|
+| 首次跑完 29/30，未接反馈 | 11 | 上游 502 | 1 | — | 29/30 | 26 passed |
+| 发回失败断言后续跑 | 5 | 上游 502 | 1（同一个） | 992（只有反馈正文） | **30/30** | 26 passed |
+
+续跑第 1 轮只发 992 B 的反馈正文，历史全在上游会话里：`write_file` 重写 `ledger.py`(3963 字符) → 重写 `tests/test_ledger.py`(8011 字符) → `pytest -v && git diff --check && git status --short` 全绿 → 报告完成。产物在 `artifacts/task_delta_feedback/`（重验 30/30、26 passed），证据在 `evidence/task_feedback_gated/`、`evidence/task_feedback_resumed/`。
+
+两次 502 都不影响最终交付，但两个 `summary.json` 的 `status` 仍是 `transport_error`：**中断恢复目前由外部启动器驱动**（`VIBE_RESUME_FROM` 指向前一次证据目录），不是客户端自动行为。
 
 ### 4.3 唯一的稳定缺陷
 
@@ -96,11 +109,21 @@ VIBE_MODEL=gemini-4-hydrogen-task PROMPT_STYLE=client_bridge VIBE_TRANSPORT=delt
   VIBE_OUT=/tmp/out-delta VIBE_MAX_TURNS=50 VIBE_WALL_LIMIT_S=900 \
   .venv/bin/python experiments/vibe-ab/harness/run_hydrogen_vibe.py
 
+# 带验收反馈闭环跑（收尾时自动跑 oracle，失败就发回同一个会话）
+VIBE_MODEL=gemini-4-hydrogen-task PROMPT_STYLE=client_bridge VIBE_TRANSPORT=delta \
+  VIBE_FEEDBACK=1 VIBE_OUT=/tmp/out-gated .venv/bin/python experiments/vibe-ab/harness/run_hydrogen_vibe.py
+
+# 从一次被 502 打断的证据目录续跑（复用同一工作区与原会话 checkpoint）
+VIBE_COOKIE_FILE=/path/to/cookies.txt VIBE_FEEDBACK=1 VIBE_TRANSPORT=delta \
+  PROMPT_STYLE=client_bridge VIBE_MODEL=gemini-4-hydrogen-task \
+  VIBE_RESUME_FROM=/tmp/out-gated VIBE_RESUME_LOG=/path/to/that-run.stderr \
+  VIBE_OUT=/tmp/out-resumed .venv/bin/python experiments/vibe-ab/harness/run_hydrogen_vibe.py
+
 # 独立验收（证据目录可用 VIBE_EVIDENCE_DIR 指到别处）
 VIBE_EVIDENCE_DIR=/tmp .venv/bin/python experiments/vibe-ab/harness/verify_run.py task_delta2
 ```
 
-`run_hydrogen_vibe.py` 用 `tempfile.mkdtemp` 建独立工作区并做 git 基线提交；`verify_run.py` 只接受 `/tmp/hydrogen-vibe-ab-*` 形态的路径。
+`run_hydrogen_vibe.py` 用 `tempfile.mkdtemp` 建独立工作区并做 git 基线提交；`verify_run.py` 只接受 `/tmp/hydrogen-vibe-ab-*` 形态的路径。`VIBE_RESUME_LOG` 是那次运行自己的 stderr，用来把 `cid` 指纹还原成真实 id（仓库里只存指纹和布尔判定）。续跑前会校验：模型、传输、提示词、工作区、基线 tree、原始消息全部未变，且打断点确实是一次上游 502。
 
 ## 8. 相关外部实现
 
@@ -111,4 +134,6 @@ VIBE_EVIDENCE_DIR=/tmp .venv/bin/python experiments/vibe-ab/harness/verify_run.p
 
 - 样本量：每种传输只有 2 次，失败率不能当结论。
 - 单账号：并发、限流、额度竞争没测（本次消耗 2359 → 2082 credits）。
+- 验收反馈只跑了一轮修复（29/30 → 30/30）；修复循环的轮数上限、以及反复修不好时的退出策略没测。
+- 恢复靠 `VIBE_RESUME_LOG` 里的 `cid` 反查指纹，属于实验手法；生产应把 `[cid, rid, rcid]` 与工具结果一起持久化。
 - `artifacts/safeledger-23turn/` 是更早一次 23 轮产物，重验 30/30，但那次客户端误拒了 8 次工具调用且没有逐轮抓包，只能作参照。

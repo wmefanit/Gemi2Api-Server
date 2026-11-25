@@ -7,6 +7,7 @@ so main.get_gemini_pool() reads the override instead of .env.
 A stale 1PSIDTS cache is the other way a valid credential can be shadowed, so the
 cookie cache directory is redirected to a throwaway path as well.
 """
+import atexit
 import os
 import tempfile
 from pathlib import Path
@@ -45,6 +46,8 @@ def install(path):
         CookieEntry(psid, psidts, 'supplied-cookie-file')
     ]
     main.load_extra_cookies = lambda: dict(extras)
-    cache = Path(tempfile.mkdtemp(prefix='vibe-cookie-cache-'))
-    os.environ['GEMINI_COOKIE_PATH'] = str(cache)
-    return cache
+    main.load_cached_1psidts = lambda _: ''
+    cache = tempfile.TemporaryDirectory(prefix='vibe-cookie-cache-')
+    atexit.register(cache.cleanup)
+    os.environ['GEMINI_COOKIE_PATH'] = cache.name
+    return Path(cache.name)

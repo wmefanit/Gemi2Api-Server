@@ -19,9 +19,20 @@ OUT.mkdir(mode=0o700, parents=False, exist_ok=False)
 if os.environ.get('VIBE_COOKIE_FILE'):
     import cookie_override
     cookie_override.install(os.environ['VIBE_COOKIE_FILE'])
-ROOT = pathlib.Path(tempfile.mkdtemp(prefix='hydrogen-vibe-ab-')).resolve()
-(ROOT / 'src' / 'safeledger').mkdir(parents=True)
-(ROOT / 'tests').mkdir()
+resume_from = os.environ.get('VIBE_RESUME_FROM')
+resume_setup = None
+if resume_from:
+    if TRANSPORT != 'delta' or os.environ.get('VIBE_FEEDBACK') != '1':
+        raise SystemExit('Resume requires the delta verification-feedback trial')
+    source = pathlib.Path(resume_from).resolve()
+    resume_setup = json.loads((source / 'setup.json').read_text())
+    ROOT = pathlib.Path(resume_setup['workspace']).resolve()
+    if ROOT.parent != pathlib.Path('/tmp') or not ROOT.name.startswith('hydrogen-vibe-ab-'):
+        raise SystemExit('Refusing to resume outside an experiment workspace')
+    if (resume_setup['model'], resume_setup['transport'], resume_setup['style']) != (MODEL, TRANSPORT, STYLE):
+        raise SystemExit('Model, transport or tool protocol changed since the checkpoint')
+else:
+    ROOT = pathlib.Path(tempfile.mkdtemp(prefix='hydrogen-vibe-ab-')).resolve()
 
 files = {
     '.gitignore': '''__pycache__/\n.pytest_cache/\n''',
@@ -30,17 +41,21 @@ files = {
     'src/safeledger/ledger.py': '''"""A deliberately small in-memory ledger starter."""\n\nclass Ledger:\n    def __init__(self, initial_balances):\n        self._balances = dict(initial_balances)\n        self._history = []\n        self._requests = {}\n\n    def transfer(self, source, destination, amount, request_id):\n        if amount <= 0:\n            raise ValueError("amount must be positive")\n        if source not in self._balances or destination not in self._balances:\n            raise KeyError("unknown account")\n        if request_id in self._requests:\n            return self._requests[request_id]\n        if self._balances[source] < amount:\n            raise ValueError("insufficient funds")\n        self._balances[source] -= amount\n        self._balances[destination] += amount\n        record = {"request_id": request_id, "source": source, "destination": destination, "amount": amount}\n        self._history.append(record)\n        self._requests[request_id] = record\n        return record\n\n    def balances(self):\n        return self._balances\n\n    def history(self, account=None):\n        if account is None:\n            return self._history\n        return [r for r in self._history if r["source"] == account or r["destination"] == account]\n''',
     'tests/test_ledger.py': '''import sys\nfrom pathlib import Path\nsys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))\n\nimport pytest\nfrom safeledger import Ledger\n\n\ndef test_successful_transfer_updates_both_accounts_and_audit():\n    ledger = Ledger({"alice": 1000, "bob": 200})\n    result = ledger.transfer("alice", "bob", 125, "req-1")\n    assert ledger.balances() == {"alice": 875, "bob": 325}\n    assert result["request_id"] == "req-1"\n    assert ledger.history() == [result]\n\n\ndef test_insufficient_funds_is_atomic():\n    ledger = Ledger({"alice": 10, "bob": 2})\n    before = ledger.balances().copy()\n    with pytest.raises(ValueError):\n        ledger.transfer("alice", "bob", 11, "req-2")\n    assert ledger.balances() == before\n    assert ledger.history() == []\n\n\ndef test_exact_request_replay_is_idempotent():\n    ledger = Ledger({"alice": 100, "bob": 0})\n    first = ledger.transfer("alice", "bob", 25, "same")\n    second = ledger.transfer("alice", "bob", 25, "same")\n    assert second == first\n    assert ledger.balances() == {"alice": 75, "bob": 25}\n    assert len(ledger.history()) == 1\n''',
 }
-for name, text in files.items():
-    (ROOT / name).write_text(text, encoding='utf-8')
-
 # Commit a pristine baseline so the coding agent can inspect a meaningful diff.
 git_env = {**os.environ, 'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_CONFIG_NOSYSTEM': '1'}
-subprocess.run(['git', 'init', '-q', '--template='], cwd=ROOT, env=git_env, check=True)
-subprocess.run(['git', 'add', '.'], cwd=ROOT, env=git_env, check=True)
-subprocess.run(['git', '-c', 'user.name=Vibe Harness', '-c', 'user.email=vibe@example.invalid',
-                'commit', '-qm', 'baseline: starter ledger'], cwd=ROOT, env=git_env, check=True)
-BASELINE = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, env=git_env, text=True).strip()
-TREE = subprocess.check_output(['git', 'rev-parse', 'HEAD^{tree}'], cwd=ROOT, env=git_env, text=True).strip()
+if resume_setup:
+    BASELINE, TREE = resume_setup['baseline'], resume_setup['tree']
+else:
+    (ROOT / 'src' / 'safeledger').mkdir(parents=True)
+    (ROOT / 'tests').mkdir()
+    for name, text in files.items():
+        (ROOT / name).write_text(text, encoding='utf-8')
+    subprocess.run(['git', 'init', '-q', '--template='], cwd=ROOT, env=git_env, check=True)
+    subprocess.run(['git', 'add', '.'], cwd=ROOT, env=git_env, check=True)
+    subprocess.run(['git', '-c', 'user.name=Vibe Harness', '-c', 'user.email=vibe@example.invalid',
+                    'commit', '-qm', 'baseline: starter ledger'], cwd=ROOT, env=git_env, check=True)
+    BASELINE = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, env=git_env, text=True).strip()
+    TREE = subprocess.check_output(['git', 'rev-parse', 'HEAD^{tree}'], cwd=ROOT, env=git_env, text=True).strip()
 
 LOG = OUT / 'trace.jsonl'
 
@@ -171,6 +186,8 @@ messages = [
 ]
 if STYLE == 'smoke':
     messages = [{'role': 'user', 'content': 'What is 19 + 23? Reply with the number only.'}]
+if resume_setup and messages != resume_setup['messages']:
+    raise SystemExit('Original task or instructions changed')
 
 max_turns = 1 if STYLE == 'smoke' else int(os.environ.get('VIBE_MAX_TURNS', '26'))
 wall_limit = int(os.environ.get('VIBE_WALL_LIMIT_S', '600'))
@@ -180,6 +197,8 @@ meta = {'style': STYLE, 'model': MODEL, 'workspace': str(ROOT), 'baseline': BASE
         'readme_sha256': hashlib.sha256(files['README.md'].encode()).hexdigest(),
         'max_turns': max_turns, 'wall_limit_s': wall_limit, 'messages': messages,
         'transport': TRANSPORT, 'uses_relay_bridge': uses_relay_bridge, 'tools': TOOLS if uses_relay_bridge else []}
+if resume_setup:
+    meta['resume_from'] = str(source)
 (OUT / 'setup.json').write_text(json.dumps(meta, indent=2), encoding='utf-8')
 print(f'START {MODEL} {STYLE}/{TRANSPORT} workspace={ROOT} tree={TREE}', flush=True)
 preflight = run_command('set -eu; test "$PWD" = /workspace; test -f /workspace/README.md; '
@@ -201,8 +220,64 @@ if TRANSPORT != 'relay':
 trace = []
 final_text = ''
 status = 'turn_limit'
+gate = os.environ.get('VIBE_FEEDBACK') == '1'
+feedback_count = 0
+last_report = None
+if gate:
+    if TRANSPORT != 'delta':
+        raise SystemExit('This verifier feedback trial requires delta transport')
+    os.environ['VIBE_EVIDENCE_DIR'] = str(OUT.parent)
+    from verify_run import verify
 
-for turn in range(1, max_turns + 1):
+
+def verify_at(turn):
+    report = verify(OUT.name)
+    with (OUT / 'verification_history.jsonl').open('a', encoding='utf-8') as log:
+        log.write(json.dumps({'turn': turn, **report}, ensure_ascii=False) + '\n')
+    return report
+
+
+def rejection(report):
+    failures = []
+    if not report['readme_preserved']:
+        failures.append('README.md has changed. Restore the original README.')
+    for name, result in report['results'].items():
+        if result['exit'] != 0:
+            output = result['output'].strip()
+            failures.append(f'{name} exited {result["exit"]}:\n{output[:1800]}')
+    return '\n\n'.join(failures)
+
+
+def feedback_message(failed):
+    return ('I ran the project tests and independent acceptance checks on the current files. '
+            'The independent checks reported the failure below. Continue in the same workspace, '
+            'use the existing tools to fix the failure and add a regression assertion, '
+            'rerun the project tests and git checks, then report the result.\n\n' + failed)
+
+
+turn_offset = 0
+if resume_setup:
+    previous = [json.loads(line) for line in (source / 'trace.jsonl').read_text().splitlines() if line]
+    failed_turn = previous[-1]
+    if failed_turn['http'] != 0 or [f['upstream_http'] for f in failed_turn['wire']] != [502]:
+        raise SystemExit('Expected a single upstream 502 at the interrupted turn')
+    checkpoint = previous[-2]['metadata_after']
+    if checkpoint != failed_turn['metadata_before'] or not all(checkpoint):
+        raise SystemExit('Interrupted turn did not use the last accepted checkpoint')
+    private_log = pathlib.Path(os.environ['VIBE_RESUME_LOG']).read_text(encoding='utf-8')
+    turn_offset = failed_turn['turn']
+    last_report = verify_at(turn_offset)
+    failed = rejection(last_report)
+    if not failed:
+        raise SystemExit('Prior workspace already passes independent verification')
+    restored = direct.restore(checkpoint, private_log, failed_turn['wire'][0]['prompt_hash'])
+    feedback = feedback_message(failed)
+    (OUT / 'resumption.json').write_text(json.dumps({**restored, 'feedback': feedback}, indent=2), encoding='utf-8')
+    print('RESTORED', restored, flush=True)
+    messages.append({'role': 'user', 'content': feedback})
+    feedback_count += 1
+
+for turn in range(turn_offset + 1, turn_offset + max_turns + 1):
     remaining = wall_limit - (time.monotonic() - start)
     if remaining <= 1:
         status = 'wall_limit'
@@ -219,7 +294,7 @@ for turn in range(1, max_turns + 1):
         http, data, upstream = direct.send(messages, timeout=min(110, remaining))
     latency = round(time.monotonic() - t0, 2)
     item = {'turn': turn, 'latency_s': latency, 'http': http, 'request_bytes': request_bytes,
-            'messages': len(messages), 'response': data, **upstream}
+            'messages': len(messages), 'input_role': messages[-1]['role'], 'response': data, **upstream}
     if http != 200 or not isinstance(data, dict):
         status = 'transport_error'
     elif not data.get('choices'):
@@ -248,7 +323,18 @@ for turn in range(1, max_turns + 1):
             item.setdefault('executed', []).append({'name': name, 'arguments': args, 'result': result})
         if not calls:
             final_text = msg.get('content') or ''
-            status = 'final_answer'
+            if gate:
+                last_report = verify_at(turn)
+                failed = rejection(last_report)
+                item['accepted'] = not failed
+                if failed:
+                    feedback_count += 1
+                    item['feedback'] = feedback_message(failed)
+                    messages.append({'role': 'user', 'content': item['feedback']})
+                else:
+                    status = 'accepted'
+            else:
+                status = 'final_answer'
     with LOG.open('a', encoding='utf-8') as f:
         f.write(json.dumps(item, ensure_ascii=False) + '\n')
     trace.append(item)
@@ -256,8 +342,13 @@ for turn in range(1, max_turns + 1):
     if status != 'turn_limit':
         break
 
+if gate and (not trace or 'accepted' not in trace[-1]):
+    last_report = verify_at(turn_offset + len(trace))
 summary = {'status': status, 'elapsed_s': round(time.monotonic() - start, 2), 'turns': len(trace),
            'tool_calls': sum(row.get('tool_calls', 0) for row in trace), 'http_last': trace[-1]['http'] if trace else None,
            'final': final_text}
+if gate:
+    summary['feedback_count'] = feedback_count
+    summary['acceptance_passed'] = bool(last_report and not rejection(last_report))
 (OUT / 'summary.json').write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding='utf-8')
 print('END', f'{STYLE}/{TRANSPORT}', {k: v for k, v in summary.items() if k != 'final'}, flush=True)

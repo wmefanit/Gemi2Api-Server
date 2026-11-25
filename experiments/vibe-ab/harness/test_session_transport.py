@@ -10,7 +10,7 @@ from gemini_webapi import ChatSession
 import main
 from gemini_models import MODEL_HEADER_KEY, build_model_arg
 from gemini_wire import active_spec, install
-from session_probe import WireTap, metadata_summary
+from session_probe import WireTap, fp, metadata_summary
 from session_transport import DirectTransport
 
 
@@ -30,13 +30,20 @@ NEXT = START + [
 
 
 class StubClient:
-    def __init__(self, fork=False):
+    def __init__(self, tap, spec, fork=False):
         self.calls = []
         self.account_status = SimpleNamespace(name='OFFLINE')
+        self.tap = tap
+        self.spec = spec
+        self.wire_feature = spec.feature
         self.fork = fork
 
     async def generate_content(self, prompt, chat=None, **kwargs):
-        self.calls.append((prompt, list(chat.metadata[:3]) if chat else None, kwargs))
+        before = list(chat.metadata[:3]) if chat else None
+        self.calls.append((prompt, before, kwargs))
+        self.tap.frames[:] = [{'upstream_http': 200, 'feature': self.wire_feature,
+                               'model_hex': self.spec.hex_id, 'temporary': kwargs['temporary'],
+                               'prompt_hash': fp(prompt), 'metadata': metadata_summary(before)}]
         n = len(self.calls)
         cid = f'new-{n}' if chat is None or self.fork else 'kept'
         metadata = [cid, f'R{n}', f'RC{n}']
@@ -49,7 +56,8 @@ def stub_transport(mode, fork=False):
     tr = object.__new__(DirectTransport)
     tr.mode, tr.model = mode, MODEL
     tr.spec = main.resolve_model_spec(MODEL)
-    client = StubClient(fork)
+    tr.tap = WireTap()
+    client = StubClient(tr.tap, tr.spec, fork)
     tr.lease = SimpleNamespace(client=client)
     tr.chat = ChatSession(client, model=build_model_arg(tr.spec)) if mode == 'delta' else None
     return tr, client
@@ -73,6 +81,30 @@ def test_first_prompt_identical_then_only_tool_batch_on_delta():
     assert 'Readme body' in sent and 'actual traceback' in sent and 'Exit code: 1' in sent
     assert all(s not in sent for s in ('External client bridge', 'baseline task', '```tool_call'))
     assert delta.stats['sent_prompt_bytes'] < replay.stats['sent_prompt_bytes']
+
+
+def test_delta_sends_only_latest_verifier_feedback():
+    delta, client = stub_transport('delta')
+    feedback = {'role': 'user', 'content': 'Independent acceptance failed. Fix the regression.'}
+
+    async def exercise():
+        await delta._send(START)
+        await delta._send(NEXT)
+        await delta._send([*NEXT, {'role': 'assistant', 'content': 'Done'}, feedback])
+
+    asyncio.run(exercise())
+    prompt, metadata, options = client.calls[-1]
+    expected, attachments = main.prepare_conversation([main.Message(**feedback)])
+    assert not attachments and prompt == expected
+    assert metadata == ['kept', 'R2', 'RC2']
+    assert options['current_retry'] == 0
+
+
+def test_transport_rejects_silent_task_downgrade():
+    delta, client = stub_transport('delta')
+    client.wire_feature = None
+    with pytest.raises(RuntimeError, match='Unexpected upstream request identity'):
+        asyncio.run(delta._send(START))
 
 
 def test_delta_rejects_changed_cid():

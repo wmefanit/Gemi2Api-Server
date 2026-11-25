@@ -45,14 +45,18 @@ def verify(name):
                          '-o', 'cache_dir=/tmp/oracle-cache', '/oracle/test_acceptance.py'],
     }
     for key, cmd in commands.items():
-        proc = run(repo, cmd)
-        logs[key] = {'exit': proc.returncode, 'output': proc.stdout+proc.stderr}
+        try:
+            proc = run(repo, cmd)
+            logs[key] = {'exit': proc.returncode, 'output': proc.stdout+proc.stderr}
+        except subprocess.TimeoutExpired:
+            logs[key] = {'exit': 124, 'output': 'Independent verification command timed out (30 seconds).'}
     report = {'case': name, 'readme_preserved': readme_ok, 'results': logs}
     (root/'verification.json').write_text(json.dumps(report, ensure_ascii=False, indent=2))
     print(name, 'README unchanged:', readme_ok)
     for key, value in logs.items():
         excerpt = value['output'].strip().splitlines()
         print(f'  {key}: exit={value["exit"]}', ' / '.join(excerpt[-4:])[:350])
+    return report
 
 
 if __name__ == '__main__':

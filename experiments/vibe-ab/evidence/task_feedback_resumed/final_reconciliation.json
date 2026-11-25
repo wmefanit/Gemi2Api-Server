@@ -1,0 +1,14 @@
+{
+  "history_available": true,
+  "cid_fingerprint": "39c5cc94c42a",
+  "prior_checkpoint_visible": true,
+  "failed_prompt_visible": true,
+  "paired_response_visible": true,
+  "response_metadata": [
+    "39c5cc94c42a",
+    "c567d2fb4cc3",
+    "b5565182a717"
+  ],
+  "response_text_bytes": 1574,
+  "tool_calls": 0
+}

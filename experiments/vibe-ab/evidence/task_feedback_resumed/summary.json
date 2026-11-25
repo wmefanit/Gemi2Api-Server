@@ -1,0 +1,10 @@
+{
+  "status": "transport_error",
+  "elapsed_s": 106.07,
+  "turns": 5,
+  "tool_calls": 4,
+  "http_last": 0,
+  "final": "",
+  "feedback_count": 1,
+  "acceptance_passed": true
+}

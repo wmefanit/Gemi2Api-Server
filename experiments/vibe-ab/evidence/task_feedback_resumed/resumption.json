@@ -1,0 +1,10 @@
+{
+  "checkpoint": [
+    "39c5cc94c42a",
+    "0ff344e38674",
+    "86b35093b88f"
+  ],
+  "checkpoint_is_latest_model_turn": false,
+  "failed_prompt_visible": true,
+  "feedback": "I ran the project tests and independent acceptance checks on the current files. The independent checks reported the failure below. Continue in the same workspace, use the existing tools to fix the failure and add a regression assertion, rerun the project tests and git checks, then report the result.\n\noracle_tests exited 1:\n...........................F..                                           [100%]\n=================================== FAILURES ===================================\n_____________ test_immutable_history_filter_and_snapshot_isolation _____________\n/oracle/test_acceptance.py:102: in test_immutable_history_filter_and_snapshot_isolation\n    with pytest.raises((TypeError, AttributeError)):\nE   Failed: DID NOT RAISE (<class 'TypeError'>, <class 'AttributeError'>)\n=========================== short test summary info ============================\nFAILED ../dev::test_immutable_history_filter_and_snapshot_isolation - Failed:...\n1 failed, 29 passed in 0.07s"
+}
