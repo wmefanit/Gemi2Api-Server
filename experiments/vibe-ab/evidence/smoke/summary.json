@@ -1,0 +1,8 @@
+{
+  "status": "final_answer",
+  "elapsed_s": 17.97,
+  "turns": 1,
+  "tool_calls": 0,
+  "http_last": 200,
+  "final": "42"
+}

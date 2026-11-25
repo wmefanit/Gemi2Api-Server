@@ -1,0 +1,3 @@
+{"stage": "client_ready", "account_status": "UNAUTHENTICATED", "model": "gemini-4-hydrogen-task", "feature": 40}
+{"stage": "seed", "error_type": "APIError", "account_status": "UNAUTHENTICATED", "seconds": 0.57, "outbound_has_nonce": true, "metadata_before": [null, null, null], "metadata_after": [null, null, null], "wire": [{"prompt_bytes": 213, "prompt_hash": "638e31f0d57c", "metadata": [null, null, null], "feature": 40, "model_hex": "56fdd199312815e2", "model_mode": 1, "temporary": false, "upstream_http": 200}]}
+{"stage": "continuation_not_attempted", "reason": "seed did not yield a usable conversation id"}

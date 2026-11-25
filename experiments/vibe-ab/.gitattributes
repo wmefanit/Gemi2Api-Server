@@ -1,0 +1,3 @@
+# 证据文件按字节保存，禁止 EOL 转换
+evidence/** -text
+artifacts/** -text

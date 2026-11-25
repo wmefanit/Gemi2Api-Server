@@ -1,0 +1,18 @@
+{
+  "style": "smoke",
+  "model": "gemini-4-hydrogen-task",
+  "workspace": "/tmp/hydrogen-vibe-ab-b8c50a2v",
+  "baseline": "44cc5b26f00ca440b2a1e9bcc9d2aaed263a2200",
+  "tree": "a03b23acf26e131edab36edb56fe2837ecadbf7c",
+  "readme_sha256": "7e8feccc28cd3c337051e393e3358589577738480d6948645bd5485729f79258",
+  "max_turns": 1,
+  "wall_limit_s": 600,
+  "messages": [
+    {
+      "role": "user",
+      "content": "What is 19 + 23? Reply with the number only."
+    }
+  ],
+  "uses_relay_bridge": false,
+  "tools": []
+}
