@@ -82,6 +82,9 @@ def read_stream(response):
 	assert response.text.endswith("data: [DONE]\n\n")
 	chunks = [json.loads(line[6:])["choices"][0] for line in response.text.splitlines() if line.startswith("data: {")]
 	message = {"role": "assistant", "content": "".join(chunk["delta"].get("content", "") for chunk in chunks)}
+	reasoning = "".join(chunk["delta"].get("reasoning_content", "") for chunk in chunks)
+	if reasoning:
+		message["reasoning_content"] = reasoning
 	if chunks[-1]["finish_reason"] == "tool_calls":
 		message["tool_calls"] = [
 			{key: value for key, value in call.items() if key != "index"}
@@ -91,7 +94,7 @@ def read_stream(response):
 
 
 @pytest.mark.parametrize("rewind", [False, True])
-@pytest.mark.parametrize("tool_content", [None, "正执行工具"])
+@pytest.mark.parametrize("tool_content", [None, "正执行工具", "req_fix:正执行工具"])
 def test_http_agent_returns_tool_result_after_rewind(relay, monkeypatch, caplog, rewind, tool_content):
 	client, upstream = relay
 	monkeypatch.setattr(main, "ENABLE_THINKING", True)
@@ -100,6 +103,9 @@ def test_http_agent_returns_tool_result_after_rewind(relay, monkeypatch, caplog,
 	first = [{"role": "system", "content": "Workspace instructions. " * 1000}, message("介绍你自己")]
 	options = {"tools": TOOLS, "stream": True}
 	intro = read_stream(complete(client, first, **options))
+	# 思考只出 reasoning_content，正文里不再夹 <think> 块。
+	assert intro["reasoning_content"] == "Introduce myself."
+	assert "<think>" not in intro["content"]
 	completed = [*first, intro]
 	turn = [*completed, message("当前工作区？")]
 	tool_call = read_stream(complete(client, turn, **options))
@@ -220,3 +226,13 @@ def test_http_rewritten_earlier_turn_resumes_instead_of_conflicting(relay, caplo
 	prompt, metadata, _ = upstream.calls[-1]
 	assert prompt == "Human: 继续\n\nAssistant: "  # 只补新的一句，不重发被改写的旧内容
 	assert metadata[0] == "cid-1"  # 压缩过的旧消息不该把对话判成冲突
+
+
+def test_non_stream_reply_keeps_reasoning_out_of_content(relay, monkeypatch):
+	client, upstream = relay
+	monkeypatch.setattr(main, "ENABLE_THINKING", True)
+	upstream.replies[:] = [{"text": "你好。", "thoughts": "Introduce myself."}]
+	body = complete(client, [message("介绍你自己")]).json()
+	reply = body["choices"][0]["message"]
+	assert reply["content"] == "你好。"
+	assert reply["reasoning_content"] == "Introduce myself."

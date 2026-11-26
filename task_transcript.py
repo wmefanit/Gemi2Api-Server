@@ -12,10 +12,16 @@ MIN_ANCHOR_MESSAGES = 2
 CONFLICT_MIN_ANCHOR = 3
 MAX_STORED_MESSAGES = 128
 INSTRUCTION_ROLES = {'system', 'developer'}
-# 仅匹配网关添加在开头的思考块，保留回复正文中的同名字面标签。
-THOUGHT_PREFIX = re.compile(r'\A<think>\r?\n.*?\r?\n</think>(?:(?:\r?\n){2}|[ \t\r\n]*\Z)', re.DOTALL)
+# 仅剥离开头的思考块，保留回复正文中间的同名字面标签。上游有几种写法都要认：
+# 独占多行、`<think> 一句话 </think>` 行内、以及客户端截断后没有闭合标签的残块。
+THOUGHT_PREFIX = re.compile(
+    r'\A\s*<think\b[^>]*>(?:[\s\S]*?</think\s*>|[\s\S]*?(?=\n[^\S\n]*\n|\Z))',
+    re.IGNORECASE,
+)
 # OpenaiGateway 会给只有 tool_calls 的空 assistant 正文补这段占位文案。
 EMPTY_TOOL_CONTENT = '正执行工具'
+# 客户端会把工具轮的占位正文渲染成「工具名:正执行工具」再回传。
+TOOL_LABEL_CONTENT = re.compile(r'\A[^\n:：]{1,40}[:：]\s*' + re.escape(EMPTY_TOOL_CONTENT) + r'\Z')
 # 客户端每轮重写历史里的 user 消息，会把新的提示补充拼进去、旧的裁掉。
 # 这些块和对话内容无关，只有它们前面的正文才是用户真正说过的话。
 VOLATILE_BLOCK = re.compile(
@@ -137,7 +143,7 @@ class Transcript:
                 calls_by_id = dict(calls)
                 arguments = [call for _, call in calls]
                 visible = _visible(text)
-                if calls and visible == EMPTY_TOOL_CONTENT:
+                if calls and (visible == EMPTY_TOOL_CONTENT or TOOL_LABEL_CONTENT.match(visible)):
                     visible = ''
                 semantic = [role, message.get('name'), visible, arguments]
                 if visible != text:
