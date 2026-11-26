@@ -74,12 +74,23 @@ def test_repeated_pairs_extend_until_unique_or_block():
     assert locate_tail(Transcript(repeated_suffix), [a, b]) == (a, 4, 4, 'tail_match')
 
 
-def test_retained_conflicting_history_is_not_ignored():
+def test_rewritten_earlier_turns_still_resume_from_the_unique_tail():
     a = head('a', user('old'), assistant('OK'), user('keep'), assistant('ACK'))
     edited = [user('edited'), assistant('OK'), user('keep'), assistant('ACK'), user('next')]
-    assert locate_tail(Transcript(edited), [a]) == (None, 0, 3, 'history_conflict')
+    assert locate_tail(Transcript(edited), [a]) == (a, 4, 3, 'history_conflict')
     b = head('b', *edited[1:-1])
     assert locate_tail(Transcript(edited), [a, b]) == (b, 4, 3, 'tail_match')
+
+
+def test_conflicting_tails_that_cannot_be_told_apart_are_not_guessed():
+    shared = [assistant('ACK'), user('keep'), assistant('done')]
+    a, b = (head(key, user(key), *shared) for key in ('a', 'b'))
+    ambiguous = [user('edited'), *shared, user('next')]
+    assert locate_tail(Transcript(ambiguous), [a, b]) == (None, 0, 3, 'ambiguous_anchor')
+    # 只有两轮吻合不足以确认改写过的历史，交给上层另开会话而不是猜。
+    short = head('only', user('old'), assistant('ACK'), user('mid'))
+    assert locate_tail(Transcript([user('rewritten'), assistant('ACK'), user('mid'), user('go')]), [short]) == (
+        None, 0, 2, 'history_conflict')
 
 
 def test_conflicting_head_does_not_hide_an_earlier_compatible_checkpoint():

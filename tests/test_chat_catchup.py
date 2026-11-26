@@ -16,6 +16,7 @@ def relay(monkeypatch, tmp_path):
 	class Upstream:
 		def __init__(self):
 			self.calls = []
+			self.replies = []
 			self.client = SimpleNamespace(stream=self.send)
 			self.account_status = SimpleNamespace(name="AVAILABLE")
 
@@ -37,6 +38,8 @@ def relay(monkeypatch, tmp_path):
 			)
 			number = len(self.calls)
 			chat.metadata = [chat.cid or f"cid-{number}", f"rid-{number}", f"rcid-{number}"]
+			if self.replies:
+				return SimpleNamespace(metadata=chat.metadata, **self.replies.pop(0))
 			return SimpleNamespace(metadata=chat.metadata, text=f"reply {number}")
 
 	upstream = Upstream()
@@ -70,6 +73,103 @@ def complete(client, messages, **kwargs):
 	return client.post("/v1/chat/completions", json={"model": "gemini-4-hydrogen-task", "messages": messages, **kwargs})
 
 
+TOOLS = [{"type": "function", "function": {"name": "bash", "parameters": {"type": "object"}}}]
+TOOL_REPLY = {"text": '```tool_call\n{"name":"bash","arguments":{"command":"pwd"}}\n```', "thoughts": "Find the directory."}
+
+
+def read_stream(response):
+	assert response.status_code == 200, response.text
+	assert response.text.endswith("data: [DONE]\n\n")
+	chunks = [json.loads(line[6:])["choices"][0] for line in response.text.splitlines() if line.startswith("data: {")]
+	message = {"role": "assistant", "content": "".join(chunk["delta"].get("content", "") for chunk in chunks)}
+	if chunks[-1]["finish_reason"] == "tool_calls":
+		message["tool_calls"] = [
+			{key: value for key, value in call.items() if key != "index"}
+			for chunk in chunks for call in chunk["delta"].get("tool_calls", [])
+		]
+	return message
+
+
+@pytest.mark.parametrize("rewind", [False, True])
+@pytest.mark.parametrize("tool_content", [None, "正执行工具"])
+def test_http_agent_returns_tool_result_after_rewind(relay, monkeypatch, caplog, rewind, tool_content):
+	client, upstream = relay
+	monkeypatch.setattr(main, "ENABLE_THINKING", True)
+	upstream.replies[:] = [{"text": "你好，我是 Gemini。", "thoughts": "Introduce myself."}, TOOL_REPLY]
+	# 工作区指令和工具配置远大于对话；重试时客户端会丢弃未完成的工具轮次。
+	first = [{"role": "system", "content": "Workspace instructions. " * 1000}, message("介绍你自己")]
+	options = {"tools": TOOLS, "stream": True}
+	intro = read_stream(complete(client, first, **options))
+	completed = [*first, intro]
+	turn = [*completed, message("当前工作区？")]
+	tool_call = read_stream(complete(client, turn, **options))
+	assert len(tool_call["tool_calls"]) == 1
+	assert upstream.calls[-1][1] == ["cid-1", "rid-1", "rcid-1"]
+	if rewind:
+		upstream.replies.append(TOOL_REPLY)
+		turn = [*completed, message("当前工作区？\n\n<system-reminder>new turn</system-reminder>")]
+		answer = complete(client, turn, **options)
+		tool_call = read_stream(answer)
+		assert upstream.calls[-1][1] == ["", "", ""]  # 另开会话，不接到客户端已丢弃的工具轮次之后。
+		assert "event=fallback_new_session" in caplog.text and "reason=client_rewind" in caplog.text
+		assert len(upstream.calls) == 3
+		assert read_stream(complete(client, turn, **options)) == tool_call
+		assert len(upstream.calls) == 3
+	# 客户端只回送工具调用；中间网关可能补一段占位正文。
+	tool_call["content"] = tool_content
+	result = {"role": "tool", "tool_call_id": tool_call["tool_calls"][0]["id"], "content": "/example/project\n"}
+	upstream.replies.append({"text": "当前工作区是 /example/project。"})
+	answer = read_stream(complete(client, [*turn, tool_call, result], **options))
+	parent = ["cid-3", "rid-3", "rcid-3"] if rewind else ["cid-1", "rid-2", "rcid-2"]
+	assert upstream.calls[-1][1:3] == (parent, 40)
+	assert "/example/project\n" in upstream.calls[-1][0] and "Workspace instructions." not in upstream.calls[-1][0]
+	assert answer["content"] == "当前工作区是 /example/project。"
+	assert read_stream(complete(client, [*turn, tool_call, result], **options)) == answer
+	assert len(upstream.calls) == (4 if rewind else 3)
+
+
+@pytest.mark.parametrize("edited_history", [False, True])
+def test_http_long_history_without_matching_checkpoint_opens_fresh_chat(relay, caplog, edited_history):
+	client, upstream = relay
+	system = {"role": "system", "content": "Workspace instructions. " * 1000}
+	first = message("Introduce yourself.\n\n<system-reminder>workspace rules</system-reminder>")
+	reply = {"role": "assistant", "content": "I'm Gemini."}
+	if edited_history:
+		original = message(first["content"] + "\n\n" + "Client state. " * 500)
+		upstream.replies.extend([{"text": reply["content"]}, TOOL_REPLY])
+		assert complete(client, [system, original]).json()["choices"][0]["message"] == reply
+		assert complete(client, [system, original, reply, message("Old task")], tools=TOOLS).status_code == 200
+
+	# The history is valid even if the client removed text from an earlier user message
+	# and dropped an unfinished tool turn. It cannot be attached to the old chat.
+	request = [system, first, reply, message("New task")]
+	options = {"tools": TOOLS, "stream": True}
+	before = len(upstream.calls)
+	answer = read_stream(complete(client, request, **options))
+	prompt, metadata, _ = upstream.calls[-1]
+	assert metadata == ["", "", ""] and len(prompt.encode()) > main.MAX_REPLAY_BYTES
+	assert all(text in prompt for text in (system["content"], first["content"], reply["content"], "New task"))
+	assert "Old task" not in prompt and "Client state." not in prompt
+	assert "event=fallback_new_session" in caplog.text
+	assert read_stream(complete(client, request, **options)) == answer
+	assert len(upstream.calls) == before + 1
+	assert complete(client, [*request, answer, message("Continue")], tools=TOOLS).status_code == 200
+	assert upstream.calls[-1][1][0] == f"cid-{before + 1}"
+	assert upstream.calls[-1][0] == "Human: Continue\n\nAssistant: "
+
+
+def test_http_history_above_fresh_chat_budget_does_not_generate(relay):
+	client, upstream = relay
+	first = [{"role": "system", "content": "x" * main.MAX_HTTP_FRESH_REPLAY_BYTES}, message("known dialogue")]
+	intro = complete(client, first).json()["choices"][0]["message"]
+	upstream.replies.append(TOOL_REPLY)
+	assert complete(client, [*first, intro, message("run tool")], tools=TOOLS).status_code == 200
+	changed = {**first[-1], "content": "unrelated dialogue"}
+	blocked = complete(client, [first[0], changed, intro, message("new prompt")], tools=TOOLS)
+	assert (blocked.status_code, blocked.json()["detail"]["code"]) == (409, "replay_limit")
+	assert len(upstream.calls) == 2
+
+
 def test_http_resumes_same_chat_and_logs_short_fallback(relay, caplog):
 	client, upstream = relay
 	first = message("prior dialogue")
@@ -99,3 +199,24 @@ def test_http_catchup_rejects_expired_account_without_generation(relay):
 	assert response.status_code == 503
 	assert response.json()["detail"]["code"] == "upstream_unauthenticated"
 	assert upstream.calls == []
+
+
+def test_http_rewritten_earlier_turn_resumes_instead_of_conflicting(relay, caplog):
+	client, upstream = relay
+	first = [{"role": "system", "content": "Workspace instructions. " * 200}, message("Old prompt. " * 300)]
+	seed = complete(client, first).json()["choices"][0]["message"]
+	call = {"id": "c1", "type": "function", "function": {"name": "bash", "arguments": '{"command":"pwd"}'}}
+	turn = [*first, seed, message("Run the tool"),
+			{"role": "assistant", "content": None, "tool_calls": [call]},
+			{"role": "tool", "tool_call_id": "c1", "content": "/work\n"}, message("总结一下")]
+	upstream.replies.append({"text": "已执行。"})
+	assert complete(client, turn, tools=TOOLS).status_code == 200
+
+	# 客户端压缩了很早的一条消息；最近的工具轮次与答复仍然逐字一致。
+	answered = [*turn, {"role": "assistant", "content": "已执行。"}]
+	rewritten = [first[0], {**first[1], "content": "Compacted prompt. " * 20}, *answered[2:], message("继续")]
+	answer = complete(client, rewritten, tools=TOOLS)
+	assert answer.status_code == 200, answer.text
+	prompt, metadata, _ = upstream.calls[-1]
+	assert prompt == "Human: 继续\n\nAssistant: "  # 只补新的一句，不重发被改写的旧内容
+	assert metadata[0] == "cid-1"  # 压缩过的旧消息不该把对话判成冲突

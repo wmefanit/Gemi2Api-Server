@@ -4,11 +4,11 @@ import hashlib
 import json
 import uuid
 
-from cookie_pool import CookiePoolUnavailable
+from cookie_pool import CookiePoolUnauthenticated, CookiePoolUnavailable
 from gemini_models import BUILTIN_MODELS, build_model_arg
 from gemini_tools import parse_tool_calls
 from task_readback import completed_turn
-from task_transcript import MAX_STORED_MESSAGES, Stamp, Transcript, digest, locate_tail
+from task_transcript import MAX_STORED_MESSAGES, Stamp, Transcript, digest, is_client_rewind, locate_tail
 
 
 MODEL = 'gemini-4-hydrogen-task'
@@ -16,6 +16,7 @@ MODELS = {name: BUILTIN_MODELS[name] for name in (
     MODEL, 'gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-carbon', 'gemini-4-carbon-task',
 )}
 MAX_REPLAY_BYTES = 16 * 1024
+MAX_REWIND_REPLAY_BYTES = 128 * 1024
 
 
 def fp(value):
@@ -58,6 +59,9 @@ class CatchupRequest:
         while configured - excluded:
             try:
                 lease = await pool.acquire(exclude=excluded)
+            except CookiePoolUnauthenticated:
+                reason = 'upstream_unauthenticated'
+                break
             except CookiePoolUnavailable:
                 break
             status = lease.client.account_status.name
@@ -154,6 +158,27 @@ class CatchupRequest:
                           metadata_after=[fp(value) for value in metadata])
         return reply
 
+    def _rewind_reason(self, transcript, heads):
+        # A client can drop an unfinished tool turn when retrying. The old upstream
+        # chat is already past that point, so only use the match to allow a fresh chat.
+        matches = []
+        for item in heads:
+            choices = (item['receipt'] or {}).get('response', {}).get('choices') or []
+            if (item['metadata'] and choices and choices[0]['message'].get('tool_calls')
+                    and is_client_rewind(transcript, item['tail'])):
+                matches.append(item)
+        if not matches:
+            return 'anchor_miss'
+        if any(item['pending'] for item in matches):
+            self.stats.update(session_event='unconfirmed', session_reason='prior_request_unconfirmed')
+            raise RuntimeError('An unfinished tool turn still has an unconfirmed upstream request')
+        if len(matches) == 1:
+            self.stats['previous_cid'] = fp(matches[0]['metadata'][0])
+        return 'client_rewind'
+
+    def _replay_limit(self, reason):
+        return MAX_REWIND_REPLAY_BYTES if reason == 'client_rewind' else self.max_replay_bytes
+
     async def _route(self, transcript, scope, tools, choice, requires_history, generation_timeout):
         messages = transcript.messages
         reply_options = self._reply_options(tools, choice)
@@ -170,8 +195,9 @@ class CatchupRequest:
                              and item['pending'].get('input_hash') == input_hash for item in heads):
             self.stats.update(session_event='unconfirmed', session_reason='prior_request_unconfirmed')
             raise RuntimeError('A cold-start request with the same dialogue is still unconfirmed')
-        if (len(receipts) == 1 and not exact and reason != 'ambiguous_anchor'
-                and (head is None or head['session_key'] == receipts[0]['session_key'])):
+        # 请求正文逐字相同就返回已确认的答复：重复请求必须幂等，
+        # 断点尾部是否唯一、命中哪个会话，都与这次重放无关。
+        if len(receipts) == 1 and not exact:
             cid = fp(receipts[0]['metadata'][0])
             self.stats.update(session_event='resumed', session_reason='receipt_match',
                               previous_cid=cid, session_cid=cid, send_mode='receipt')
@@ -201,25 +227,35 @@ class CatchupRequest:
 
         self.stats.update(routing_decision=reason, anchor_messages=count, session_reason=reason,
                           session_event='blocked', session_cid=None)
-        if reason in {'ambiguous_anchor', 'history_conflict'}:
+        if reason == 'ambiguous_anchor':
             raise RuntimeError('Cannot identify a safe continuation: provide more dialogue history')
         if head is None and requires_history and len(transcript.stamps) < 2:
             self.stats['session_reason'] = 'missing_history'
             raise RuntimeError('An external response ID alone cannot restore the dialogue')
         self.stats['previous_cid'] = fp(head['metadata'][0]) if head else None
+        if reason == 'anchor_miss':
+            reason = self._rewind_reason(transcript, heads)
+        elif reason == 'history_conflict' and head is not None and is_client_rewind(transcript, head['tail']):
+            # 客户端丢弃了未完成的工具轮次又重问：上游那条会话里已经有这次调用，
+            # 不能把新问题接在后面（会让模型以为工具已执行）。另开会话，把客户端
+            # 现存的完整历史发过去。
+            head, offset, count = None, 0, 0
+            reason = 'client_rewind'
+            self.stats.update(routing_decision=reason, session_reason=reason, anchor_messages=count)
         head, offset, reason = await self._select_lease(transcript, heads, head, offset, reason)
         previous = head['metadata'][0] if head else None
         prior_config = head['configuration'] if head else {}
         configuration, overlay = self._configuration(transcript, offset, prior_config, tools, choice)
         full = transcript.render(configuration=self._configuration(transcript, 0, {}, tools, choice)[1],
                                  validate=False)
-        self.stats['full_prompt_bytes'] = len(full.encode())
+        full_bytes = self.stats['full_prompt_bytes'] = len(full.encode())
         replay = not offset and len(transcript.stamps) > 1
         if replay:
             self.stats['fallback_trigger'] = reason
-        if replay and self.stats['full_prompt_bytes'] > self.max_replay_bytes:
-            self.stats.update(session_reason='replay_limit', fallback_trigger=reason)
-            raise RuntimeError('Refusing to automatically replay a long transcript without a usable checkpoint')
+            limit = self.stats['replay_limit_bytes'] = self._replay_limit(reason)
+            if full_bytes > limit:
+                self.stats['session_reason'] = 'replay_limit'
+                raise RuntimeError('Refusing to automatically replay a long transcript without a usable checkpoint')
         self.stats['session_reason'] = 'missing_tool_context'
         sent = transcript.render(offset, configuration=overlay)
         self.stats['session_reason'] = 'account_unavailable'
@@ -247,7 +283,7 @@ class CatchupRequest:
                           sent_messages=len(messages) - offset,
                           sent_roles=[item['role'] for item in messages[offset:]])
         try:
-            response = await asyncio.wait_for(self._generate_prompt(sent, len(full.encode())), generation_timeout)
+            response = await asyncio.wait_for(self._generate_prompt(sent, full_bytes), generation_timeout)
             metadata = list(self.chat.metadata[:3])
             if previous and metadata[0] != previous:
                 raise RuntimeError('Upstream changed the conversation during continuation')

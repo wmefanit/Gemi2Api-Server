@@ -73,7 +73,9 @@ models:
 
 > [!TIP]
 > 管理面板的「一键粘贴 Cookie」支持直接粘贴浏览器里复制的**整段 Cookie**：除 `__Secure-1PSID` / `__Secure-1PSIDTS` 外，`OSID`、`__Secure-OSID`、`SID`、`SAPISID`、`HSID` 等会存进 `GEMINI_EXTRA_COOKIES` 并随请求发给上游。Google 多账号会话缺这些 cookie 会被重定向到 accounts.google.com，表现为「Cookie 保存成功但请求一直挂」。
-> 若初始化探针（建会话 + 读回历史）对某些账号类型误报，可在 `.env` 设 `COOKIE_VALIDATE_ON_INIT=false` 跳过该校验（`init()` 本身仍会验证登录态）。
+> 若初始化探针（建会话 + 读回历史）对某些账号类型误报，可在 `.env` 设 `COOKIE_VALIDATE_ON_INIT=false` 跳过该探针。上游标为未登录的会话仍不会进入账号池；若 SDK 用了失效缓存，会重新尝试配置一次。SDK 的自动刷新从登录成功开始，只能续期现有登录态，不能替代重新登录。设 `COOKIE_INIT_ON_STARTUP=false` 时，首次有业务请求才会初始化并启动刷新。
+>
+> `COOKIE_KEEPALIVE_INTERVAL`（默认 600 秒，0 关闭）：服务按间隔巡检账号池，客户端失效或 SDK 轮换任务停摆就重建。SDK 自己的 `start_auto_refresh` 在任意一次轮换失败后会永久退出，单靠它空闲服务会静默过期；保持服务常驻并开启保活，`__Secure-1PSIDTS` 才会持续被轮换。
 
 1. 安装依赖
 

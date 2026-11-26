@@ -1,14 +1,41 @@
 """为 Task 续接构造与模型和工具配置无关的有序消息锚点。"""
 import hashlib
 import json
+import re
 from collections import defaultdict
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from itertools import product
 
 
 MIN_ANCHOR_MESSAGES = 2
+# 客户端改写过的历史只能靠最近几轮确认；匹配太短时不做续接，改由上层另开会话。
+CONFLICT_MIN_ANCHOR = 3
 MAX_STORED_MESSAGES = 128
 INSTRUCTION_ROLES = {'system', 'developer'}
+# 仅匹配网关添加在开头的思考块，保留回复正文中的同名字面标签。
+THOUGHT_PREFIX = re.compile(r'\A<think>\r?\n.*?\r?\n</think>(?:(?:\r?\n){2}|[ \t\r\n]*\Z)', re.DOTALL)
+# OpenaiGateway 会给只有 tool_calls 的空 assistant 正文补这段占位文案。
+EMPTY_TOOL_CONTENT = '正执行工具'
+# 客户端每轮重写历史里的 user 消息，会把新的提示补充拼进去、旧的裁掉。
+# 这些块和对话内容无关，只有它们前面的正文才是用户真正说过的话。
+VOLATILE_BLOCK = re.compile(
+    r'<system-reminder(?:\s[^>]*?)?>'
+    r'|<runtime-memory-file\b'
+    r'|^Time sampled[^\n]*'
+    r'|^\[MNEMON\]'
+    r'|^\s*§\s*$',
+    re.MULTILINE,
+)
+
+
+def _visible(text):
+    return THOUGHT_PREFIX.sub('', text, count=1).strip()
+
+
+def _stable_head(text):
+    """用户消息里客户端自己会改写的补充块之前的正文。"""
+    match = VOLATILE_BLOCK.search(text)
+    return (text[:match.start()] if match else text).strip()
 
 
 def _canonical(value):
@@ -34,21 +61,31 @@ def _text(content):
 class Stamp:
     semantic: str
     fallback: str
+    legacy: str = ''
+    #: 仅 user 消息有值：去掉客户端每轮改写的补充块后的正文摘要。
+    head: str = ''
+    #: assistant 带了工具调用：客户端若没回工具结果，就不能接到这段之后。
+    tool_turn: bool = False
 
     def agrees(self, other):
         if self.semantic and other.semantic:
-            return self.semantic == other.semantic
+            if (self.semantic == other.semantic or self.legacy == other.semantic
+                    or other.legacy == self.semantic):
+                return True
+            return bool(self.head and self.head == other.head)
         return bool(self.fallback and self.fallback == other.fallback)
 
     def keys(self):
-        return tuple(key for key in (self.semantic, self.fallback) if key)
+        return tuple(key for key in (self.semantic, self.fallback, self.legacy, self.head) if key)
 
     def to_json(self):
-        return asdict(self)
+        return {'semantic': self.semantic, 'fallback': self.fallback, 'head': self.head,
+                'tool_turn': self.tool_turn}
 
     @classmethod
     def from_json(cls, value):
-        return cls(value['semantic'], value['fallback'])
+        return cls(value['semantic'], value['fallback'], '', value.get('head', ''),
+                   bool(value.get('tool_turn')))
 
 
 def _tool_calls(message):
@@ -88,14 +125,23 @@ class Transcript:
                 continue
             speaker = [role, message.get('name'), text]
             fallback = ''
+            legacy = ''
+            head = ''
             if role == 'user':
                 calls_by_id.clear()
                 semantic = speaker
+                head = digest(_stable_head(text))
                 block = f'Human: {text}'
             elif role == 'assistant':
                 calls = _tool_calls(message)
                 calls_by_id = dict(calls)
-                semantic = [*speaker, [call for _, call in calls]]
+                arguments = [call for _, call in calls]
+                visible = _visible(text)
+                if calls and visible == EMPTY_TOOL_CONTENT:
+                    visible = ''
+                semantic = [role, message.get('name'), visible, arguments]
+                if visible != text:
+                    legacy = digest([*speaker, arguments])
                 block = f'Assistant: {text}'
                 for call_id, (_, name, arguments) in calls:
                     block += '\n```tool_call\n' + _canonical({
@@ -117,7 +163,8 @@ class Transcript:
                 block = f'Tool result {label}:\n{text}'
             else:
                 raise ValueError(f'Unsupported cross-gateway message role: {role}')
-            self.stamps.append(Stamp(digest(semantic) if semantic is not None else '', fallback))
+            self.stamps.append(Stamp(digest(semantic) if semantic is not None else '', fallback, legacy,
+                                     head if role == 'user' else '', bool(role == 'assistant' and calls)))
             self.message_indices.append(index)
             self.blocks.append(block)
 
@@ -125,6 +172,20 @@ class Transcript:
         if validate and any(index >= offset for index in self.unpaired):
             raise ValueError('Missing context: a tool result has no matching assistant call')
         return '\n\n'.join([*configuration, *self.blocks[offset:], 'Assistant: '])
+
+
+def is_client_rewind(transcript, saved):
+    """Recognize an earlier completed exchange; never use it as upstream metadata."""
+    history = transcript.stamps[:-1]
+    size = len(history)
+    if transcript.messages[-1]['role'] != 'user' or not MIN_ANCHOR_MESSAGES <= size < len(saved):
+        return False
+    reply = transcript.messages[transcript.message_indices[size - 1]]
+    if reply['role'] != 'assistant' or reply.get('tool_calls') or not _visible(_text(reply.get('content'))):
+        return False
+    # A clipped client can still supply the whole matching portion of an older exchange.
+    return any(all(a.agrees(b) for a, b in zip(history, saved[end - size:end]))
+               for end in range(size, len(saved)))
 
 
 def locate_tail(transcript, sessions):
@@ -159,13 +220,35 @@ def locate_tail(transcript, sessions):
         return None, 0, 0, 'anchor_miss'
     compatible = [item for item in candidates if not item[3]]
     if not compatible:
-        return None, 0, max(item[2] for item in candidates), 'history_conflict'
+        # 客户端会压缩/改写较早的消息（例如丢掉旧的 system-reminder），
+        # 于是前面几轮对不上、最近的几轮却完全一致。只要最近的匹配够长且唯一，
+        # 仍然只补锚点之后的消息：上游保留自己的完整历史，客户端改写的部分不会被发送。
+        longest = max(item[2] for item in candidates)
+        best = [item for item in candidates if item[2] == longest]
+        sessions = {item[0]['session_key'] for item in best}
+        if longest < CONFLICT_MIN_ANCHOR or len(sessions) > 1:
+            return None, 0, longest, 'ambiguous_anchor' if len(sessions) > 1 else 'history_conflict'
+        session, offset, size, _ = best[0]
+        if any(other['session_key'] == session['session_key'] and boundary != offset and length >= size
+               for other, boundary, length, _ in candidates):
+            return None, 0, size, 'ambiguous_anchor'
+        return session, offset, size, 'history_conflict'
     # A repeated short tail near the end must not beat a longer unique match above it.
     longest = max(item[2] for item in compatible)
     best = [item for item in compatible if item[2] == longest]
     if len(best) != 1:
-        return None, 0, longest, 'ambiguous_anchor'
+        # 客户端重写掉装饰后，被放弃的旧断点和新断点可能看起来一模一样。
+        # 只有「最近一次真正推进过的断点」严格更新时才敢选它，否则保持不猜。
+        newest = max(item[0].get('updated_at') or 0 for item in best)
+        fresh = [item for item in best if (item[0].get('updated_at') or 0) == newest]
+        if not newest or len(fresh) != 1:
+            return None, 0, longest, 'ambiguous_anchor'
+        best = fresh
     session, offset, size, _ = best[0]
+    # 上一轮是工具调用、客户端却拿用户消息接着说：那一轮的工具结果已经丢了，
+    # 接上去会让模型看到一段它以为已完成、客户端其实没有的调用。
+    if session['tail'][-1].tool_turn and transcript.messages[-1]['role'] != 'tool':
+        return None, 0, size, 'anchor_miss'
     # 同一断点的重复片段不能仅因第一次出现在裁剪边界就优先命中。
     if any(other['session_key'] == session['session_key'] and boundary != offset and length >= size
            for other, boundary, length, _ in candidates):

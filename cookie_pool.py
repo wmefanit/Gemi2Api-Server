@@ -36,7 +36,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set
 
 from gemini_webapi import GeminiClient
-from gemini_webapi.exceptions import TemporarilyBlockedError
+from gemini_webapi.exceptions import AuthError, TemporarilyBlockedError
 
 try:
 	from curl_cffi.curl import CurlError as CurlError
@@ -178,6 +178,14 @@ AUTH_FAILURE_HINTS = (
 
 class CookiePoolUnavailable(RuntimeError):
 	"""池里没有任何账号可借（配置为空、全部冷却或全部初始化失败）。"""
+
+
+class CookiePoolUnauthenticated(CookiePoolUnavailable):
+	"""本次可选账号的登录均被拒绝。"""
+
+
+def _is_unauthenticated(client: Any) -> bool:
+	return getattr(getattr(client, "account_status", None), "name", None) == "UNAUTHENTICATED"
 
 
 def mask_secret(value: str, keep: int = 4) -> str:
@@ -382,6 +390,7 @@ class ClientSlot:
 		self.successes = 0
 		self.failures = 0
 		self.account_failures = 0
+		self.auth_failed = False
 		self.cooldown_until = 0.0
 		self.last_used = 0.0
 		self.last_error = ""
@@ -408,10 +417,12 @@ class CookieLease:
 		return self.slot.entry.name
 
 	def succeed(self) -> None:
-		self._pool.report_success(self.slot)
+		if self.slot.client is self.client:
+			self._pool.report_success(self.slot)
 
 	def fail(self, error: BaseException) -> None:
-		self._pool.report_failure(self.slot, error)
+		if self.slot.client is self.client:
+			self._pool.report_failure(self.slot, error)
 
 	def release(self) -> None:
 		"""归还账号（幂等）。"""
@@ -498,6 +509,53 @@ class CookiePool:
 	def labels(self) -> List[str]:
 		return [slot.entry.name for slot in self.slots]
 
+	@staticmethod
+	def _refresh_alive(client: Any) -> bool:
+		"""SDK 的定时轮换任务还在跑吗（一旦轮换失败它会把自己置空并永久停摆）。"""
+		task = getattr(client, "refresh_task", None)
+		return task is not None and not task.done()
+
+	def _cache_rotated(self, slot: ClientSlot) -> bool:
+		"""缓存里的 1PSIDTS 是否已经不是配置里那条（即真的换到过新值）。"""
+		if self.psidts_cache is None:
+			return False
+		try:
+			cached = (self.psidts_cache(slot.entry.psid) or "").strip()
+		except Exception:
+			return False
+		return bool(cached) and cached != slot.entry.psidts
+
+	async def keepalive_once(self) -> List[str]:
+		"""重建已失效或轮换停摆的客户端。
+
+		只靠 SDK 自己的 start_auto_refresh 不够：任何一次轮换失败（网络抖动、401）
+		都会让那个循环退出而不重启，会话随后过期。这里按槽位巡检并重建，
+		让 1PSIDTS 继续被轮换，服务才能长期不换 Cookie。
+		"""
+		rebuilt: List[str] = []
+		for slot in self.slots:
+			client = slot.client
+			if client is not None:
+				if not _is_unauthenticated(client) and self._refresh_alive(client):
+					logger.info(
+						"账号 %s 保活巡检：轮换任务在跑，缓存 1PSIDTS %s",
+						slot.entry.name,
+						"已更新" if self._cache_rotated(slot) else "未更新",
+					)
+					continue
+				slot.client = None
+				await _safe_close(client)
+			if not slot.available():
+				continue
+			try:
+				await self._ensure_client(slot)
+				rebuilt.append(slot.entry.name)
+			except Exception as e:
+				logger.warning("账号 %s 保活重建失败：%s", slot.entry.name, e)
+		if rebuilt:
+			logger.info("账号池保活重建：%s", "，".join(rebuilt))
+		return rebuilt
+
 	def _busy(self, slot: ClientSlot) -> int:
 		"""在途请求数 + 是否正在初始化：初始化可能要几十秒，别让并发请求排在它后面干等。"""
 		return slot.inflight + (1 if slot.init_lock.locked() else 0)
@@ -523,6 +581,7 @@ class CookiePool:
 			raise CookiePoolUnavailable("没有配置任何 Gemini 账号（SECURE_1PSID 或 GEMINI_COOKIES）")
 
 		skipped: Set[str] = set(exclude or set())
+		eligible = [slot for slot in self.slots if slot.entry.psid not in skipped]
 		errors: List[str] = []
 		waited = False
 		for _ in range(len(self.slots) * 2):
@@ -545,14 +604,16 @@ class CookiePool:
 				# 只有「cookie 确实失效」才配长冷却。握手超时、SSL 中断这类抖动按普通
 				# 退避处理：之前一律 permanent=True，一次 curl(35) 就让账号冷 300s，
 				# 表现为服务莫名其妙整体 503 五分钟，而账号其实完全正常。
-				self.report_failure(slot, e, permanent=looks_like_auth_failure(str(e)))
+				if slot.available():
+					self.report_failure(slot, e, permanent=isinstance(e, CookiePoolUnauthenticated) or looks_like_auth_failure(str(e)))
 				continue
 			slot.inflight += 1
 			slot.last_used = time.time()
 			return CookieLease(self, slot, client)
 
 		detail = "；".join(errors) if errors else "全部账号处于冷却或无可用账号"
-		raise CookiePoolUnavailable(f"没有可用的 Gemini 账号：{detail}")
+		error_type = CookiePoolUnauthenticated if eligible and all(slot.auth_failed for slot in eligible) else CookiePoolUnavailable
+		raise error_type(f"没有可用的 Gemini 账号：{detail}")
 
 	async def _psidts_attempts(self, slot: ClientSlot) -> List[tuple]:
 		"""先试配置里的 1PSIDTS，再试缓存（去重）。
@@ -576,19 +637,26 @@ class CookiePool:
 
 	async def _ensure_client(self, slot: ClientSlot) -> GeminiClient:
 		"""拿到（必要时初始化）某个账号的客户端，并发下只初始化一次。"""
-		if slot.client is not None:
+		if slot.client is not None and not _is_unauthenticated(slot.client):
 			return slot.client
 
 		async with slot.init_lock:
+			if not slot.available():
+				raise CookiePoolUnavailable("账号正在冷却")
 			if slot.client is not None:
-				return slot.client
+				if not _is_unauthenticated(slot.client):
+					return slot.client
+				stale, slot.client = slot.client, None
+				await _safe_close(stale)
 
 			attempts = await self._psidts_attempts(slot)
 			if not attempts:
 				raise CookiePoolUnavailable(f"账号 {slot.entry.name} 没有可用的 1PSIDTS")
 
 			last_error: Optional[BaseException] = None
-			for source, psidts in attempts:
+			retried_sdk_cache = False
+			while attempts:
+				source, psidts = attempts.pop(0)
 				client = None
 				try:
 					logger.info("初始化账号 %s（%s 1PSIDTS）", slot.entry.name, source)
@@ -599,18 +667,34 @@ class CookiePool:
 					# gemini_webapi 只在 init 成功后才使用 timeout，init 本身卡住（如握手/重定向挂起）时会无限等待，
 					# 这里在外层兜一个总超时，超时按普通初始化失败处理，继续尝试下一个 1PSIDTS 来源。
 					try:
-						await asyncio.wait_for(client.init(timeout=self.init_timeout), timeout=self.init_timeout)
+						await asyncio.wait_for(client.init(timeout=self.init_timeout, auto_refresh=True), timeout=self.init_timeout)
 					except asyncio.TimeoutError as te:
 						raise TimeoutError(f"client.init 超过 {self.init_timeout:.0f}s 未完成") from te
+					if _is_unauthenticated(client):
+						# SDK 可能把带页面令牌的访客会话当作 init 成功。若它用了缓存，
+						# 用户状态检查可能刚清掉旧缓存；用新客户端再尝试配置一次。
+						if not retried_sdk_cache and getattr(client, "_cookie_source", "").startswith("Cache"):
+							retried_sdk_cache = True
+							attempts.insert(0, (source, psidts))
+							logger.info("账号 %s 的 SDK 缓存未登录，重新尝试配置一次", slot.entry.name)
+						raise AuthError("UNAUTHENTICATED: Gemini 拒绝登录态")
 					if self.install_shim is not None:
 						self.install_shim(client)
 					if self.validator is not None:
 						await self.validator(client, f"cookie-pool:{slot.entry.name}:{source}")
+					if _is_unauthenticated(client):
+						raise AuthError("UNAUTHENTICATED: Gemini 拒绝登录态")
 					self._apply_stall_budget(client)
 					slot.client = client
+					slot.auth_failed = False
 					slot.cooldown_until = 0.0
 					slot.last_error = ""
-					logger.info("账号 %s 初始化成功（%s 1PSIDTS）", slot.entry.name, source)
+					logger.info(
+						"账号 %s 初始化成功（%s 1PSIDTS，自动轮换%s）",
+						slot.entry.name,
+						source,
+						"进行中" if self._refresh_alive(client) else "未启动",
+					)
 					return client
 				except Exception as e:
 					last_error = e
@@ -618,7 +702,8 @@ class CookiePool:
 					if client is not None:
 						await _safe_close(client)
 
-			raise CookiePoolUnavailable(f"账号 {slot.entry.name} 初始化失败：{last_error}") from last_error
+			error_type = CookiePoolUnauthenticated if isinstance(last_error, AuthError) else CookiePoolUnavailable
+			raise error_type(f"账号 {slot.entry.name} 初始化失败：{last_error}") from last_error
 
 	async def warm_up(self) -> None:
 		"""启动时预热所有账号（每个账号一次 init，可选一次校验）。"""
@@ -659,6 +744,7 @@ class CookiePool:
 		slot.successes += 1
 		slot.failures = 0
 		slot.account_failures = 0
+		slot.auth_failed = False
 		slot.cooldown_until = 0.0
 		slot.last_error = ""
 
@@ -671,6 +757,10 @@ class CookiePool:
 		slot.failures += 1
 		slot.last_error = str(error)[:300]
 		transient_network = is_transient_network_failure(error)
+		slot.auth_failed = not transient_network and (
+			isinstance(error, (AuthError, CookiePoolUnauthenticated)) or _is_unauthenticated(slot.client)
+			or looks_like_auth_failure(slot.last_error)
+		)
 		if transient_network:
 			# SSL/出口 1060 是网络路径状态，不是账号状态；代理可换出口，立刻允许重试。
 			delay = 0.0
@@ -690,7 +780,7 @@ class CookiePool:
 
 		client = slot.client
 		dropped = ""
-		if client is not None and looks_like_auth_failure(slot.last_error):
+		if client is not None and slot.auth_failed:
 			slot.client = None
 			dropped = "，已丢弃会话待重建"
 			_schedule_close(client)
@@ -707,7 +797,7 @@ class CookiePool:
 	def primary_client(self) -> Optional[GeminiClient]:
 		"""取一个现成的客户端（不发请求、不初始化），图片代理这类旁路调用用。"""
 		for slot in self.slots:
-			if slot.client is not None:
+			if slot.client is not None and not _is_unauthenticated(slot.client):
 				return slot.client
 		return None
 

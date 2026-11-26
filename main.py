@@ -90,6 +90,7 @@ gemini_pool_lock = asyncio.Lock()
 request_registry = RequestRegistry()
 #: 当前请求的 id，写进日志和响应头，用来把一次调用在几十行日志里串起来
 REQUEST_ID: ContextVar[str] = ContextVar("request_id", default="-")
+MAX_HTTP_FRESH_REPLAY_BYTES = 256 * 1024
 
 
 def _env_number(name: str, default, cast=float):
@@ -134,21 +135,45 @@ async def _init_gemini_client_background():
 		logger.warning(f"Gemini client init failed (service running without API access): {e}")
 
 
+async def _cookie_keepalive_loop():
+	"""周期巡检账号池：SDK 的轮换任务停摆或会话失效时重建客户端。
+
+	没有这道巡检，空闲的服务不会轮换 1PSIDTS，登录态过期后只能重新导 Cookie。
+	"""
+	while True:
+		await asyncio.sleep(COOKIE_KEEPALIVE_INTERVAL)
+		pool = gemini_pool
+		if pool is None:
+			continue
+		try:
+			await pool.keepalive_once()
+		except Exception as e:
+			logger.warning("账号池保活异常：%s", e)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
 	"""Start Gemini client init in background; do not block FastAPI startup."""
 	if TASK_CATCHUP_DB and API_KEY:
 		get_task_session_store(TASK_CATCHUP_DB)
-		logger.info("gemini_catchup enabled route=/v1/chat/completions max_replay_bytes=%d", MAX_REPLAY_BYTES)
-	init_task = asyncio.create_task(_init_gemini_client_background())
+		logger.info("gemini_catchup enabled route=/v1/chat/completions max_fresh_replay_bytes=%d max_account_replay_bytes=%d",
+			MAX_HTTP_FRESH_REPLAY_BYTES, MAX_REPLAY_BYTES)
+	init_task = asyncio.create_task(_init_gemini_client_background()) if COOKIE_INIT_ON_STARTUP else None
+	keepalive_task = asyncio.create_task(_cookie_keepalive_loop()) if COOKIE_KEEPALIVE_INTERVAL > 0 else None
 	try:
 		yield
 	finally:
 		# Wait for background init to finish before cleaning up (or cancel if still running)
-		if not init_task.done():
+		if init_task is not None and not init_task.done():
 			init_task.cancel()
 			try:
 				await init_task
+			except asyncio.CancelledError:
+				pass
+		if keepalive_task is not None and not keepalive_task.done():
+			keepalive_task.cancel()
+			try:
+				await keepalive_task
 			except asyncio.CancelledError:
 				pass
 		global gemini_client, gemini_pool
@@ -260,7 +285,11 @@ COOKIE_COOLDOWN_MAX = max(COOKIE_COOLDOWN_BASE, float(_env_number("COOKIE_COOLDO
 COOKIE_STALL_TIMEOUT = float(_env_number("COOKIE_STALL_TIMEOUT", 60.0))
 COOKIE_COOLDOWN_WAIT = float(_env_number("COOKIE_COOLDOWN_WAIT", 20.0))
 COOKIE_VALIDATE_ON_INIT = os.environ.get("COOKIE_VALIDATE_ON_INIT", "true").lower() == "true"
+COOKIE_INIT_ON_STARTUP = os.environ.get("COOKIE_INIT_ON_STARTUP", "true").lower() == "true"
 COOKIE_EAGER_INIT = os.environ.get("COOKIE_EAGER_INIT", "false").lower() == "true"
+# 账号池保活巡检间隔（秒，0=关闭）。SDK 的轮换循环一旦失败就永久停摆，
+# 空闲服务也不会自己续期，所以由服务端定期重建客户端。
+COOKIE_KEEPALIVE_INTERVAL = max(0.0, float(_env_number("COOKIE_KEEPALIVE_INTERVAL", 600.0)))
 SECRET_FILE_PATH = os.path.join(os.path.dirname(__file__), "secrets", "proxy_secret")
 GEMINI_COOKIE_PATH = os.path.join(os.path.dirname(__file__), "secrets")
 SESSION_VALIDATION_PROMPT = "Reply with exactly OK."
@@ -1310,6 +1339,13 @@ class ChatCatchupRequest(CatchupRequest):
 		self.wire_count = 0
 		self.output = None
 
+	def _replay_limit(self, reason):
+		# A self-contained HTTP history needs no checkpoint to open a fresh chat.
+		# Large instruction/tool blocks count towards this budget, even with a short dialogue.
+		if reason in {'anchor_miss', 'insufficient_anchor', 'client_rewind', 'history_conflict'}:
+			return MAX_HTTP_FRESH_REPLAY_BYTES
+		return super()._replay_limit(reason)
+
 	async def _pool(self):
 		if self.pool is None:
 			self.pool = await get_gemini_pool()
@@ -1407,9 +1443,11 @@ async def create_catchup_completion(request, spec, api_key, completion_id, creat
 	finally:
 		stats = worker.stats
 		logger.info(
-			"gemini_catchup request_id=%r event=%s reason=%s send_mode=%s anchor=%d sent=%d previous_cid=%s cid=%s",
-			REQUEST_ID.get(), stats.get('session_event'), stats.get('session_reason'), stats.get('send_mode'),
-			stats.get('anchor_messages', 0), stats.get('sent_messages', 0), stats.get('previous_cid'), stats.get('session_cid'),
+			"gemini_catchup request_id=%r event=%s reason=%s trigger=%s send_mode=%s anchor=%d sent=%d previous_cid=%s cid=%s full_bytes=%s replay_limit_bytes=%s",
+			REQUEST_ID.get(), stats.get('session_event'), stats.get('session_reason'), stats.get('fallback_trigger'),
+			stats.get('send_mode'), stats.get('anchor_messages', 0), stats.get('sent_messages', 0),
+			stats.get('previous_cid'), stats.get('session_cid'),
+			stats.get('full_prompt_bytes'), stats.get('replay_limit_bytes'),
 		)
 	choice = result['choices'][0]
 	message = choice['message']
