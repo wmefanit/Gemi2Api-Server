@@ -16,7 +16,7 @@ from gateway_catchup import MODEL, RoutedCatchupTransport
 from gateway_catchup_probe import record_step
 from safeledger_catchup import CatchupRun
 from session_probe import fp, metadata_summary
-from task_session_store import TaskSessionStore
+from task_session_store import StoreBusy, TaskSessionStore
 from task_transcript import Transcript, digest, locate_tail
 
 
@@ -372,13 +372,23 @@ def test_unconfirmed_request_blocks_equivalent_resume_after_worker_restart(trans
     assert not pool.calls
 
 
-def test_shared_store_rejects_concurrent_generation(tmp_path):
+def test_shared_store_queues_a_second_gateway_and_times_out_resolutely(tmp_path):
     first = TaskSessionStore(tmp_path / 'shared.sqlite')
     second = TaskSessionStore(first.path)
-    with first.serialized(), pytest.raises(BlockingIOError), second.serialized():
-        pytest.fail('store lock did not exclude a second gateway')
-    with second.serialized():
-        assert second.list_scope('project') == []
+
+    async def run():
+        order = []
+        async with first.serialized():
+            order.append('first')
+            with pytest.raises(StoreBusy):
+                async with second.serialized(timeout=0.1):
+                    pytest.fail('等待超时后不应再拿到锁')
+        async with second.serialized(timeout=1):
+            order.append('second')
+        return order
+
+    assert asyncio.run(run()) == ['first', 'second']
+    assert second.list_scope('project') == []
 
 
 def test_unconfirmed_first_prompt_does_not_get_resent_with_changed_config(transports):

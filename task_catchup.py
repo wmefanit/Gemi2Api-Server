@@ -38,7 +38,7 @@ class CatchupRequest:
         transcript = Transcript(messages)
         self.model, self.spec = model, spec or MODELS[model]
         self.stats['session_reason'] = 'store_busy'
-        with self.store.serialized():
+        async with self.store.serialized():
             try:
                 return await self._route(transcript, pool_scope, tools, tool_choice, requires_history, generation_timeout)
             finally:

@@ -1,13 +1,26 @@
 """Task 会话断点的私有 SQLite 存储。"""
 import fcntl
 import json
+import logging
 import os
 import sqlite3
 import time
-from contextlib import closing, contextmanager
+import asyncio
+from contextlib import asynccontextmanager, closing
 from pathlib import Path
 
 from task_transcript import MAX_STORED_MESSAGES, Stamp
+
+logger = logging.getLogger(__name__)
+
+
+class StoreBusy(RuntimeError):
+    """等待其它请求释放会话库超时。"""
+
+
+# 一次请求会占着会话库直到上游返回。并发请求应当排队等待，
+# 而不是一撞锁就报 503；等待上限略大于一次生成的最长耗时。
+STORE_WAIT = float(os.environ.get('TASK_CATCHUP_STORE_WAIT', '240') or 240)
 
 
 class TaskSessionStore:
@@ -44,11 +57,30 @@ class TaskSessionStore:
             )''')
             db.execute('CREATE INDEX IF NOT EXISTS task_checkpoints_scope ON task_checkpoints(pool_scope)')
 
-    @contextmanager
-    def serialized(self):
+    @asynccontextmanager
+    async def serialized(self, timeout=None):
+        """独占会话库；被占用时排队等待，超过上限才失败。
+
+        等待必须是可让出事件循环的：并发请求在同一个进程里，
+        用阻塞 sleep 等待会把事件循环锁死，持有者永远跑不完。
+        """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + (STORE_WAIT if timeout is None else timeout)
         fd = os.open(self.path.with_suffix(self.path.suffix + '.lock'), os.O_CREAT | os.O_RDWR, 0o600)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            waited = False
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    remaining = deadline - loop.time()
+                    if remaining <= 0:
+                        raise StoreBusy('另一个请求仍占用会话库')
+                    if not waited:
+                        waited = True
+                        logger.info('会话库被占用，排队等待其它请求完成')
+                    await asyncio.sleep(min(0.05, remaining))
             yield
         finally:
             os.close(fd)
