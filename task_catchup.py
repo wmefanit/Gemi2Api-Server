@@ -9,6 +9,11 @@ from gemini_models import BUILTIN_MODELS, build_model_arg
 from gemini_tools import parse_tool_calls
 from task_readback import completed_turn
 from task_transcript import MAX_STORED_MESSAGES, Stamp, Transcript, digest, is_client_rewind, locate_tail
+from task_session_store import StoreBusy
+
+
+class SessionMoved(RuntimeError):
+    """读完断点、拿到会话锁之后，发现这段对话已经落到别的会话上。"""
 
 
 MODEL = 'gemini-4-hydrogen-task'
@@ -38,11 +43,23 @@ class CatchupRequest:
         transcript = Transcript(messages)
         self.model, self.spec = model, spec or MODELS[model]
         self.stats['session_reason'] = 'store_busy'
-        async with self.store.serialized():
-            try:
-                return await self._route(transcript, pool_scope, tools, tool_choice, requires_history, generation_timeout)
-            finally:
-                self._release()
+        # 只锁这一段对话：不同对话并行，同一对话排队。锁在读完断点后才知道
+        # 归属哪个会话，所以先读一次定位，拿到锁后再由 _route 复核。
+        for _ in range(3):
+            key = self._lock_key(transcript, pool_scope)
+            async with self.store.session_locked(key):
+                try:
+                    return await self._route(transcript, pool_scope, tools, tool_choice, requires_history,
+                                             generation_timeout, key)
+                except SessionMoved:
+                    continue
+                finally:
+                    self._release()
+        raise StoreBusy('会话状态在定位与加锁之间变化，请重试')
+
+    def _lock_key(self, transcript, scope):
+        head, _, _, _ = locate_tail(transcript, self.store.list_scope(scope))
+        return head['session_key'] if head else f'scope:{scope}'
 
     def _release(self):
         if self.lease is not None:
@@ -179,7 +196,7 @@ class CatchupRequest:
     def _replay_limit(self, reason):
         return MAX_REWIND_REPLAY_BYTES if reason == 'client_rewind' else self.max_replay_bytes
 
-    async def _route(self, transcript, scope, tools, choice, requires_history, generation_timeout):
+    async def _route(self, transcript, scope, tools, choice, requires_history, generation_timeout, locked_key):
         messages = transcript.messages
         reply_options = self._reply_options(tools, choice)
         request_hash = digest([self.model, self.spec.hex_id, self.spec.mode, self.spec.feature, self.spec.think_wire,
@@ -187,6 +204,8 @@ class CatchupRequest:
         input_hash = digest([stamp.to_json() for stamp in transcript.stamps])
         heads = self.store.list_scope(scope)
         head, offset, count, reason = locate_tail(transcript, heads)
+        if (head['session_key'] if head else f'scope:{scope}') != locked_key:
+            raise SessionMoved()
         exact = [item for item in heads if item['pending']
                  and item['pending']['request_hash'] == request_hash]
         receipts = [item for item in heads if len(transcript.stamps) >= 2 and item['receipt']
@@ -221,7 +240,7 @@ class CatchupRequest:
             self._release()
             heads = self.store.list_scope(scope)
             head, offset, count, reason = locate_tail(transcript, heads)
-            if head is None or head['session_key'] != pending_head['session_key']:
+            if head is None or head['session_key'] not in {pending_head['session_key'], locked_key}:
                 self.stats.update(session_event='blocked', session_reason='reconciled_but_history_diverged')
                 raise RuntimeError('Retry the prior request or provide its confirmed reply')
 

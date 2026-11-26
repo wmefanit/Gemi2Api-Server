@@ -372,22 +372,25 @@ def test_unconfirmed_request_blocks_equivalent_resume_after_worker_restart(trans
     assert not pool.calls
 
 
-def test_shared_store_queues_a_second_gateway_and_times_out_resolutely(tmp_path):
+def test_shared_store_queues_one_conversation_and_runs_another_in_parallel(tmp_path):
     first = TaskSessionStore(tmp_path / 'shared.sqlite')
     second = TaskSessionStore(first.path)
 
     async def run():
         order = []
-        async with first.serialized():
+        async with first.session_locked('conversation', timeout=5):
             order.append('first')
             with pytest.raises(StoreBusy):
-                async with second.serialized(timeout=0.1):
+                async with second.session_locked('conversation', timeout=0.1):
                     pytest.fail('等待超时后不应再拿到锁')
-        async with second.serialized(timeout=1):
+            # 另一段对话不受这把锁影响
+            async with second.session_locked('other-conversation', timeout=1):
+                order.append('parallel')
+        async with second.session_locked('conversation', timeout=1):
             order.append('second')
         return order
 
-    assert asyncio.run(run()) == ['first', 'second']
+    assert asyncio.run(run()) == ['first', 'parallel', 'second']
     assert second.list_scope('project') == []
 
 

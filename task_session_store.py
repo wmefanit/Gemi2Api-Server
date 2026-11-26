@@ -1,5 +1,6 @@
 """Task 会话断点的私有 SQLite 存储。"""
 import fcntl
+import hashlib
 import json
 import logging
 import os
@@ -21,6 +22,9 @@ class StoreBusy(RuntimeError):
 # 一次请求会占着会话库直到上游返回。并发请求应当排队等待，
 # 而不是一撞锁就报 503；等待上限略大于一次生成的最长耗时。
 STORE_WAIT = float(os.environ.get('TASK_CATCHUP_STORE_WAIT', '240') or 240)
+
+# 同一进程内按会话排队；跨进程靠每个会话一个 flock 文件。
+_LOCKS = {}
 
 
 class TaskSessionStore:
@@ -58,32 +62,46 @@ class TaskSessionStore:
             db.execute('CREATE INDEX IF NOT EXISTS task_checkpoints_scope ON task_checkpoints(pool_scope)')
 
     @asynccontextmanager
-    async def serialized(self, timeout=None):
-        """独占会话库；被占用时排队等待，超过上限才失败。
+    async def session_locked(self, key, timeout=None):
+        """只锁一个会话：不同会话并行，同一会话排队。
 
-        等待必须是可让出事件循环的：并发请求在同一个进程里，
-        用阻塞 sleep 等待会把事件循环锁死，持有者永远跑不完。
+        会话内认不出归属时（冷启动、歧义）传 scope: 前缀的 key，让建会话这件事串行。
+        等待必须让出事件循环，否则同一进程里持有者永远跑不完。
         """
         loop = asyncio.get_running_loop()
         deadline = loop.time() + (STORE_WAIT if timeout is None else timeout)
-        fd = os.open(self.path.with_suffix(self.path.suffix + '.lock'), os.O_CREAT | os.O_RDWR, 0o600)
+        guard = _LOCKS.setdefault((str(self.path), key), asyncio.Lock())
         try:
-            waited = False
-            while True:
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except BlockingIOError:
-                    remaining = deadline - loop.time()
-                    if remaining <= 0:
-                        raise StoreBusy('另一个请求仍占用会话库')
-                    if not waited:
-                        waited = True
-                        logger.info('会话库被占用，排队等待其它请求完成')
-                    await asyncio.sleep(min(0.05, remaining))
-            yield
+            await asyncio.wait_for(guard.acquire(), max(0.001, deadline - loop.time()))
+        except (asyncio.TimeoutError, TimeoutError):
+            raise StoreBusy('同一个会话仍在生成')
+        try:
+            name = hashlib.sha256(key.encode()).hexdigest()[:32] + '.lock'
+            fd = os.open(self._lock_dir() / name, os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                waited = False
+                while True:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        remaining = deadline - loop.time()
+                        if remaining <= 0:
+                            raise StoreBusy('另一个进程仍持有同一个会话')
+                        if not waited:
+                            waited = True
+                            logger.info('会话 %s 正在生成，排队等待', key[:8])
+                        await asyncio.sleep(min(0.05, remaining))
+                yield
+            finally:
+                os.close(fd)
         finally:
-            os.close(fd)
+            guard.release()
+
+    def _lock_dir(self):
+        path = self.path.with_suffix(self.path.suffix + '.locks')
+        path.mkdir(mode=0o700, exist_ok=True)
+        return path
 
     def list_scope(self, pool_scope):
         with closing(self._connect()) as db:
