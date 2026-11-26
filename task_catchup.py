@@ -134,8 +134,10 @@ class CatchupRequest:
     def _commit(self, head, pending, metadata, text):
         if len(metadata) != 3 or not all(isinstance(value, str) and value for value in metadata):
             raise RuntimeError('Incomplete upstream conversation metadata')
-        text, calls = self._reply_parts(text, pending, metadata)
+        text, calls, thoughts = self._reply_parts(text, pending, metadata)
         reply = {'role': 'assistant', 'content': text or None}
+        if thoughts:
+            reply['reasoning_content'] = thoughts
         for index, call in enumerate(calls):
             call['id'] = 'call_' + digest([metadata, index])[:24]
         if calls:
@@ -157,7 +159,7 @@ class CatchupRequest:
         return {}
 
     def _reply_parts(self, text, pending, metadata):
-        return parse_tool_calls(text)
+        return (*parse_tool_calls(text), '')
 
     async def _recover(self, head):
         if not head['metadata']:
@@ -233,16 +235,22 @@ class CatchupRequest:
                 raise RuntimeError('Original pending session is unavailable')
             recovered = await self._recover(pending_head)
             if recovered is None:
-                raise RuntimeError('Prior upstream request still needs reconciliation')
-            if exact:
+                # 客户端已经带着新消息继续往下走了。上一轮没拿到回执，但没必要
+                # 把整段对话永久卡在 409 上：按现有断点继续，最坏情况是上游多留
+                # 一句没被回答的用户消息。
+                self.stats.update(unconfirmed_continued=True)
+                # 上一轮那个 chat 会话作废，重新借号再开一段，避免同时挂着两个。
+                self._release()
+            elif exact:
                 self.stats['send_mode'] = 'readback'
                 return recovered
-            self._release()
-            heads = self.store.list_scope(scope)
-            head, offset, count, reason = locate_tail(transcript, heads)
-            if head is None or head['session_key'] not in {pending_head['session_key'], locked_key}:
-                self.stats.update(session_event='blocked', session_reason='reconciled_but_history_diverged')
-                raise RuntimeError('Retry the prior request or provide its confirmed reply')
+            else:
+                self._release()
+                heads = self.store.list_scope(scope)
+                head, offset, count, reason = locate_tail(transcript, heads)
+                if head is None or head['session_key'] not in {pending_head['session_key'], locked_key}:
+                    self.stats.update(session_event='blocked', session_reason='reconciled_but_history_diverged')
+                    raise RuntimeError('Retry the prior request or provide its confirmed reply')
 
         self.stats.update(routing_decision=reason, anchor_messages=count, session_reason=reason,
                           session_event='blocked', session_cid=None)

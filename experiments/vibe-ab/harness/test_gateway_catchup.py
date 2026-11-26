@@ -17,7 +17,7 @@ from gateway_catchup_probe import record_step
 from safeledger_catchup import CatchupRun
 from session_probe import fp, metadata_summary
 from task_session_store import StoreBusy, TaskSessionStore
-from task_transcript import Transcript, digest, locate_tail
+from task_transcript import Transcript, _visible, digest, locate_tail
 
 
 EVIDENCE = Path(__file__).resolve().parent.parent / 'evidence'
@@ -54,6 +54,12 @@ def head(key, *messages):
 
 
 def test_anchor_needs_multiple_messages_and_matches_only_confirmed_tail():
+    # 思考块的几种写法都要能剥掉，正文中间的 <think> 不能动。
+    for raw in ('<think>\nplan\n</think>\n\nACK', '<think>\nplan\n</think>\nACK',
+                '<think> plan </think>ACK', '<think>\nplan\n\nACK'):
+        assert _visible(raw) == 'ACK', raw
+    assert _visible('ACK\n\n<think>literal</think>') == 'ACK\n\n<think>literal</think>'
+
     saved = head('a', user('first'), assistant('ACK'), user('last'), assistant('done'))
     for messages in ([assistant('done'), user('next')],
                      [user('first'), assistant('ACK'), user('next')]):
@@ -367,9 +373,10 @@ def test_unconfirmed_request_blocks_equivalent_resume_after_worker_restart(trans
     status, _, stats = send(a, messages)
     assert status == 0 and stats['session_event'] == 'unconfirmed'
     a, pool = transports()
+    # 读不回确认记录时不能再把整段对话永久停在 409：照原样再发一次，
+    # 最坏情况是上游多一句没被回答的用户消息。
     status, _, stats = send(a, messages, model='gemini-4-hydrogen')
-    assert status == 0 and stats['session_reason'] == 'prior_request_unconfirmed'
-    assert not pool.calls
+    assert status == 200 and stats.get('unconfirmed_continued')
 
 
 def test_shared_store_queues_one_conversation_and_runs_another_in_parallel(tmp_path):
@@ -392,6 +399,19 @@ def test_shared_store_queues_one_conversation_and_runs_another_in_parallel(tmp_p
 
     assert asyncio.run(run()) == ['first', 'parallel', 'second']
     assert second.list_scope('project') == []
+
+
+def test_unconfirmed_continuation_does_not_block_the_conversation(transports):
+    a, pool = transports()
+    reply, _ = accepted(a, [user('first')])
+    pool.error = RuntimeError('upstream 502')
+    status, _, stats = send(a, [user('first'), reply, user('second')])
+    assert status == 0 and stats['session_reason'] == 'upstream_unconfirmed'
+    # 客户端没拿到回复，直接带着新问题继续；不该被 409 卡死
+    pool.error = None
+    reply2, stats2 = accepted(a, [user('first'), reply, user('second'), user('third')])
+    assert stats2['session_event'] == 'resumed' and stats2.get('unconfirmed_continued')
+    assert reply2['content']
 
 
 def test_unconfirmed_first_prompt_does_not_get_resent_with_changed_config(transports):
