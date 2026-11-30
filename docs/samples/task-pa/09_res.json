@@ -1,0 +1,19 @@
+{
+ "url": "https://geminiweb-pa.clients6.google.com/v1/processSession?VER=8&gsessionid=<redacted>&SID=<redacted>&RID=<redacted>&AID=18&zx=<redacted>&t=<redacted>",
+ "status": 200,
+ "headers": {
+  "access-control-expose-headers": "content-encoding,date,server,content-length,vary,vary,vary",
+  "access-control-allow-credentials": "true",
+  "x-content-type-options": "nosniff",
+  "alt-svc": "h3=\":443\"; ma=2592000,h3-29=\":443\"; ma=2592000",
+  "access-control-allow-origin": "https://gemini.google.com",
+  "server-timing": "l2gfet4t7; dur=2",
+  "date": "Mon, 30 Nov 2026 16:37:44 GMT",
+  "x-xss-protection": "0",
+  "content-type": "text/plain; charset=utf-8",
+  "vary": "origin, referer, x-origin",
+  "server": "ESF",
+  "x-frame-options": "SAMEORIGIN"
+ },
+ "body": "9\n[1,18,7]\n"
+}

@@ -1,0 +1,6 @@
+{
+ "url": "https://geminiweb-pa.clients6.google.com/v1/processSession?VER=8&gsessionid=<redacted>&SID=<redacted>&RID=<redacted>&TYPE=terminate&zx=<redacted>",
+ "status": 200,
+ "headers": {},
+ "body": ""
+}

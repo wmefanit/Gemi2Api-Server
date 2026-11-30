@@ -1,0 +1,21 @@
+{
+ "url": "https://geminiweb-pa.clients6.google.com/v1/processSession?VER=8&RID=<redacted>&CVER=22&X-HTTP-Session-Id=gsessionid&%24httpHeaders=Authorization%3ASAPISIDHASH%201796056649_df202185f20aee56b1ecb07b95e7829b21a42795%20SAPISID1PHASH%201796056649_df202185f20aee56b1ecb07b95e7829b21a42795%20SAPISID3PHASH%201796056649_df202185f20aee56b1ecb07b95e7829b21a42795%0D%0AX-Goog-AuthUser%3A0%0D%0AX-Goog-Api-Key%3AAIzaSyAPW83vB9zFQqfpMup_cMJdELqDQkWvTho%0D%0AX-Server-Token%3ACAMS4QYV2wHM2swNqASxpNAF9inkD-AGjAWTA70C6wWDBJEG7QbADmk9gbL5DtP1BesCt967F57C-gPhLJP03AbZBc3vBqb8BD6web5LiwXTogaj1wblowVCxYQF5PMFkOUOtu0G3BrACZKIBpcFz1WWW45tA9hnp1T2CfmOBaNROqhZpgbHqwWcPoxIn8UGCOVix80GygYwpyPwF7BezEP3mgbdHs0Tbu0AsUyxLIsUFJ8-sja7PvGRBtwUUtoL5hHzLd1LJqGXBt0aprEGFMIT4GzMtgbjFJ8FzCi4LsdNnB2PD6fD0wbY3p4GsZQF5bs5ggulRsJCnCailgOKArU540is5QbXFqUdjrAG3tMFyQubjgbeBAWpF5VMugvGKLQCA567BcGaBsOaBT6sugXxG_lCDwPLGYQT2GPYqAaOO7YTK-qGBYMTxPkGmSTbR6Qz0gi-JAMDkAKaPYgpo2uIGapx1tIGgAPSAbFMyjK-JJ4ZvXYDA2HSCAMDI8oDAwO9EgMD7yIDwBOWF062Aqk48TrFaMsx9ZkGzBuRJNgGA9kC_wMDAwMDuB6_BIoEhz_RVcgAvwDJJQOHCsoJmAHMGkQDAwMDhxDhBcJLqwmHN6IMAwPdCZcb4h_9O8EKxDupadsnlAbQI_xM5IUG2yyoPwMDpCysMvwhpYAFuiGFIPZQxA_ycB7SaAPrBpHCBsLPBqclLc8EIZYN2i38T4YKgxUEBATPBo4M6SKRO_wB-wHFFKEC3wEDiAWTDr4WzhKmSK8FlDbYGoUg7AOfGvRKgxKiE_kr1AWRPuxTyTbrBvgmuQGwCrsQrieeD5wt2jfyS9cGuwOYAvoEuATtBvAvxQ-CDwwDpw60BMAVoGMV8gC4Jnlz6y7GRqZa7BGbFLFCiR7GBYUfGBivAb4Oas0O0h4D7Ab6DfcOkxGUDXcDAwMDAwMDpQ7QMaEd6wC0BtgJBsIXAfU4A-YMauoPAwOqAtMJA50KvS6HD-G8BoE65STdHJZJj0CaG7gkAAAAAADqAYhq5UihCKsQ3RQDkCfRYeAzA6UF0C-PJYUS4tEGA7hrlYgGwQjlSKFcAwMD3DYO5nYDAQOfkwYDA8dBqu0G_b3jAsDgKqWIC6WzFu_CTITUKYnqBrHkBdPQTtanCd3OHh0H%0D%0Ax-goog-ext-525001261-bin%3ACAEqEDU2ZmRkMTk5MzEyODE1ZTI6BXpoLUNOQABKCgQhFgUGCBATFCZgAngBgAEBigEkREY3Q0VFRUUtRjYzRi00NTNELThFODYtMkZDNDQ4NzI4MUYxkgEoCiZib3FfZ2VtaW5pLXdlYi11aXNlcnZlcl8yMDI2MTEzMC4wMF9wMKIBJwoICFoQoMr8vgESDAjJzLbYBhDA4svXAxoNQXNpYS9TaGFuZ2hhaeIBDUFzaWEvU2hhbmdoYWk%3D%0D%0Ax-goog-ext-73010989-bin%3ACAA%3D%0D%0Ax-goog-ext-525005358-bin%3ACiQ5QTI1QzdBMS02NDY1LTQ2RjQtQkZGOC1BMzg0RTlFQ0YzQjEQAQ%3D%3D%0D%0Ax-goog-ext-73010990-bin%3ACAAQABgA%0D%0AX-WebChannel-Content-Type%3Aapplication%2Fx-protobuf%0D%0A&zx=<redacted>&t=<redacted>",
+ "status": 200,
+ "headers": {
+  "x-frame-options": "SAMEORIGIN",
+  "x-http-session-id": "fn6hcxJ38zqu6nZhZvQR5X-Kju5cNNHnzjJB-pYsEn0",
+  "access-control-expose-headers": "x-client-wire-protocol,x-http-session-id,content-encoding,date,server,content-length,vary,vary,vary",
+  "access-control-allow-credentials": "true",
+  "x-content-type-options": "nosniff",
+  "alt-svc": "h3=\":443\"; ma=2592000,h3-29=\":443\"; ma=2592000",
+  "access-control-allow-origin": "https://gemini.google.com",
+  "server-timing": "l2gfet4t7; dur=4",
+  "date": "Mon, 30 Nov 2026 16:37:30 GMT",
+  "x-xss-protection": "0",
+  "content-type": "text/plain; charset=utf-8",
+  "vary": "origin, referer, x-origin",
+  "server": "ESF",
+  "x-client-wire-protocol": "HTTP/1.1"
+ },
+ "body": "51\n[[0,[\"c\",\"Uf3-p7iyGaXl63JAK4AVpQ\",\"\",8,15,30000]]]\n"
+}

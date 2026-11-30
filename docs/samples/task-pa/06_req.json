@@ -1,0 +1,21 @@
+{
+ "url": "https://geminiweb-pa.clients6.google.com/v1/processSession?gsessionid=<redacted>&VER=8&RID=<redacted>&SID=<redacted>&AID=1&CI=0&TYPE=xmlhttp&zx=<redacted>&t=<redacted>",
+ "method": "GET",
+ "headers": {
+  "sec-ch-ua-full-version-list": "\"Not.A/Brand\";v=\"99.0.0.0\", \"Chromium\";v=\"136.0.7103.25\"",
+  "sec-ch-ua-platform": "\"Linux\"",
+  "referer": "https://gemini.google.com/",
+  "accept-language": "zh-CN",
+  "sec-ch-ua": "\"Not.A/Brand\";v=\"99\", \"Chromium\";v=\"136\"",
+  "sec-ch-ua-bitness": "\"64\"",
+  "sec-ch-ua-model": "\"\"",
+  "sec-ch-ua-mobile": "?0",
+  "sec-ch-ua-form-factors": "\"Desktop\"",
+  "sec-ch-ua-wow64": "?0",
+  "sec-ch-ua-arch": "\"x86\"",
+  "sec-ch-ua-full-version": "\"136.0.7103.25\"",
+  "user-agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/136.0.0.0 Safari/537.36",
+  "sec-ch-ua-platform-version": "\"5.10.221\""
+ },
+ "body": ""
+}
