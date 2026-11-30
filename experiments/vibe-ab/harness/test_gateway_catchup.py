@@ -196,11 +196,11 @@ def accepted(worker, messages, **options):
 def test_restart_selects_first_chat_and_sends_only_gap_with_changed_model_tools(transports):
     a, pool = transports()
     source = [user('initial private marker that must not replay')]
-    reply, initial = accepted(a, source)
+    reply, initial = accepted(a, source, model='gemini-4-hydrogen')
     source += [reply, user('keep marker')]
-    reply, _ = accepted(a, source)
+    reply, _ = accepted(a, source, model='gemini-4-hydrogen')
     source.append(reply)
-    _, other = accepted(a, [user('decoy chat')])
+    _, other = accepted(a, [user('decoy chat')], model='gemini-4-hydrogen')
     assert other['session_cid'] != initial['session_cid']
 
     a, pool = transports()  # reopen SQLite with a fresh worker and SDK client
@@ -324,7 +324,7 @@ def test_expired_account_does_not_send_generation(transports, monkeypatch):
 def test_second_worker_reuses_shared_checkpoint_across_model_and_tool_unload(transports):
     a, _ = transports()
     tools = [{'type': 'function', 'function': {'name': 'read_file'}}]
-    reply, first = accepted(a, [user('keep earlier context')], tools=tools)
+    reply, first = accepted(a, [user('keep earlier context')], model='gemini-4-hydrogen', tools=tools)
     b, pool = transports()
     _, row = accepted(b, [user('keep earlier context'), reply, user('next')],
                       model='gemini-4-neon', tools=[], tool_choice='none')

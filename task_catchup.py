@@ -260,6 +260,12 @@ class CatchupRequest:
             self.stats['session_reason'] = 'missing_history'
             raise RuntimeError('An external response ID alone cannot restore the dialogue')
         self.stats['previous_cid'] = fp(head['metadata'][0]) if head else None
+        prior_feature = (head['configuration'] or {}).get('feature') if head else None
+        if head is not None and prior_feature is not None and prior_feature != self.spec.feature:
+            self.stats.update(routing_decision='feature_changed', session_reason='feature_changed',
+                              anchor_messages=count)
+            head, offset, count = None, 0, 0
+            reason = 'feature_changed'
         if reason == 'anchor_miss':
             reason = self._rewind_reason(transcript, heads)
         elif reason == 'history_conflict' and head is not None and is_client_rewind(transcript, head['tail']):
@@ -273,6 +279,9 @@ class CatchupRequest:
         previous = head['metadata'][0] if head else None
         prior_config = head['configuration'] if head else {}
         configuration, overlay = self._configuration(transcript, offset, prior_config, tools, choice)
+        # 会话记住自己的模式：Task 请求和普通问答的上下文存在完全不同的链路上，
+        # 串到同一段会话只会让上游按旧模式回答。
+        configuration = {**configuration, 'feature': self.spec.feature}
         full = transcript.render(configuration=self._configuration(transcript, 0, {}, tools, choice)[1],
                                  validate=False)
         full_bytes = self.stats['full_prompt_bytes'] = len(full.encode())

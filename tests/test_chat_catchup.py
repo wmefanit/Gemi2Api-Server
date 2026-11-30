@@ -176,17 +176,37 @@ def test_http_history_above_fresh_chat_budget_does_not_generate(relay):
 	assert len(upstream.calls) == 2
 
 
+def test_task_and_chat_models_never_share_a_chat(relay, caplog):
+	client, upstream = relay
+	first = message("task dialogue")
+	seed = complete(client, [first], model="gemini-4-hydrogen-task")
+	assert seed.status_code == 200, seed.text
+	turn = [first, seed.json()["choices"][0]["message"], message("next step")]
+	switched = complete(client, turn, model="gemini-4-hydrogen")
+	assert switched.status_code == 200, switched.text
+	assert upstream.calls[-1][1] == ["", "", ""], "问答模型不该续到 Task 会话上"
+	assert "reason=feature_changed" in caplog.text
+
+	second = message("chat dialogue")
+	seat = complete(client, [second], model="gemini-4-hydrogen")
+	assert seat.status_code == 200, seat.text
+	turn = [second, seat.json()["choices"][0]["message"], message("turn it into a task")]
+	back = complete(client, turn, model="gemini-4-hydrogen-task")
+	assert back.status_code == 200, back.text
+	assert upstream.calls[-1][1] == ["", "", ""], "Task 模型不该续到问答会话上"
+
+
 def test_http_resumes_same_chat_and_logs_short_fallback(relay, caplog):
 	client, upstream = relay
 	first = message("prior dialogue")
-	seed = complete(client, [first])
+	seed = complete(client, [first], model="gemini-4-hydrogen")
 	assert seed.status_code == 200, seed.text
 	transcript = [first, seed.json()["choices"][0]["message"], message("new suffix")]
 	resumed = complete(client, transcript, model="gemini-4-neon", stream=True)
 	assert resumed.status_code == 200 and "text/event-stream" in resumed.headers["content-type"]
 	assert '"content": "reply 2"' in resumed.text and "data: [DONE]" in resumed.text
 	assert upstream.calls == [
-		("Human: prior dialogue\n\nAssistant: ", ["", "", ""], 40),
+		("Human: prior dialogue\n\nAssistant: ", ["", "", ""], None),
 		("Human: new suffix\n\nAssistant: ", ["cid-1", "rid-1", "rcid-1"], None),
 	]
 	assert complete(client, transcript, model="gemini-4-neon").json()["choices"][0]["message"]["content"] == "reply 2"
