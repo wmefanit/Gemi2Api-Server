@@ -31,6 +31,7 @@ async def ensure_task_ready(client: Any) -> None:
 	if key in _TASK_READY:
 		return
 
+	ready = True
 	# 1) 偏好 222 = Task 首次使用确认
 	try:
 		preferences = [None] * 222
@@ -41,6 +42,7 @@ async def ensure_task_ready(client: Any) -> None:
 			source_path="/app",
 		)
 	except Exception as e:
+		ready = False
 		logger.warning("Task 偏好 222 写入失败（继续尝试）：%s", e)
 
 	# 2) UVb0T 服务条款同意：库的 GRPC 枚举里没有这个 id，用 model_construct 绕过枚举校验
@@ -51,9 +53,15 @@ async def ensure_task_ready(client: Any) -> None:
 		terms_rpc = RPCData.model_construct(rpcid="UVb0T", payload=json.dumps(terms_payload), identifier="generic")
 		await client._batch_execute([terms_rpc], source_path="/app")
 	except Exception as e:
+		ready = False
 		logger.warning("Task 条款同意 UVb0T 失败（继续尝试）：%s", e)
 
-	_TASK_READY.add(key)
+	# 只有两步都成功才记「已就绪」。以前无条件记，撞上一次网络抖动，
+	# 这个客户端整个生命周期都发不出真正的 Task，上游只会回引导话术。
+	if ready:
+		_TASK_READY.add(key)
+	else:
+		logger.warning("Task 初始化未完成，下次请求重试")
 
 
 def reset_task_ready() -> None:
