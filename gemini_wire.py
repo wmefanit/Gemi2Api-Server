@@ -176,9 +176,7 @@ def _apply_slots(inner: list, spec: ModelSpec) -> None:
 	think = spec.think_wire
 	# 档位 3（4 Neon）/ 8（4 Carbon）要写 inner[79]；思考档非普通要写 inner[80]。
 	# 库 2.0.0 只开 69 槽，这两个位置得先把数组拉长才写得进去。
-	# Task 外壳虽然和 Chat 共用 model，但档位槽（[79]/[80]）也要写：库默认只开 69 槽，
-	# 拉长发生在写槽之后，Task 就会带着空的档位发出去，上游按普通对话处理。
-	needs_extra = spec.mode in (3, 8) or think != THINK_NORMAL or bool(spec.feature)
+	needs_extra = spec.mode in (3, 8) or think != THINK_NORMAL
 	if needs_extra and len(inner) < _WIRE_MIN_SLOTS:
 		inner.extend([None] * (_WIRE_MIN_SLOTS - len(inner)))
 
