@@ -73,6 +73,7 @@ from gemini_wire import pop_spec as gemini_wire_pop_spec
 from gemini_wire import push_spec as gemini_wire_push_spec
 from request_cache import RequestRegistry
 from request_cache import fingerprint as request_fingerprint
+from pa_task_session import PaTaskSession
 from task_catchup import MAX_REPLAY_BYTES, MODELS as CATCHUP_MODELS, CatchupRequest
 
 # Configure logging
@@ -1304,9 +1305,9 @@ def get_task_session_store(path: str):
 def use_chat_catchup(request: ChatCompletionRequest, spec: ModelSpec, api_key: str) -> bool:
 	if not TASK_CATCHUP_DB or not api_key or TEMPORARY_CHAT or GEM_ID:
 		return False
-	if spec.feature != FEATURE_TASK and not any(
-		(spec.hex_id, spec.mode) == (item.hex_id, item.mode) for item in CATCHUP_MODELS.values()
-	):
+	# 只让 Task 进 catchup：它需要会话断点做补聊/切聊，且必须走 PA 通道。
+	# 问答模型保持直连，避免多一层转发影响现有行为。
+	if spec.feature != FEATURE_TASK:
 		return False
 	if any(
 		isinstance(message.content, list) and any(
@@ -1371,17 +1372,29 @@ class ChatCatchupRequest(CatchupRequest):
 		if options['task'] and text:
 			text = render_task_file_links(text, metadata[0])
 		text, calls = parse_tool_calls(text) if options['tool_calls'] else (text, [])
+		thoughts = ''
 		if self.output is not None and list(self.output.metadata[:3]) == metadata:
-			thoughts = getattr(self.output, "thoughts", None)
-			if ENABLE_THINKING and thoughts:
-				text = f"<think>\n{thoughts}\n</think>\n\n{text}"
+			# 思考走 reasoning_content，不拼进正文：_commit 会把它单独挂到 reply 上
+			thoughts = (getattr(self.output, "thoughts", None) or "").strip() if ENABLE_THINKING else ''
 			text += extract_image_markdown(self.output, self.base_url)
-		return postprocess_text(text), calls
+		return postprocess_text(text), calls, thoughts
 
 	async def _generate_prompt(self, sent, full_bytes):
 		client = self.lease.client
 		if self.spec.feature:
 			await ensure_task_ready(client)
+		# Task 走 PA 通道：没有 StreamGenerate 的 f.req 包，跳过 wire 校验。
+		# 会话续接仍由 catchup 的 metadata 驱动，和问答链路共用同一套断点。
+		if isinstance(self.chat, PaTaskSession):
+			try:
+				with active_model_spec(self.spec):
+					self.output = await self.chat.send_message(sent, temporary=False)
+			except Exception as error:
+				self.lease.fail(error)
+				raise
+			self.lease.succeed()
+			self.stats['prompt_tokens'] = len(sent.split())
+			return {'choices': [{'message': {'content': getattr(self.output, 'text', '') or ''}}]}
 		# 池里的 CatchupGeminiClient 自带重连钩子。关闭的连接留给 SDK 初始化。
 		if not isinstance(client, CatchupGeminiClient) and not install_wire_shim(client):
 			raise RuntimeError("Gemini request verification unavailable")

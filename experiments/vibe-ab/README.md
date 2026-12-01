@@ -164,3 +164,58 @@ VIBE_EVIDENCE_DIR=/tmp .venv/bin/python experiments/vibe-ab/harness/verify_run.p
 - 实验服务通过 `TASK_CATCHUP_DB=/绝对路径/会话.sqlite` 启用 `/v1/chat/completions` 续接，需设置 `API_KEY`。多进程共用 SQLite 文件和 API 信任域；多机器之间如何分发检查点、会话失效与长时间并发尚未验证。
 - HTTP 请求找不到可匹配的断点时，可用请求自带的历史另开会话；渲染后的全文上限为 256 KiB（含系统指令和工具定义）。客户端改写历史或丢弃未完成的工具轮次时，只发送客户端这次提供的历史，不补发已丢弃轮次。匹配有歧义、工具结果缺少调用、已有请求尚未确认等情况仍不另发。换新会话时记录 `gemini_catchup event=fallback_new_session`、原因和请求 ID；流式请求在断点确认后输出 SSE。
 - `artifacts/safeledger-23turn/` 是更早一次 23 轮产物，重验 30/30，但那次客户端误拒了 8 次工具调用且没有逐轮抓包，只能作参照。
+
+## 8. 2026-12-01 补充：Task 会话续聊与文件能力
+
+### 8.1 续聊锚点是 `inner[2] = [cid, rid, rcid]`
+
+之前把 `inner[4]`（`context_id`）当会话锚点是错的：给同一个值仍拿到新 cid，网页上每轮都是一条独立会话。
+
+真正的锚点是上一轮的三个 id，塞进 `inner[2]` 就能续在同一会话，**跨连接、跨进程都有效**：
+
+| 轮次 | `inner[2]` | 返回 cid |
+|---|---|---|
+| 第 1 轮 | 空 | `c_3cf0db1c01ab8f01` |
+| 第 2 轮 | `[c_3cf0db1c01ab8f01, r_df86…, rc_5bff…]` | `c_3cf0db1c01ab8f01`（相同） |
+
+网关侧用「system + 第一条 user 消息」算对话指纹做 key 缓存这组 id；用前 N 字符算哈希会在短对话第二轮就失效。
+
+### 8.2 轮次与文件
+
+- 连续 8 轮同一 cid，全部成功，第 9 轮召回 8/8 个随机词。未见轮次上限。
+- 文件能力是**云端文件**：让 Task 写 `words.txt`，返回 `http://googleusercontent.com/immersive_entry_chip/0` 并说明「文件已生成并在右侧面板中打开」。它不能直接写本地磁盘，网关需要把这类链接渲染成可点击入口。
+
+### 8.2b 增量发送
+
+续在同一会话后，历史已经在上游，再把完整 messages 拼进 prompt 就是重复传输。网关按「已发送到第几条消息」的指纹裁剪，只拼新增部分：
+
+| 轮次 | 请求 messages | 实际发送 |
+|---|---|---|
+| R1 | 1 条 | 1 条（新会话） |
+| R2 | 3 条 | 2 条（system + 新 user） |
+| R3 | 5 条 | 2 条（system + 新 user） |
+
+R3 仍能答出 R1、R2 给的两个数字（314、271），说明上下文留在上游会话里，没有丢。指纹对不上（客户端改写早期轮次）时退回全量。
+
+### 8.2c Task 没有工具调用能力
+
+`pa_task_client.py` / `pa_task_transport.py` 里 grep `tool` 零结果：Task 协议**没有工具槽位**。
+
+所以它不会回调 `Write`/`Bash`/`Read`，也不能读写本地磁盘。所谓「文件能力」只是它在自己云端 Canvas 生成文件，返回 `http://googleusercontent.com/immersive_entry_chip/N`。
+
+这个链接是 **WebSocket 端点**，带 cookie 直接请求：https → 404，http → `only HTTP/1.1 WebSocket upgrades are supported`。浏览器也打不开，只能在 Gemini 会话页里点 Canvas 面板的下载按钮。
+
+网关侧处理：把这类 URL 换成会话页链接（`render_task_file_links`），否则用户拿到一个死链。
+
+能真正操作文件的是普通 chat 模型 + tools 定义，两条链路要分开测。
+
+### 8.3 两个已修的真实缺陷
+
+1. **长连接撞令牌轮换**：SDK 自动刷新时 `close()` 旧 session，PA 长连接读到一半抛 `SessionClosed`，整个请求 500。修法：捕获后重新 `init()` 重投一次（`pa_task_client.generate_task`）。
+2. **流式路径漏掉工具解析**：非流式把围栏解析成 `tool_use` 块，流式只发 `text_delta`、`stop_reason=end_turn`。真实客户端（走流式）拿到一段文本，工具循环直接断。修法：带 tools 时先缓冲，再按 `content_block_start(tool_use)` + `input_json_delta` 下发。
+
+### 8.4 用 LLM 本体当客户端
+
+脚本只能发请求和打印响应，判不了「模型是不是真的想调这个工具」。本次改为由 LLM 自己构造请求、读原始响应、执行工具、回填真实输出，5 轮修完一个真实 bug（pytest → Read → Write → 自查 → 如实报告 git 阻塞）。
+
+通用做法见 skill：`dev/gateway-vibe-testing`。

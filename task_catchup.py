@@ -5,7 +5,8 @@ import json
 import uuid
 
 from cookie_pool import CookiePoolUnauthenticated, CookiePoolUnavailable
-from gemini_models import BUILTIN_MODELS, build_model_arg
+from gemini_models import BUILTIN_MODELS, FEATURE_TASK, build_model_arg
+from pa_task_session import PaTaskSession
 from gemini_tools import parse_tool_calls
 from task_readback import completed_turn
 from task_transcript import MAX_STORED_MESSAGES, Stamp, Transcript, digest, is_client_rewind, locate_tail
@@ -114,8 +115,11 @@ class CatchupRequest:
                 item for item in heads if item['account_fingerprint'] in configured - tried
             ])
             if alternate in {'ambiguous_anchor', 'history_conflict'}:
-                self.stats['session_reason'] = alternate
-                raise RuntimeError('No unique accessible continuation')
+                # 换号后同样分不清该续哪条：按新会话处理，别把 409 甩给客户端
+                self.stats.update(routing_decision=f'{alternate}_new_session',
+                                  session_reason=f'{alternate}_new_session')
+                head, offset, count, alternate = None, 0, 0, f'{alternate}_new_session'
+                return head, offset, alternate
             if head is not None:
                 self.stats.update(anchor_messages=count, previous_cid=fp(head['metadata'][0]))
                 if head['pending']:
@@ -255,7 +259,12 @@ class CatchupRequest:
         self.stats.update(routing_decision=reason, anchor_messages=count, session_reason=reason,
                           session_event='blocked', session_cid=None)
         if reason == 'ambiguous_anchor':
-            raise RuntimeError('Cannot identify a safe continuation: provide more dialogue history')
+            # 客户端没义务配合网关补历史。分不清该续哪条时新开一段：
+            # 最坏是丢上下文，绝不会串到别人的会话上。日志留痕便于排查。
+            self.stats.update(routing_decision='ambiguous_anchor_new_session',
+                              session_reason='ambiguous_anchor_new_session')
+            head, offset, count = None, 0, 0
+            reason = 'ambiguous_anchor_new_session'
         if head is None and requires_history and len(transcript.stamps) < 2:
             self.stats['session_reason'] = 'missing_history'
             raise RuntimeError('An external response ID alone cannot restore the dialogue')
@@ -311,7 +320,18 @@ class CatchupRequest:
                    'tail': [stamp.to_json() for stamp in [*head['tail'], *(
                        stamp for index, stamp in zip(transcript.message_indices, transcript.stamps)
                        if index >= offset)][-MAX_STORED_MESSAGES:]]}
-        self.chat = self.lease.client.start_chat(model=build_model_arg(self.spec), metadata=head['metadata'])
+        if getattr(self.spec, 'feature', 0) == FEATURE_TASK:
+            # Task 走 PA 通道，但会话编排（续聊/补聊/切聊）仍由 catchup 管，
+            # 这里只把发送层换成 PA 适配器，其余逻辑一行不动。
+            self.chat = PaTaskSession(
+                self.lease.client,
+                model_hash=self.spec.hex_id,
+                mode=self.spec.mode,
+                think=self.spec.think_wire,
+                metadata=head['metadata'],
+            )
+        else:
+            self.chat = self.lease.client.start_chat(model=build_model_arg(self.spec), metadata=head['metadata'])
         self.store.save(**self._fields(head), pending=pending)
         start = self._wire_count()
         self.stats.update(session_event='unconfirmed', session_reason=reason,

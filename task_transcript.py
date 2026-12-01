@@ -22,16 +22,19 @@ THOUGHT_PREFIX = re.compile(
 EMPTY_TOOL_CONTENT = '正执行工具'
 # 客户端会把工具轮的占位正文渲染成「工具名:正执行工具」再回传。
 TOOL_LABEL_CONTENT = re.compile(r'\A[^\n:：]{1,40}[:：]\s*' + re.escape(EMPTY_TOOL_CONTENT) + r'\Z')
-# 客户端每轮重写历史里的 user 消息，会把新的提示补充拼进去、旧的裁掉。
-# 这些块和对话内容无关，只有它们前面的正文才是用户真正说过的话。
-VOLATILE_BLOCK = re.compile(
-    r'<system-reminder(?:\s[^>]*?)?>'
-    r'|<runtime-memory-file\b'
-    r'|^Time sampled[^\n]*'
-    r'|^\[MNEMON\]'
-    r'|^\s*§\s*$',
-    re.MULTILINE,
+# 客户端每轮重写历史里的 user 消息：新的提示补充拼进来、旧的裁掉。
+# 这些块和对话内容无关，只有正文才是用户真正说过的话。
+#
+# 两类分开处理，都不写死标签名——客户端随时会加新标记
+# （<agent>、<runtime-memory-file> 都是这么漏出来的）：
+#   1. 成对/自闭合标签：可能在任意位置，整块删
+#   2. 独占一行的方括号块或 §：补充块总追加在末尾，从它开始截断
+TAG_BLOCK = re.compile(
+    r'<([a-zA-Z][\w:-]*)(?:\s[^>]*?)?>.*?</\1>'
+    r'|<[a-zA-Z][\w:-]*(?:\s[^>]*?)?/>',
+    re.DOTALL,
 )
+TAIL_MARKER = re.compile(r'^\s*(?:\[[^\[\]]*\]|§)\s*$', re.MULTILINE)
 
 
 def _visible(text):
@@ -39,9 +42,12 @@ def _visible(text):
 
 
 def _stable_head(text):
-    """用户消息里客户端自己会改写的补充块之前的正文。"""
-    match = VOLATILE_BLOCK.search(text)
-    return (text[:match.start()] if match else text).strip()
+    """去掉客户端每轮改写的补充块之后的正文。"""
+    text = TAG_BLOCK.sub('', text)
+    match = TAIL_MARKER.search(text)
+    if match:
+        text = text[:match.start()]
+    return text.strip()
 
 
 def _canonical(value):
