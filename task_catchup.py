@@ -1,5 +1,6 @@
 """异步续接路由，由服务入口和隔离实验共用。"""
 import asyncio
+import logging
 import hashlib
 import json
 import uuid
@@ -11,6 +12,8 @@ from gemini_tools import parse_tool_calls
 from task_readback import completed_turn
 from task_transcript import MAX_STORED_MESSAGES, Stamp, Transcript, digest, is_client_rewind, locate_tail
 from task_session_store import StoreBusy
+
+logger = logging.getLogger(__name__)
 
 
 class SessionMoved(RuntimeError):
@@ -271,6 +274,9 @@ class CatchupRequest:
         self.stats['previous_cid'] = fp(head['metadata'][0]) if head else None
         prior_feature = (head['configuration'] or {}).get('feature') if head else None
         if head is not None and prior_feature is not None and prior_feature != self.spec.feature:
+            # 问答和 Task 的上下文存在不同链路，串过去只会按旧模式回答
+            logger.info("gemini_catchup event=feature_changed reason=feature_changed previous=%s current=%s",
+                        prior_feature, self.spec.feature)
             self.stats.update(routing_decision='feature_changed', session_reason='feature_changed',
                               anchor_messages=count)
             head, offset, count = None, 0, 0
@@ -338,6 +344,9 @@ class CatchupRequest:
                           send_mode='suffix' if offset else 'full', skipped_messages=offset,
                           sent_messages=len(messages) - offset,
                           sent_roles=[item['role'] for item in messages[offset:]])
+        if self.stats.get('fallback_trigger') and self.stats['send_mode'] == 'full':
+            logger.warning("gemini_catchup event=fallback_new_session reason=%s previous_cid=%s sent_messages=%d",
+                           self.stats['fallback_trigger'], self.stats['previous_cid'], self.stats['sent_messages'])
         try:
             response = await asyncio.wait_for(self._generate_prompt(sent, full_bytes), generation_timeout)
             metadata = list(self.chat.metadata[:3])

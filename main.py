@@ -1305,9 +1305,11 @@ def get_task_session_store(path: str):
 def use_chat_catchup(request: ChatCompletionRequest, spec: ModelSpec, api_key: str) -> bool:
 	if not TASK_CATCHUP_DB or not api_key or TEMPORARY_CHAT or GEM_ID:
 		return False
-	# 只让 Task 进 catchup：它需要会话断点做补聊/切聊，且必须走 PA 通道。
-	# 问答模型保持直连，避免多一层转发影响现有行为。
-	if spec.feature != FEATURE_TASK:
+	# Task 跳过模型白名单（它只有 PA 一条路），问答按白名单进——
+	# 两者都靠 catchup 的会话断点做续聊/补聊/切聊，不能摘掉任何一个。
+	if spec.feature != FEATURE_TASK and not any(
+		(spec.hex_id, spec.mode) == (item.hex_id, item.mode) for item in CATCHUP_MODELS.values()
+	):
 		return False
 	if any(
 		isinstance(message.content, list) and any(
@@ -1409,11 +1411,6 @@ class ChatCatchupRequest(CatchupRequest):
 				or selection[4] != self.spec.hex_id or client.account_status.name == "UNAUTHENTICATED"):
 				raise RuntimeError("Unexpected upstream generation request")
 			self.wire_count += 1
-			if self.stats.get('fallback_trigger') and self.stats['send_mode'] == 'full':
-				logger.warning(
-					"gemini_catchup event=fallback_new_session request_id=%r reason=%s previous_cid=%s sent_messages=%d",
-					REQUEST_ID.get(), self.stats['fallback_trigger'], self.stats['previous_cid'], self.stats['sent_messages'],
-				)
 
 		try:
 			with active_model_spec(self.spec), observe_generation(verify):
@@ -1476,6 +1473,9 @@ async def create_catchup_completion(request, spec, api_key, completion_id, creat
 				return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
 			yield chunk({"role": "assistant"})
+			# 思考单独下发；客户端（Open WebUI 等）读的是这个字段
+			if message.get('reasoning_content'):
+				yield chunk({"reasoning_content": message['reasoning_content']})
 			if message.get('content'):
 				yield chunk({"content": message['content']})
 			if message.get('tool_calls'):

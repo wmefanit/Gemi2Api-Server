@@ -12,6 +12,7 @@ import datetime
 import json
 import os
 import random
+import re
 import time
 import urllib.parse
 from typing import Any, List, Optional, Tuple
@@ -718,6 +719,29 @@ def control_token(root: Any) -> str:
 	if isinstance(root, list) and len(root) > 25 and isinstance(root[25], str):
 		return root[25]
 	return ""
+
+
+IMAGE_PLACEHOLDER_RE = re.compile(
+	r"https?://\S*googleusercontent\.com/image_generation_content/\d+(?:_\d+)*", re.IGNORECASE
+)
+
+
+def strip_image_placeholder(text: str, drop_orphan: bool = False) -> str:
+	"""去掉正文里的生图占位链接。
+
+	那是网页侧给图片留位用的内部编号，直接打开是 404。留着只会让客户端显示一个
+	打不开的链接，看起来像生成失败。
+
+	``drop_orphan`` 用于已经确认这一轮带了图的情况：SDK 解析历史时会先按完整链接
+	删一遍，正文里只剩 ``_14`` 这样的编号尾巴，不带这个开关不敢乱删——正常回答里
+	也可能出现同形状的短词。
+	"""
+	if not text:
+		return text
+	cleaned = IMAGE_PLACEHOLDER_RE.sub("", text)
+	if drop_orphan:
+		cleaned = re.sub(r"(?<=\s)_\d+(?=[\s]|$)", "", cleaned)
+	return re.sub(r"[ \t]+\n", "\n", cleaned).strip()
 
 
 def extract_text(root: list) -> Tuple[str, str]:

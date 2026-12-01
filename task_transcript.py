@@ -257,10 +257,13 @@ def locate_tail(transcript, sessions):
             return None, 0, longest, 'ambiguous_anchor'
         best = fresh
     session, offset, size, _ = best[0]
-    # 上一轮是工具调用、客户端却拿用户消息接着说：那一轮的工具结果已经丢了，
-    # 接上去会让模型看到一段它以为已完成、客户端其实没有的调用。
-    if session['tail'][-1].tool_turn and transcript.messages[-1]['role'] != 'tool':
-        return None, 0, size, 'anchor_miss'
+    # 上一轮是工具调用：只有客户端在锚点之后紧接着补上了工具结果才能接。
+    # 看锚点后面那一条，不看整段请求的最后一条——客户端继续对话时最后一条是新的用户消息，
+    # 按它判断会把每轮正常的工具结果都当成丢失，每次都另开会话。
+    if session['tail'][-1].tool_turn:
+        following = transcript.messages[offset] if offset < len(transcript.messages) else None
+        if following is None or following.get('role') != 'tool':
+            return None, 0, size, 'anchor_miss'
     # 同一断点的重复片段不能仅因第一次出现在裁剪边界就优先命中。
     if any(other['session_key'] == session['session_key'] and boundary != offset and length >= size
            for other, boundary, length, _ in candidates):

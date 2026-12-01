@@ -448,20 +448,23 @@ async def _generate_task_once(
 		await channel.end()
 		await channel.terminate()
 
-	if not text.strip():
-		text, thoughts, cid = await _read_back(client, cid, readback_delays, text, thoughts, rid=rid)
+	images: list = []
+	# 生图时正文里只有占位串（图不在通道帧里），要回读会话历史把那轮的图取出来
+	if not text.strip() or pa.IMAGE_PLACEHOLDER_RE.search(text or ""):
+		text, thoughts, cid, images = await _read_back(client, cid, readback_delays, text, thoughts, rid=rid)
 	if not text.strip():
 		raise pa.PaError("Task 通道结束时没有任何任务结果")
-	return SimpleNamespace(text=text, thoughts=thoughts, metadata=[cid, rid, rcid] if cid or rid else [])
+	return SimpleNamespace(text=pa.strip_image_placeholder(text, drop_orphan=bool(images)), thoughts=thoughts, images=images,
+						   metadata=[cid, rid, rcid] if cid or rid else [])
 
 
 async def _read_back(client: Any, cid: str, delays: tuple, text: str, thoughts: str, rid: str = "") -> tuple:
 	"""Task 成品在会话历史里：按 hNvQHb 读回本轮回答。"""
 	if not cid:
-		return text, thoughts, cid
+		return text, thoughts, cid, []
 	read_chat = getattr(client, "read_chat", None)
 	if read_chat is None:
-		return text, thoughts, cid
+		return text, thoughts, cid, []
 	for delay in delays:
 		await asyncio.sleep(delay)
 		try:
@@ -481,6 +484,10 @@ async def _read_back(client: Any, cid: str, delays: tuple, text: str, thoughts: 
 			# 还在排队时 read_chat 只会带回 user 轮；跳过非模型轮，避免把用户提示词当成任务结果
 			output = getattr(turn, "model_output", None)
 			body = (getattr(output, "text", "") or getattr(turn, "text", "") or "").strip()
+			# 图不在通道帧里，只在历史解析结果上，所以必须跟正文一起带走
+			turn_images = list(getattr(output, "images", None) or [])
 			if body:
-				return body, (getattr(output, "thoughts", None) or thoughts), cid
-	return text, thoughts, cid
+				return body, (getattr(output, "thoughts", None) or thoughts), cid, turn_images
+			if turn_images:
+				return text, thoughts, cid, turn_images
+	return text, thoughts, cid, []

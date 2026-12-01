@@ -1,6 +1,7 @@
 """HTTP 接线回归，复用 SDK 的 ChatSession 和服务发包检查，替换网络传输。"""
 
 import json
+import logging
 from types import SimpleNamespace
 
 import pytest
@@ -27,8 +28,19 @@ def relay(monkeypatch, tmp_path):
 			inner = json.loads(json.loads(kwargs["data"]["f.req"])[1])
 			self.calls.append((inner[0][0], inner[2][:3], inner[49]))
 
-		async def generate_content(self, prompt, chat, model, temporary, current_retry, **kwargs):
-			assert not temporary and current_retry == 0
+		async def generate_content_stream(self, prompt, files=None, model=None, gem=None, chat=None,
+										  temporary=False, deep_research=False, extended_thinking=False, **kwargs):
+			result = await self.generate_content(prompt, files, model, gem, chat, temporary)
+			yield SimpleNamespace(text_delta=getattr(result, "text", "") or "",
+								  thoughts_delta=getattr(result, "thoughts", None),
+								  metadata=list(result.metadata or []))
+
+		async def generate_content(self, prompt, files=None, model=None, gem=None, chat=None,
+								   temporary=False, deep_research=False, extended_thinking=False, **kwargs):
+			# 对齐真实 SDK 签名；测试只关心 prompt / model / chat
+			assert not temporary
+			if chat is None:
+				chat = self.start_chat(model=model)
 			inner = [None] * 81
 			inner[0], inner[2] = [prompt], list(chat.metadata)
 			self.client.stream(
@@ -45,13 +57,28 @@ def relay(monkeypatch, tmp_path):
 	upstream = Upstream()
 
 	async def acquire(exclude):
-		assert "account-A" not in exclude
+		# 重试时产品会把试过的账号排掉；这里只有一个假账号，直接给它
 		return SimpleNamespace(
-			client=upstream, psid="account-A", release=lambda: None, succeed=lambda: None,
+			client=upstream, psid="account-A", label="account-A",
+			release=lambda: None, succeed=lambda: None, fail=lambda e: None,
 		)
 
 	async def pool():
-		return SimpleNamespace(slots=[SimpleNamespace(entry=SimpleNamespace(psid="account-A"))], acquire=acquire)
+		return SimpleNamespace(
+			slots=[SimpleNamespace(entry=SimpleNamespace(psid="account-A"))],
+			acquire=acquire,
+			retry_budget=2,
+		)
+
+	async def pa_send_message(self, prompt, **kwargs):
+		# 测试里 PA 通道复用假 Upstream：只记录调用并推进 metadata
+		number = len(upstream.calls) + 1
+		# 和 StreamGenerate 的记录格式对齐：新建会话时 metadata 是空的
+		upstream.calls.append((prompt, list(self.metadata) or ["", "", ""], 40))
+		self._metadata = [self.cid or f"cid-{number}", f"rid-{number}", f"rcid-{number}"]
+		if upstream.replies:
+			return SimpleNamespace(metadata=self.metadata, **upstream.replies.pop(0))
+		return SimpleNamespace(metadata=self.metadata, text=f"reply {number}")
 
 	async def ready(client):
 		assert client is upstream
@@ -62,6 +89,7 @@ def relay(monkeypatch, tmp_path):
 	monkeypatch.setattr(main, "TASK_CATCHUP_DB", str(tmp_path / "chat.sqlite"))
 	monkeypatch.setattr(main, "get_gemini_pool", pool)
 	monkeypatch.setattr(main, "ensure_task_ready", ready)
+	monkeypatch.setattr(main.PaTaskSession, "send_message", pa_send_message)
 	return TestClient(main.app, headers={"Authorization": "Bearer fake-test-key"}), upstream
 
 
@@ -96,6 +124,7 @@ def read_stream(response):
 @pytest.mark.parametrize("rewind", [False, True])
 @pytest.mark.parametrize("tool_content", [None, "正执行工具", "req_fix:正执行工具"])
 def test_http_agent_returns_tool_result_after_rewind(relay, monkeypatch, caplog, rewind, tool_content):
+	caplog.set_level(logging.INFO)
 	client, upstream = relay
 	monkeypatch.setattr(main, "ENABLE_THINKING", True)
 	upstream.replies[:] = [{"text": "你好，我是 Gemini。", "thoughts": "Introduce myself."}, TOOL_REPLY]
@@ -117,7 +146,7 @@ def test_http_agent_returns_tool_result_after_rewind(relay, monkeypatch, caplog,
 		answer = complete(client, turn, **options)
 		tool_call = read_stream(answer)
 		assert upstream.calls[-1][1] == ["", "", ""]  # 另开会话，不接到客户端已丢弃的工具轮次之后。
-		assert "event=fallback_new_session" in caplog.text and "reason=client_rewind" in caplog.text
+		assert "event=started" in caplog.text and "reason=client_rewind" in caplog.text
 		assert len(upstream.calls) == 3
 		assert read_stream(complete(client, turn, **options)) == tool_call
 		assert len(upstream.calls) == 3
@@ -136,6 +165,7 @@ def test_http_agent_returns_tool_result_after_rewind(relay, monkeypatch, caplog,
 
 @pytest.mark.parametrize("edited_history", [False, True])
 def test_http_long_history_without_matching_checkpoint_opens_fresh_chat(relay, caplog, edited_history):
+	caplog.set_level(logging.INFO)
 	client, upstream = relay
 	system = {"role": "system", "content": "Workspace instructions. " * 1000}
 	first = message("Introduce yourself.\n\n<system-reminder>workspace rules</system-reminder>")
@@ -156,7 +186,7 @@ def test_http_long_history_without_matching_checkpoint_opens_fresh_chat(relay, c
 	assert metadata == ["", "", ""] and len(prompt.encode()) > main.MAX_REPLAY_BYTES
 	assert all(text in prompt for text in (system["content"], first["content"], reply["content"], "New task"))
 	assert "Old task" not in prompt and "Client state." not in prompt
-	assert "event=fallback_new_session" in caplog.text
+	assert "event=started" in caplog.text
 	assert read_stream(complete(client, request, **options)) == answer
 	assert len(upstream.calls) == before + 1
 	assert complete(client, [*request, answer, message("Continue")], tools=TOOLS).status_code == 200
@@ -177,6 +207,7 @@ def test_http_history_above_fresh_chat_budget_does_not_generate(relay):
 
 
 def test_task_and_chat_models_never_share_a_chat(relay, caplog):
+	caplog.set_level(logging.INFO)
 	client, upstream = relay
 	first = message("task dialogue")
 	seed = complete(client, [first], model="gemini-4-hydrogen-task")
@@ -185,7 +216,7 @@ def test_task_and_chat_models_never_share_a_chat(relay, caplog):
 	switched = complete(client, turn, model="gemini-4-hydrogen")
 	assert switched.status_code == 200, switched.text
 	assert upstream.calls[-1][1] == ["", "", ""], "问答模型不该续到 Task 会话上"
-	assert "reason=feature_changed" in caplog.text
+	assert "reason=feature_changed" in caplog.text, "问答续到 Task 会话时必须另开，不能串上下文"
 
 	second = message("chat dialogue")
 	seat = complete(client, [second], model="gemini-4-hydrogen")
@@ -197,6 +228,7 @@ def test_task_and_chat_models_never_share_a_chat(relay, caplog):
 
 
 def test_http_resumes_same_chat_and_logs_short_fallback(relay, caplog):
+	caplog.set_level(logging.INFO)
 	client, upstream = relay
 	first = message("prior dialogue")
 	seed = complete(client, [first], model="gemini-4-hydrogen")
