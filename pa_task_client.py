@@ -326,6 +326,48 @@ def _is_session_closed(error: BaseException) -> bool:
 	return "Session is closed" in str(error)
 
 
+def _invalidate_page_cache(session: Any) -> None:
+	if session is None:
+		return
+	key = _session_cache_key(session)
+	_PAGE_CREDENTIALS.pop(key, None)
+	_PAGE_BOOTSTRAP.pop(key, None)
+
+
+def _is_retryable_pre_send_error(error: BaseException) -> bool:
+	"""发包确认前（尚未触发 on_sent）的可安全自愈重试错误。"""
+	if _is_quota_or_rate_limit_error(error):
+		return False
+	if _is_session_closed(error):
+		return True
+	if isinstance(error, (asyncio.TimeoutError, TimeoutError, ConnectionError, OSError)):
+		return True
+	text = str(error)
+	if isinstance(error, pa.PaError) and (
+		any(f"HTTP {code}" in text for code in ("401", "403", "500", "502", "503", "504"))
+		or "握手没有返回会话" in text
+	):
+		return True
+	return any(
+		marker in text
+		for marker in ("502", "503", "504", "curl: (28)", "curl: (35)", "curl: (52)", "curl: (56)")
+	)
+
+
+def _is_quota_or_rate_limit_error(error: BaseException) -> bool:
+	text = str(error)
+	lower = text.lower()
+	return (
+		"http 429" in lower
+		or "too many requests" in lower
+		or "resource_exhausted" in lower
+		or "quota exceeded" in lower
+		or "usage limit exceeded" in lower
+		or "Task 通道返回状态 429:" in text
+		or "Task 通道返回状态 8:" in text
+	)
+
+
 async def generate_task(
 	client: Any,
 	prompt: str,
@@ -333,19 +375,37 @@ async def generate_task(
 ) -> Any:
 	"""发一次真实 Task。
 
-	SDK 在请求期间轮换令牌会 close() 旧连接，PA 通道是长连接，必然读到一半断掉。
-	这种情况只换连接、不改请求，重连后重投一次；其它错误一律原样抛出。
+	建连/上行阶段（on_sent 触发前）若遇 processSession 502/503/504、握手丢失、
+	缓存页凭据过期或 SDK 轮换关连接，清缓存并换新通道自愈重试，不把瞬时错误甩给客户端。
+	一旦 on_sent 已触发，绝不原地重发，交给上层回读兜底。
 	"""
-	try:
-		return await _generate_task_once(client, prompt, **kwargs)
-	except Exception as error:
-		if not _is_session_closed(error):
-			raise
-		logger.warning("Task 通道读取期间 SDK 更换了连接，重连后重投一次：%s", error)
-		init = getattr(client, "init", None)
-		if init is not None:
-			await init(timeout=30, auto_refresh=getattr(client, "auto_refresh", True))
-		return await _generate_task_once(client, prompt, **kwargs)
+	orig_on_sent = kwargs.pop("on_sent", None)
+	max_attempts = 3
+	for attempt in range(max_attempts):
+		sent_dispatched = False
+
+		def _tracked_on_sent():
+			nonlocal sent_dispatched
+			sent_dispatched = True
+			if orig_on_sent is not None:
+				orig_on_sent()
+
+		call_kwargs = {**kwargs, "on_sent": _tracked_on_sent}
+		try:
+			return await _generate_task_once(client, prompt, **call_kwargs)
+		except Exception as error:
+			if sent_dispatched or attempt >= max_attempts - 1 or not _is_retryable_pre_send_error(error):
+				raise
+			_invalidate_page_cache(getattr(client, "client", None))
+			if _is_session_closed(error) or "HTTP 401" in str(error) or "HTTP 403" in str(error):
+				logger.warning("Task 通道建连阶段连接/鉴权异常，重连后重试（第 %d/%d 次）：%s", attempt + 1, max_attempts, error)
+				init = getattr(client, "init", None)
+				if init is not None:
+					reconnect_timeout = max(float(getattr(client, "timeout", 180.0) or 180.0), 180.0)
+					await init(timeout=reconnect_timeout, auto_refresh=getattr(client, "auto_refresh", True))
+			else:
+				logger.warning("Task 上行前遇到瞬时故障，退避后换新通道重试（第 %d/%d 次）：%s", attempt + 1, max_attempts, error)
+				await asyncio.sleep(0.5 * (attempt + 1))
 
 
 async def _upload_pa_files(client: Any, files: Any) -> list[tuple[str, str]]:
@@ -379,7 +439,7 @@ async def _upload_pa_files(client: Any, files: Any) -> list[tuple[str, str]]:
 				break
 			except Exception as error:
 				last_error = error
-				if attempt == 0 and "502" in str(error):
+				if attempt == 0 and any(code in str(error) for code in ("502", "503", "504")):
 					await asyncio.sleep(0.5)
 					continue
 				raise

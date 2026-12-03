@@ -189,7 +189,7 @@ def build_tools_instruction(tools: Optional[List[Any]], tool_choice: Any = None)
 			return "", ""
 
 	forwarded = "Caller tool definitions, forwarded verbatim:\n" + json.dumps(
-		definitions, ensure_ascii=False, indent=2
+		definitions, ensure_ascii=False, separators=(",", ":")
 	)
 
 	top = (

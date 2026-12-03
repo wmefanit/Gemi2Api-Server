@@ -340,7 +340,7 @@ def test_task_catchup_lease_requests_paid_account(monkeypatch):
 
 	conv._pool = fake_pool
 	asyncio.run(conv._acquire())
-	assert seen == {"requires_paid": True, "requires_free": False}
+	assert seen == {"requires_paid": False, "requires_free": False}
 
 	# 免费通道（4 Hydrogen 普通问答）默认要求仅发免费号
 	seen.clear()
@@ -423,13 +423,27 @@ def test_hydrogen_free_only_routes_to_free_accounts_and_can_disable(monkeypatch)
 	assert main.model_requires_free(h_spec) is True
 	assert main.model_requires_free(h_think) is True
 	assert main.model_requires_free(h_task) is False
-	assert main.model_requires_paid(h_task) is True
+	assert main.model_requires_paid(h_task) is False
 	assert asyncio.run(pick_once(requires_free=True)) == "free-1"
+	assert main.model_requires_paid(main.resolve_model_spec("gemini-4-carbon-task")) is True
+	assert main.model_requires_paid(main.resolve_model_spec("gemini-4-neon")) is True
 
 	# 关闭开关后：放开限制，排在前面的 pro-1 也能承接
 	monkeypatch.setattr(main, "HYDROGEN_FREE_ONLY", False)
 	assert main.model_requires_free(h_spec) is False
 	assert asyncio.run(pick_once(requires_free=False)) == "pro-1"
+	# 4 Hydrogen Task 免费号与付费号均可承接（不因 HYDROGEN_FREE_ONLY 排除付费号）
+	assert asyncio.run(pick_once(requires_paid=main.model_requires_paid(h_task), requires_free=main.model_requires_free(h_task))) == "free-1"
+
+
+def test_hydrogen_task_can_run_on_free_only_pool():
+	import main
+	pool = CookiePool([CookieEntry("free-1", "ts-f", "free")], cooldown_wait=0.0)
+	pool.slots[0].tier = "free"
+	h_task = main.resolve_model_spec("gemini-4-hydrogen-task")
+	lease = asyncio.run(pool.acquire(requires_paid=main.model_requires_paid(h_task), requires_free=main.model_requires_free(h_task)))
+	assert lease.psid == "free-1"
+	lease.release()
 
 
 def test_hydrogen_free_only_rejects_when_only_paid_accounts():
@@ -439,3 +453,63 @@ def test_hydrogen_free_only_rejects_when_only_paid_accounts():
 		asyncio.run(pool.acquire(requires_free=True))
 	assert "HYDROGEN_FREE_ONLY" in str(err.value)
 	assert len(_KeeperFakeGeminiClient.instances) == 0
+
+
+def test_quota_exhausted_cools_until_cached_reset_and_switches_bucket():
+	from gemini_webapi.exceptions import TemporarilyBlockedError, UsageLimitExceededError
+	from cookie_pool import is_quota_exhausted_error, quota_bucket_for_spec
+	import main
+	import pa_task_transport as pa
+
+	now = time.time()
+	reset_ts = now + 1800.0
+	pool = CookiePool(
+		[CookieEntry("psid-1", "ts-1", "acc1"), CookieEntry("psid-2", "ts-2", "acc2")],
+		cooldown_wait=0.0,
+		quota_cooldown_default=900.0,
+	)
+	c1 = _KeeperFakeGeminiClient("psid-1", "ts-1")
+	c1.quotas = {
+		"1-11": {"action_id": 11, "label": "Gemini Flash", "remaining": 0, "total": 100, "usage_percentage": 100, "reset_time": reset_ts},
+		"1-4": {"action_id": 4, "label": "Gemini Pro", "remaining": 50, "total": 100, "usage_percentage": 50, "reset_time": reset_ts},
+	}
+	c2 = _KeeperFakeGeminiClient("psid-2", "ts-2")
+	pool.slots[0].client = c1
+	pool.slots[0].tier = "free"
+	pool.slots[1].client = c2
+	pool.slots[1].tier = "free"
+
+	# 识别额度/429，但 IP 封禁（TemporarilyBlockedError）不算额度满
+	assert is_quota_exhausted_error(UsageLimitExceededError("limit")) is True
+	assert is_quota_exhausted_error(pa.PaError("Task 通道返回状态 429: RESOURCE_EXHAUSTED")) is True
+	assert is_quota_exhausted_error(TemporarilyBlockedError("429 ip block")) is False
+
+	flash_bucket = quota_bucket_for_spec(main.resolve_model_spec("gemini-4-hydrogen"))
+	pro_bucket = quota_bucket_for_spec(main.resolve_model_spec("gemini-4-carbon-task"))
+	assert flash_bucket == "flash"
+	assert pro_bucket == "pro"
+
+	async def run():
+		lease1 = await pool.acquire(quota_bucket=flash_bucket)
+		assert lease1.psid == "psid-1"
+		lease1.fail(UsageLimitExceededError("Usage limit exceeded"))
+		lease1.release()
+		# Flash 桶按缓存重置时间冷却（~1800s），未误伤 Pro 桶
+		assert pool.slots[0].quota_cooldown_for("flash") > now + 1700.0
+		assert pool.slots[0].quota_cooldown_for("pro") == 0.0
+		# 下一次 Flash 自动避开 acc1 派到 acc2
+		lease2 = await pool.acquire(quota_bucket=flash_bucket)
+		assert lease2.psid == "psid-2"
+		# Pro 仍可用 acc1
+		lease_pro = await pool.acquire(quota_bucket=pro_bucket)
+		assert lease_pro.psid == "psid-1"
+		lease_pro.release()
+		# acc2 也满后，池中给出明确额度已满提示
+		lease2.fail(pa.PaError("Task 通道返回状态 429: RESOURCE_EXHAUSTED"))
+		lease2.release()
+		with pytest.raises(CookiePoolUnavailable) as err:
+			await pool.acquire(quota_bucket=flash_bucket)
+		assert "可用账号额度已满" in str(err.value)
+		assert "quota_cooldowns" in pool.snapshot()[0]
+
+	asyncio.run(run())

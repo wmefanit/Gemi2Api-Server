@@ -25,6 +25,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime
 import json
 import logging
 import os
@@ -37,7 +38,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set
 
 from gemini_webapi import GeminiClient
-from gemini_webapi.exceptions import AuthError, TemporarilyBlockedError
+from gemini_webapi.exceptions import AuthError, TemporarilyBlockedError, UsageLimitExceededError
 
 try:
 	from curl_cffi.curl import CurlError as CurlError
@@ -183,6 +184,10 @@ class CookiePoolUnavailable(RuntimeError):
 
 class CookiePoolUnauthenticated(CookiePoolUnavailable):
 	"""本次可选账号的登录均被拒绝。"""
+
+
+class QuotaExhaustedError(RuntimeError):
+	"""当前账号对应模型额度已满，应冷却原号并切号重开。"""
 
 
 def _is_unauthenticated(client: Any) -> bool:
@@ -363,6 +368,116 @@ def is_transient_network_failure(error: BaseException) -> bool:
 	return False
 
 
+_QUOTA_STATUS_RE = re.compile(r"Task 通道返回状态\s*(?:429|8)\s*:", re.IGNORECASE)
+_QUOTA_TEXT_RE = re.compile(
+	r"usage limit exceeded|resource_exhausted|quota exceeded|rate limit exceeded|"
+	r"too many requests|\bhttp\s*429\b|\b429\s+too many requests\b",
+	re.IGNORECASE,
+)
+
+
+def is_quota_exhausted_error(error: BaseException) -> bool:
+	"""识别账号级额度耗尽 / 429 限流（与代理 IP 临时封禁区分开）。"""
+	if is_transient_network_failure(error):
+		return False
+	seen = set()
+	current = error
+	while current is not None and id(current) not in seen:
+		seen.add(id(current))
+		if isinstance(current, (UsageLimitExceededError, QuotaExhaustedError)):
+			return True
+		text = str(current)
+		if _QUOTA_STATUS_RE.search(text) or _QUOTA_TEXT_RE.search(text):
+			return True
+		current = current.__cause__ or current.__context__
+	return False
+
+
+def quota_bucket_for_spec(spec: Any) -> str:
+	"""把模型映射成额度桶名（pro / flash / all），避免 Flash 满误杀 Pro。"""
+	if spec is None:
+		return "all"
+	mode = getattr(spec, "mode", None)
+	name = str(getattr(spec, "name", "") or "").lower()
+	if mode in (3, 8) or any(tag in name for tag in ("carbon", "neon", "argon", "pro", "ultra")):
+		return "pro"
+	if mode == 1 or any(tag in name for tag in ("hydrogen", "flash")):
+		return "flash"
+	return "all"
+
+
+def _parse_reset_timestamp(raw: Any) -> Optional[float]:
+	if isinstance(raw, (int, float)) and raw > 0:
+		return float(raw)
+	if isinstance(raw, str) and raw.strip():
+		text = raw.strip()
+		try:
+			return float(text)
+		except ValueError:
+			pass
+		try:
+			return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+		except ValueError:
+			return None
+	return None
+
+
+def extract_quota_reset_until(
+	client: Any,
+	bucket: str = "all",
+	*,
+	now: Optional[float] = None,
+	default_cooldown: float = 900.0,
+	max_cooldown: float = 86400.0,
+) -> float:
+	"""仅从客户端内存已缓存的配额数据里提取重置时间，不额外发网络查询。"""
+	ts = time.time() if now is None else float(now)
+	candidates: List[float] = []
+	if client is not None:
+		quotas = getattr(client, "quotas", None)
+		if isinstance(quotas, dict):
+			for qid, item in quotas.items():
+				if qid == "usage_info" or not isinstance(item, dict):
+					continue
+				action_id = item.get("action_id")
+				label = str(item.get("label") or qid).lower()
+				if bucket == "pro" and action_id != 4 and "pro" not in label:
+					continue
+				if bucket == "flash" and action_id not in (11, 15) and "flash" not in label:
+					continue
+				remaining = item.get("remaining")
+				total = item.get("total")
+				usage_pct = item.get("usage_percentage")
+				exhausted = (
+					(isinstance(remaining, (int, float)) and isinstance(total, (int, float)) and total > 0 and remaining <= 0)
+					or (isinstance(usage_pct, (int, float)) and usage_pct >= 100)
+				)
+				if not exhausted:
+					continue
+				reset_ts = _parse_reset_timestamp(item.get("reset_time"))
+				if reset_ts is not None and reset_ts > ts:
+					candidates.append(reset_ts)
+		info = getattr(client, "usage_info", None)
+		if isinstance(info, dict):
+			for key in ("current_5h", "weekly"):
+				window = info.get(key)
+				if not isinstance(window, dict):
+					continue
+				remaining = window.get("remaining_credits")
+				usage_pct = window.get("usage_percentage")
+				exhausted = (
+					(isinstance(remaining, (int, float)) and remaining <= 0)
+					or (isinstance(usage_pct, (int, float)) and usage_pct >= 100)
+				)
+				if not exhausted:
+					continue
+				reset_ts = _parse_reset_timestamp(window.get("reset_at"))
+				if reset_ts is not None and reset_ts > ts:
+					candidates.append(reset_ts)
+	if candidates:
+		target = min(candidates) + 2.0
+		return min(ts + max(60.0, float(max_cooldown)), max(ts + 60.0, target))
+	return ts + max(60.0, float(default_cooldown))
 async def _safe_close(client: Any) -> None:
 	try:
 		await client.close()
@@ -466,6 +581,7 @@ class ClientSlot:
 		self.account_failures = 0
 		self.auth_failed = False
 		self.cooldown_until = 0.0
+		self.quota_cooldown_until: Dict[str, float] = {}
 		self.last_used = 0.0
 		self.last_activity_at = 0.0
 		self.last_error = ""
@@ -473,11 +589,21 @@ class ClientSlot:
 		self.keeper_status = "active"
 		self.tier = "unknown"  # free | paid | unknown，由 Cookie Keeper 或探测得知
 
-	def available(self, now: Optional[float] = None) -> bool:
-		return (now if now is not None else time.time()) >= self.cooldown_until
+	def quota_cooldown_for(self, quota_bucket: Optional[str] = None, now: Optional[float] = None) -> float:
+		ts = time.time() if now is None else float(now)
+		until = self.quota_cooldown_until.get("all", 0.0)
+		if quota_bucket and quota_bucket != "all":
+			until = max(until, self.quota_cooldown_until.get(quota_bucket, 0.0))
+		elif not quota_bucket and self.quota_cooldown_until:
+			until = max(self.quota_cooldown_until.values())
+		return until if until > ts else 0.0
+
+	def available(self, now: Optional[float] = None, quota_bucket: Optional[str] = None) -> bool:
+		ts = time.time() if now is None else float(now)
+		return ts >= self.cooldown_until and not self.quota_cooldown_for(quota_bucket, ts)
 
 	def can_serve(self, requires_paid: bool = False, requires_free: bool = False) -> bool:
-		"""该账号能否承接这次请求。免费号只有问答，Task 与 Neon/Carbon 会直接挂死；
+		"""该账号能否承接这次请求。免费号不支持 Neon/Carbon（4 Hydrogen Task 免费号可用）；
 		开启仅限免费号时，付费号也会被跳过以节省付费额度。
 		"""
 		# 档位未知时先放行：真正的拦截在 init 之后按探测到的档位补一次，
@@ -492,10 +618,11 @@ class ClientSlot:
 class CookieLease:
 	"""一次账号占用。用完 ``release()``；也可以当上下文管理器自动上报成功/失败。"""
 
-	def __init__(self, pool: "CookiePool", slot: ClientSlot, client: GeminiClient):
+	def __init__(self, pool: "CookiePool", slot: ClientSlot, client: GeminiClient, quota_bucket: Optional[str] = None):
 		self._pool = pool
 		self.slot = slot
 		self.client = client
+		self.quota_bucket = quota_bucket
 		self._released = False
 
 	@property
@@ -508,11 +635,15 @@ class CookieLease:
 
 	def succeed(self) -> None:
 		if self.slot.client is self.client:
-			self._pool.report_success(self.slot)
+			self._pool.report_success(self.slot, quota_bucket=self.quota_bucket)
 
 	def fail(self, error: BaseException) -> None:
 		if self.slot.client is self.client:
-			self._pool.report_failure(self.slot, error)
+			self._pool.report_failure(self.slot, error, quota_bucket=self.quota_bucket)
+
+	def drop_client(self) -> None:
+		"""丢弃当前槽位里可能卡死/断连的客户端，不记入账号失败计数。"""
+		self._pool.drop_client(self.slot, self.client)
 
 	def release(self) -> None:
 		"""归还账号（幂等）。"""
@@ -540,6 +671,8 @@ class CookiePool:
 	所以空闲账号天然被轮着用，慢账号也不会被压满。
 	"""
 
+	supports_quota_bucket = True
+
 	def __init__(
 		self,
 		entries: Sequence[CookieEntry],
@@ -555,10 +688,11 @@ class CookiePool:
 		max_concurrency: int = 0,
 		cooldown_base: float = 15.0,
 		cooldown_max: float = 300.0,
-		init_timeout: float = 300.0,
+		init_timeout: float = 45.0,
 		stall_timeout: float = 60.0,
 		cooldown_wait: float = 20.0,
 		degrade_after: int = 3,
+		quota_cooldown_default: float = 900.0,
 	):
 		self.slots: List[ClientSlot] = [ClientSlot(entry, index) for index, entry in enumerate(entries)]
 		self.client_factory = client_factory
@@ -590,6 +724,7 @@ class CookiePool:
 		self.cooldown_wait = max(0.0, float(cooldown_wait))
 		# 连续失败这么多轮的账号降级为「兜底号」：只有别的号都不可用才轮到它
 		self.degrade_after = max(1, int(degrade_after))
+		self.quota_cooldown_default = max(60.0, float(quota_cooldown_default))
 
 	def __len__(self) -> int:
 		return len(self.slots)
@@ -693,11 +828,18 @@ class CookiePool:
 						last_touch = max(slot.last_used, slot.last_activity_at)
 						if (now - last_touch) >= self.activity_interval and hasattr(client, "_sync_activity"):
 							try:
-								await client._sync_activity()
+								await asyncio.wait_for(
+									client._sync_activity(),
+									timeout=min(self.init_timeout, 20.0),
+								)
 								slot.last_activity_at = time.time()
 							except Exception as e:
-								logger.warning("账号 %s 活跃心跳失败：%s", slot.entry.name, e)
-								if _is_unauthenticated(client) or looks_like_auth_failure(str(e)):
+								logger.warning("账号 %s 活跃心跳失败：%s", slot.entry.name, str(e) or type(e).__name__)
+								if (
+									_is_unauthenticated(client)
+									or looks_like_auth_failure(str(e))
+									or isinstance(e, (TimeoutError, asyncio.TimeoutError, ConnectionError, OSError))
+								):
 									slot.client = None
 									await _safe_close(client)
 								else:
@@ -706,7 +848,7 @@ class CookiePool:
 								continue
 						else:
 							continue
-				if not slot.available():
+				if slot.init_lock.locked() or not slot.available():
 					continue
 				try:
 					await self._ensure_client(slot)
@@ -730,7 +872,7 @@ class CookiePool:
 					continue
 				slot.client = None
 				await _safe_close(client)
-			if not slot.available():
+			if slot.init_lock.locked() or not slot.available():
 				continue
 			try:
 				await self._ensure_client(slot)
@@ -745,9 +887,12 @@ class CookiePool:
 		"""在途请求数 + 是否正在初始化：初始化可能要几十秒，别让并发请求排在它后面干等。"""
 		return slot.inflight + (1 if slot.init_lock.locked() else 0)
 
-	def _pick(self, exclude: Set[str]) -> Optional[ClientSlot]:
+	def _pick(self, exclude: Set[str], quota_bucket: Optional[str] = None) -> Optional[ClientSlot]:
 		now = time.time()
-		candidates = [slot for slot in self.slots if slot.entry.psid not in exclude and slot.available(now)]
+		candidates = [
+			slot for slot in self.slots
+			if slot.entry.psid not in exclude and slot.available(now, quota_bucket=quota_bucket)
+		]
 		if not candidates:
 			return None
 		healthy = [slot for slot in candidates if slot.account_failures < self.degrade_after and not slot.auth_failed]
@@ -760,16 +905,23 @@ class CookiePool:
 		candidates.sort(key=lambda slot: (self._busy(slot), slot.last_used, slot.index))
 		return candidates[0]
 
-	def _pick_for(self, exclude: Set[str], requires_paid: bool, requires_free: bool = False) -> Optional[ClientSlot]:
+	def _pick_for(
+		self,
+		exclude: Set[str],
+		requires_paid: bool,
+		requires_free: bool = False,
+		quota_bucket: Optional[str] = None,
+	) -> Optional[ClientSlot]:
 		"""按请求要求取号：需要付费档的请求不会落到免费号上；仅限免费号的模型也不会落到付费号上。"""
 		capable = {slot.entry.psid for slot in self.slots if slot.can_serve(requires_paid, requires_free=requires_free)}
-		return self._pick(exclude | (set(slot.entry.psid for slot in self.slots) - capable))
+		return self._pick(exclude | (set(slot.entry.psid for slot in self.slots) - capable), quota_bucket=quota_bucket)
 
 	async def acquire(
 		self,
 		exclude: Optional[Set[str]] = None,
 		requires_paid: bool = False,
 		requires_free: bool = False,
+		quota_bucket: Optional[str] = None,
 	) -> CookieLease:
 		"""借一个可用账号；一个都借不到就抛 CookiePoolUnavailable。"""
 		if not self.slots:
@@ -779,7 +931,7 @@ class CookiePool:
 		eligible = [slot for slot in self.slots if slot.entry.psid not in skipped]
 		if requires_paid and eligible and all(slot.tier == "free" for slot in eligible):
 			raise CookiePoolUnavailable(
-				"该模型需要付费账号（Task / Neon / Carbon），当前池里只有免费账号"
+				"该模型需要付费账号（Neon / Carbon），当前池里只有免费账号"
 			)
 		if requires_free and eligible and all(slot.tier == "paid" for slot in eligible):
 			raise CookiePoolUnavailable(
@@ -789,7 +941,7 @@ class CookiePool:
 		waited = False
 		synced_keeper = False
 		for _ in range(len(self.slots) * 2 + 1):
-			slot = self._pick_for(skipped, requires_paid, requires_free=requires_free)
+			slot = self._pick_for(skipped, requires_paid, requires_free=requires_free, quota_bucket=quota_bucket)
 			if slot is None:
 				if self.keeper_client is not None and not synced_keeper:
 					synced_keeper = True
@@ -798,7 +950,12 @@ class CookiePool:
 						continue
 				# 全在冷却：等最近的一个解冻再借（只等一次），别把冷却期变成 503 风暴
 				if not waited and self.cooldown_wait > 0:
-					gap = self._next_cooldown_gap(skipped, requires_paid=requires_paid, requires_free=requires_free)
+					gap = self._next_cooldown_gap(
+						skipped,
+						requires_paid=requires_paid,
+						requires_free=requires_free,
+						quota_bucket=quota_bucket,
+					)
 					if gap is not None and gap <= self.cooldown_wait:
 						waited = True
 						logger.info("全部账号冷却中，等待 %.1fs 后重试取号", gap)
@@ -819,7 +976,7 @@ class CookiePool:
 			if requires_paid and slot.tier == "free":
 				# 档位是 init 之后才探测到的：免费号跑 Task / Neon / Carbon 会一直挂到超时，
 				# 这里直接换号，并把原因说清楚，别让调用方以为是网络问题。
-				errors.append(f"{slot.entry.name}: 免费账号不支持 Task / Neon / Carbon")
+				errors.append(f"{slot.entry.name}: 免费账号不支持 Neon / Carbon")
 				slot.client = None
 				_schedule_close(client)
 				continue
@@ -834,9 +991,20 @@ class CookiePool:
 				continue
 			slot.inflight += 1
 			slot.last_used = time.time()
-			return CookieLease(self, slot, client)
+			return CookieLease(self, slot, client, quota_bucket=quota_bucket)
 
-		detail = "；".join(errors) if errors else "全部账号处于冷却或无可用账号"
+		now = time.time()
+		capable_eligible = [
+			slot for slot in eligible
+			if slot.can_serve(requires_paid, requires_free=requires_free)
+		]
+		if not errors and capable_eligible and all(
+			slot.quota_cooldown_for(quota_bucket, now) > now for slot in capable_eligible
+		):
+			min_gap = min(slot.quota_cooldown_for(quota_bucket, now) - now for slot in capable_eligible)
+			detail = f"可用账号额度已满（预计 {min_gap:.0f}s 后重试）"
+		else:
+			detail = "；".join(errors) if errors else "全部账号处于冷却或无可用账号"
 		error_type = CookiePoolUnauthenticated if eligible and all(slot.auth_failed for slot in eligible) else CookiePoolUnavailable
 		raise error_type(f"没有可用的 Gemini 账号：{detail}")
 
@@ -903,9 +1071,12 @@ class CookiePool:
 						client.cookies = merged_extras
 					# gemini_webapi 只在 init 成功后才使用 timeout，init 本身卡住（如握手/重定向挂起）时会无限等待，
 					# 这里在外层兜一个总超时，超时按普通初始化失败处理，继续尝试下一个 1PSIDTS 来源。
+					# 注意不能把短 init_timeout 直接传给 client.init(timeout=...)，否则 curl_cffi 的
+					# AsyncSession.timeout 会被锁死在 45s，拖死大附件上传和长生成请求。
+					request_timeout = max(float(self.init_timeout), float(self.stall_timeout) * 3.0, 180.0)
 					try:
 						await asyncio.wait_for(
-							client.init(timeout=self.init_timeout, auto_refresh=use_auto_refresh),
+							client.init(timeout=request_timeout, auto_refresh=use_auto_refresh),
 							timeout=self.init_timeout,
 						)
 					except asyncio.TimeoutError as te:
@@ -1026,28 +1197,49 @@ class CookiePool:
 		exclude: Set[str],
 		requires_paid: bool = False,
 		requires_free: bool = False,
+		quota_bucket: Optional[str] = None,
 	) -> Optional[float]:
 		"""还要等多久才有符合档位要求的账号解冻；没有任何账号时返回 None。"""
 		now = time.time()
-		gaps = [
-			slot.cooldown_until - now
-			for slot in self.slots
-			if slot.entry.psid not in exclude and slot.can_serve(requires_paid, requires_free=requires_free)
-		]
+		gaps = []
+		for slot in self.slots:
+			if slot.entry.psid in exclude or not slot.can_serve(requires_paid, requires_free=requires_free):
+				continue
+			until = max(slot.cooldown_until, slot.quota_cooldown_for(quota_bucket, now))
+			gaps.append(until - now)
 		if not gaps:
 			return None
 		return max(0.0, min(gaps))
 
-	def report_success(self, slot: ClientSlot) -> None:
+	def drop_client(self, slot: ClientSlot, expected_client: Any = None) -> None:
+		"""丢弃并异步关闭已卡死/断流的客户端实例，但不对账号槽位施加冷却惩罚。"""
+		client = slot.client
+		if client is None or (expected_client is not None and client is not expected_client):
+			return
+		slot.client = None
+		_schedule_close(client)
+
+	def report_success(self, slot: ClientSlot, quota_bucket: Optional[str] = None) -> None:
 		"""这个账号这次成功了：清空失败计数和冷却。"""
 		slot.successes += 1
 		slot.failures = 0
 		slot.account_failures = 0
 		slot.auth_failed = False
 		slot.cooldown_until = 0.0
+		if quota_bucket:
+			slot.quota_cooldown_until.pop(quota_bucket, None)
+			slot.quota_cooldown_until.pop("all", None)
+		else:
+			slot.quota_cooldown_until.clear()
 		slot.last_error = ""
 
-	def report_failure(self, slot: ClientSlot, error: BaseException, permanent: bool = False) -> None:
+	def report_failure(
+		self,
+		slot: ClientSlot,
+		error: BaseException,
+		permanent: bool = False,
+		quota_bucket: Optional[str] = None,
+	) -> None:
 		"""记录失败；只对账号级错误做指数退避，网络错误不惩罚 Cookie 槽位。
 
 		``permanent=True`` 用于「连客户端都建不起来」的情况（cookie 本身坏了）：
@@ -1055,6 +1247,25 @@ class CookiePool:
 		"""
 		slot.failures += 1
 		slot.last_error = str(error)[:300]
+		if is_quota_exhausted_error(error):
+			bucket = quota_bucket or "all"
+			now = time.time()
+			until = extract_quota_reset_until(
+				slot.client,
+				bucket,
+				now=now,
+				default_cooldown=self.quota_cooldown_default,
+			)
+			slot.quota_cooldown_until[bucket] = until
+			slot.auth_failed = False
+			logger.warning(
+				"账号 %s 额度已满（bucket=%s），冷却 %.0fs 后再试（%s）",
+				slot.entry.name,
+				bucket,
+				max(0.0, until - now),
+				slot.last_error,
+			)
+			return
 		transient_network = is_transient_network_failure(error)
 		slot.auth_failed = not transient_network and (
 			isinstance(error, (AuthError, CookiePoolUnauthenticated)) or _is_unauthenticated(slot.client)
@@ -1105,6 +1316,8 @@ class CookiePool:
 		now = time.time()
 		rows: List[Dict[str, Any]] = []
 		for slot in self.slots:
+			quota_until = slot.quota_cooldown_for(None, now)
+			cooling_until = max(slot.cooldown_until, quota_until)
 			rows.append(
 				{
 					"index": slot.index,
@@ -1118,7 +1331,12 @@ class CookiePool:
 					"inflight": slot.inflight,
 					"successes": slot.successes,
 					"failures": slot.failures,
-					"cooling_down_seconds": round(max(0.0, slot.cooldown_until - now), 1),
+					"cooling_down_seconds": round(max(0.0, cooling_until - now), 1),
+					"quota_cooldowns": {
+						bucket: round(until - now, 1)
+						for bucket, until in slot.quota_cooldown_until.items()
+						if until > now
+					},
 					"last_error": slot.last_error,
 					"quota": quota_view(slot.client),
 				}

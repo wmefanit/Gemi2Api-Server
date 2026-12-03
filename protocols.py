@@ -187,6 +187,7 @@ async def _stream_chunks(model_name: str, prompt: str) -> AsyncIterator[tuple]:
 		pool,
 		requires_paid=main.model_requires_paid(spec),
 		requires_free=main.model_requires_free(spec),
+		quota_bucket=main.quota_bucket_for_spec(spec),
 	)
 	token = main.gemini_wire_push_spec(spec)
 	try:

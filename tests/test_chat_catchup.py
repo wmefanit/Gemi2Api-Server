@@ -635,3 +635,643 @@ def test_pa_transport_repeated_files_and_session_forwarding(tmp_path, monkeypatc
 	assert uploaded_calls == [("note.txt", "push-123", "note.txt")]
 	inner_sent = captured["msgs"][0][0][7][4][0]
 	assert list(inner_sent[0][3]) == [[["/contrib_service/ttl_1d/note.txt"], "note.txt"]]
+
+
+def test_http_upstream_unconfirmed_clean_none_keeps_pending_and_recovers_without_resend(relay, monkeypatch):
+	client, upstream = relay
+	first = message("turn 1")
+	seed = complete(client, [first], model="gemini-4-hydrogen").json()["choices"][0]["message"]
+	turn2 = [first, seed, message("turn 2")]
+
+	async def timeout_generate(prompt, files=None, model=None, gem=None, chat=None,
+							   temporary=False, deep_research=False, extended_thinking=False, **kwargs):
+		inner = [None] * 81
+		inner[0], inner[2] = [prompt], list(chat.metadata)
+		upstream.client.stream(
+			"POST", "https://gemini.google.com/StreamGenerate",
+			data={"f.req": json.dumps([None, json.dumps(inner)])},
+			headers={MODEL_HEADER_KEY: model["model_header"][MODEL_HEADER_KEY]},
+		)
+		raise TimeoutError()
+
+	readback_calls = 0
+
+	async def generating_then_done(client_obj, metadata, prompt_digest):
+		nonlocal readback_calls
+		readback_calls += 1
+		if readback_calls <= 4:
+			# 上游仍在生成中，completed_turn 返回 None（不是没发出去）
+			return None
+		return [metadata[0], "rid-2", "rcid-2"], "slow turn 2 reply"
+
+	monkeypatch.setattr(upstream, "generate_content", timeout_generate)
+	monkeypatch.setattr("task_catchup.completed_turn", generating_then_done)
+
+	# 第 1 次超时：readback_delays 轮询 2 次均返回 None -> 保留挂账，返回 503
+	first_503 = complete(client, turn2, model="gemini-4-hydrogen")
+	assert first_503.status_code == 503
+	assert first_503.json()["detail"]["code"] == "upstream_unconfirmed"
+	assert len(upstream.calls) == 2
+
+	# 第 2 次重试：依然还在生成（readback_calls 3、4 均返回 None）-> 仍保留挂账且不重发
+	second_503 = complete(client, turn2, model="gemini-4-hydrogen")
+	assert second_503.status_code == 503
+	assert second_503.json()["detail"]["code"] == "upstream_unconfirmed"
+	assert len(upstream.calls) == 2
+
+	# 第 3 次重试：上游已生成完 -> 直接捞回 200，全程只发过一次 turn 2
+	recovered = complete(client, turn2, model="gemini-4-hydrogen")
+	assert recovered.status_code == 200
+	assert recovered.json()["choices"][0]["message"]["content"] == "slow turn 2 reply"
+	assert len(upstream.calls) == 2
+
+
+def test_http_upstream_unconfirmed_clean_none_expires_after_stale_ttl(relay, monkeypatch):
+	import task_catchup
+
+	client, upstream = relay
+	first = message("turn 1")
+	seed = complete(client, [first], model="gemini-4-hydrogen").json()["choices"][0]["message"]
+	turn2 = [first, seed, message("turn 2")]
+
+	original_generate = upstream.generate_content
+	fail_once = True
+
+	async def timeout_once(prompt, files=None, model=None, gem=None, chat=None,
+						 temporary=False, deep_research=False, extended_thinking=False, **kwargs):
+		nonlocal fail_once
+		if fail_once:
+			fail_once = False
+			inner = [None] * 81
+			inner[0], inner[2] = [prompt], list(chat.metadata)
+			upstream.client.stream(
+				"POST", "https://gemini.google.com/StreamGenerate",
+				data={"f.req": json.dumps([None, json.dumps(inner)])},
+				headers={MODEL_HEADER_KEY: model["model_header"][MODEL_HEADER_KEY]},
+			)
+			raise TimeoutError()
+		return await original_generate(
+			prompt, files=files, model=model, gem=gem, chat=chat,
+			temporary=temporary, deep_research=deep_research, extended_thinking=extended_thinking, **kwargs,
+		)
+
+	async def always_none(client_obj, metadata, prompt_digest):
+		return None
+
+	monkeypatch.setattr(upstream, "generate_content", timeout_once)
+	monkeypatch.setattr("task_catchup.completed_turn", always_none)
+	monkeypatch.setattr(task_catchup, "PENDING_STALE_SECONDS", 0.0)
+
+	# 挂账已超过过期阈值且上游干净返回 None -> 判定为 ABSENT 并清掉挂账，重试可直接重发成功
+	first_503 = complete(client, turn2, model="gemini-4-hydrogen")
+	assert first_503.status_code == 503
+	resent = complete(client, turn2, model="gemini-4-hydrogen")
+	assert resent.status_code == 200
+	assert len(upstream.calls) == 3
+
+
+def test_pa_task_retries_uplink_502_before_on_sent_and_never_resends_after(monkeypatch):
+	import pa_task_client as pc
+	import pa_task_transport as pa
+
+	attempts = 0
+	sent_marks = 0
+
+	async def fake_once(client, prompt, **kwargs):
+		nonlocal attempts
+		attempts += 1
+		if attempts <= 2:
+			raise pa.PaError("processSession 上行 HTTP 502")
+		if kwargs.get("on_sent"):
+			kwargs["on_sent"]()
+		return SimpleNamespace(text="pa ok", thoughts="", images=[], metadata=["cid-1", "rid-1", "rcid-1"])
+
+	monkeypatch.setattr(pc, "_generate_task_once", fake_once)
+	fake_client = SimpleNamespace(client=SimpleNamespace(cookies={}), auto_refresh=False)
+	pc._PAGE_CREDENTIALS[pc._session_cache_key(fake_client.client)] = (0.0, "k", "t")
+
+	def _mark():
+		nonlocal sent_marks
+		sent_marks += 1
+
+	out = asyncio.run(pc.generate_task(fake_client, "hello", on_sent=_mark))
+	assert out.text == "pa ok"
+	assert attempts == 3
+	assert sent_marks == 1
+	assert pc._session_cache_key(fake_client.client) not in pc._PAGE_CREDENTIALS
+
+	# 若 on_sent 已触发后才抛 502/断连，绝不重投（交给上层回读）
+	post_send_attempts = 0
+
+	async def fail_after_sent(client, prompt, **kwargs):
+		nonlocal post_send_attempts
+		post_send_attempts += 1
+		if kwargs.get("on_sent"):
+			kwargs["on_sent"]()
+		raise pa.PaError("processSession 下行 HTTP 502")
+
+	monkeypatch.setattr(pc, "_generate_task_once", fail_after_sent)
+	with pytest.raises(pa.PaError, match="下行 HTTP 502"):
+		asyncio.run(pc.generate_task(fake_client, "hello", on_sent=_mark))
+	assert post_send_attempts == 1
+
+
+def test_http_stream_emits_keepalive_and_recovers_in_stream_without_503(relay, monkeypatch):
+	client, upstream = relay
+	first = message("turn 1")
+	seed = complete(client, [first], model="gemini-4-hydrogen").json()["choices"][0]["message"]
+	turn2 = [first, seed, message("turn 2")]
+
+	monkeypatch.setattr(main, "STREAM_PREBUFFER_SECONDS", 0.02)
+	monkeypatch.setattr(main, "STREAM_MAX_PREBUFFER_SECONDS", 0.05)
+	monkeypatch.setattr(main, "STREAM_KEEPALIVE_INTERVAL", 0.02)
+	monkeypatch.setattr(main, "STREAM_RECOVERY_WINDOW", 2.0)
+
+	# 模拟首轮生成直接超时（upstream_unconfirmed），但后台挂账保留，流内自动心跳捞回
+	async def slow_timeout_generate(prompt, files=None, model=None, gem=None, chat=None,
+									temporary=False, deep_research=False, extended_thinking=False, **kwargs):
+		inner = [None] * 81
+		inner[0], inner[2] = [prompt], list(chat.metadata)
+		upstream.client.stream(
+			"POST", "https://gemini.google.com/StreamGenerate",
+			data={"f.req": json.dumps([None, json.dumps(inner)])},
+			headers={MODEL_HEADER_KEY: model["model_header"][MODEL_HEADER_KEY]},
+		)
+		await asyncio.sleep(0.08)
+		raise TimeoutError()
+
+	poll_count = 0
+
+	async def slow_then_ready(client_obj, metadata, prompt_digest):
+		nonlocal poll_count
+		poll_count += 1
+		if poll_count <= 2:
+			return None
+		return [metadata[0], "rid-2", "rcid-2"], "stream recovered reply"
+
+	monkeypatch.setattr(upstream, "generate_content", slow_timeout_generate)
+	monkeypatch.setattr("task_catchup.completed_turn", slow_then_ready)
+
+	res = complete(client, turn2, model="gemini-4-hydrogen", stream=True)
+	assert res.status_code == 200
+	assert ": keepalive" in res.text
+	parsed = read_stream(res)
+	assert parsed["content"] == "stream recovered reply"
+	assert len(upstream.calls) == 2
+
+
+def test_stream_does_not_loop_when_upstream_unconfirmed_discarded_pending(relay, monkeypatch):
+	client, upstream = relay
+	monkeypatch.setattr(main, "STREAM_PREBUFFER_SECONDS", 0.01)
+	monkeypatch.setattr(main, "STREAM_MAX_PREBUFFER_SECONDS", 0.02)
+	monkeypatch.setattr(main, "STREAM_KEEPALIVE_INTERVAL", 0.02)
+	monkeypatch.setattr(main, "STREAM_RECOVERY_WINDOW", 2.0)
+
+	calls = 0
+
+	async def first_turn_timeout(prompt, files=None, model=None, gem=None, chat=None,
+								 temporary=False, deep_research=False, extended_thinking=False, **kwargs):
+		nonlocal calls
+		calls += 1
+		inner = [None] * 81
+		inner[0], inner[2] = [prompt], list(chat.metadata)
+		upstream.client.stream(
+			"POST", "https://gemini.google.com/StreamGenerate",
+			data={"f.req": json.dumps([None, json.dumps(inner)])},
+			headers={MODEL_HEADER_KEY: model["model_header"][MODEL_HEADER_KEY]},
+		)
+		await asyncio.sleep(0.05)
+		raise TimeoutError()
+
+	monkeypatch.setattr(upstream, "generate_content", first_turn_timeout)
+	res = complete(client, [message("hello")], model="gemini-4-hydrogen", stream=True)
+	assert res.status_code == 200
+	assert '"code": "upstream_unconfirmed"' in res.text
+	assert calls == 1
+
+
+def test_not_sent_timeout_drops_wedged_client_without_cooling_slot(monkeypatch, tmp_path):
+	import cookie_pool
+	from cookie_pool import CookieEntry, CookiePool
+
+	class _WedgedThenOkClient:
+		instances = []
+
+		def __init__(self, psid, psidts, *args, **kwargs):
+			self.psid = psid
+			self.psidts = psidts
+			self.closed = False
+			self.timeout = 450.0
+			self.watchdog_timeout = 120.0
+			self.auto_refresh = False
+			self.account_status = type("S", (), {"name": "AVAILABLE"})()
+			self.client = type("HTTP", (), {"stream": lambda *a, **kw: None})()
+			_WedgedThenOkClient.instances.append(self)
+
+		async def init(self, timeout=None, **kwargs):
+			return None
+
+		async def close(self):
+			self.closed = True
+
+		def start_chat(self, model=None, metadata=None):
+			parent = self
+
+			class _Chat:
+				def __init__(self):
+					self.metadata = list(metadata or [None, None, None])
+					self.cid = self.metadata[0]
+
+				async def send_message(self, prompt, **kwargs):
+					raise TimeoutError("wedged before StreamGenerate")
+
+			return _Chat()
+
+	monkeypatch.setattr(cookie_pool, "GeminiClient", _WedgedThenOkClient)
+	monkeypatch.setattr(main, "install_wire_shim", lambda client: True)
+	pool = CookiePool([CookieEntry("psid-a", "ts-a", "a")], init_timeout=1.0)
+
+	async def run():
+		worker = main.ChatCatchupRequest(main.get_task_session_store(str(tmp_path / "c.sqlite")), "http://test")
+		worker.pool = pool
+		try:
+			await worker._send(
+				[{"role": "user", "content": "hi"}],
+				pool_scope="scope",
+				model="gemini-4-hydrogen",
+				spec=main.resolve_model_spec("gemini-4-hydrogen"),
+				tools=None,
+				tool_choice=None,
+				requires_history=False,
+				generation_timeout=5.0,
+			)
+		except TimeoutError:
+			pass
+
+	asyncio.run(run())
+	assert pool.slots[0].client is None
+	assert pool.slots[0].failures == 0
+	assert pool.slots[0].cooldown_until == 0.0
+	assert _WedgedThenOkClient.instances[0].closed
+
+
+def test_compact_tool_definitions_omit_pretty_indentation():
+	from gemini_tools import build_tools_instruction
+
+	tools = [{
+		"type": "function",
+		"function": {
+			"name": "read_file",
+			"description": "Read a file",
+			"parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]},
+		},
+	}]
+	top, _ = build_tools_instruction(tools)
+	assert '{"name":"read_file"' in top
+	assert '\n  "name"' not in top
+
+
+def test_fresh_replay_over_inline_limit_uses_file_upload_and_single_turn_falls_back(tmp_path, monkeypatch):
+	from contextlib import contextmanager
+	from cookie_pool import CookieEntry, CookiePool
+	import cookie_pool
+
+	sent_calls = []
+	current_verify = [None]
+
+	@contextmanager
+	def _fake_observe(fn):
+		prev = current_verify[0]
+		current_verify[0] = fn
+		try:
+			yield
+		finally:
+			current_verify[0] = prev
+
+	class _OkClient:
+		account_status = type("S", (), {"name": "AUTHENTICATED"})()
+		auto_refresh = False
+
+		def __init__(self, *a, **kw): pass
+		async def init(self, **kw): return None
+		async def close(self): return None
+		def start_chat(self, model=None, metadata=None):
+			class _Chat:
+				def __init__(self):
+					self.metadata = list(metadata or [None, None, None])
+					self.cid = self.metadata[0]
+				async def send_message(self, prompt, files=None, **kw):
+					sent_calls.append((prompt, list(files or ())))
+					payload = json.dumps([None, json.dumps([[prompt], None, list(self.metadata[:3]), *([None] * 47)])])
+					header = json.dumps([None, None, None, None, main.resolve_model_spec("gemini-4-hydrogen").hex_id])
+					if current_verify[0]:
+						current_verify[0]({"data": {"f.req": payload}, "headers": {main.MODEL_HEADER_KEY: header}})
+					self.metadata = ["c_ok", "r_ok", "rc_ok"]
+					self.cid = "c_ok"
+					return type("Out", (), {"text": "ok", "thoughts": "", "metadata": list(self.metadata), "images": []})()
+			return _Chat()
+
+	monkeypatch.setattr(cookie_pool, "GeminiClient", _OkClient)
+	monkeypatch.setattr(main, "install_wire_shim", lambda client: True)
+	monkeypatch.setattr(main, "observe_generation", _fake_observe)
+	pool = CookiePool([CookieEntry("psid-a", "ts-a", "a")], init_timeout=1.0)
+	store = main.get_task_session_store(str(tmp_path / "c.sqlite"))
+
+	async def run():
+		# 1) Multi-turn > 64KB triggers conversation_history.txt upload
+		w1 = main.ChatCatchupRequest(store, "http://test")
+		w1.pool = pool
+		msgs = []
+		for i in range(10):
+			msgs.append({"role": "user", "content": f"u{i}: " + ("a" * 4000)})
+			msgs.append({"role": "assistant", "content": f"a{i}: " + ("b" * 4000)})
+		msgs.append({"role": "user", "content": "latest"})
+		await w1._send(msgs, pool_scope="s1", model="gemini-4-hydrogen", spec=main.resolve_model_spec("gemini-4-hydrogen"), tools=None, tool_choice=None, requires_history=False, generation_timeout=5.0)
+		assert w1.stats.get("replay_via_file") is True
+		assert sent_calls[-1][1] and sent_calls[-1][1][0].endswith("conversation_history.txt")
+
+		# 2) Single-turn > 64KB but <= 256KB falls back cleanly to inline without 413
+		w2 = main.ChatCatchupRequest(store, "http://test")
+		w2.pool = pool
+		await w2._send([{"role": "user", "content": "solo " + ("z" * 70000)}], pool_scope="s2", model="gemini-4-hydrogen", spec=main.resolve_model_spec("gemini-4-hydrogen"), tools=None, tool_choice=None, requires_history=False, generation_timeout=5.0)
+		assert not w2.stats.get("replay_via_file")
+		assert sent_calls[-1][1] == []
+
+	asyncio.run(run())
+
+
+def test_upstream_soft_error_retries_and_never_poisons_checkpoint(tmp_path, monkeypatch):
+	from contextlib import contextmanager
+	from cookie_pool import CookieEntry, CookiePool
+	import cookie_pool
+
+	current_verify = [None]
+	replies = [
+		"I'm having a hard time fulfilling your request. Can I help you with something else instead?",
+		"real answer",
+		"I seem to be encountering an error. Can I try something else for you?",
+		"Sorry, something went wrong. Please try your request again.",
+	]
+
+	@contextmanager
+	def _fake_observe(fn):
+		prev = current_verify[0]
+		current_verify[0] = fn
+		try:
+			yield
+		finally:
+			current_verify[0] = prev
+
+	class _SoftErrClient:
+		account_status = type("S", (), {"name": "AUTHENTICATED"})()
+		auto_refresh = False
+
+		def __init__(self, *a, **kw): pass
+		async def init(self, **kw): return None
+		async def close(self): return None
+		def start_chat(self, model=None, metadata=None):
+			class _Chat:
+				def __init__(self):
+					self.metadata = list(metadata or [None, None, None])
+					self.cid = self.metadata[0]
+				async def send_message(self, prompt, **kw):
+					payload = json.dumps([None, json.dumps([[prompt], None, list(self.metadata[:3]), *([None] * 47)])])
+					header = json.dumps([None, None, None, None, main.resolve_model_spec("gemini-4-hydrogen").hex_id])
+					if current_verify[0]:
+						current_verify[0]({"data": {"f.req": payload}, "headers": {main.MODEL_HEADER_KEY: header}})
+					text = replies.pop(0)
+					self.metadata = ["c_poison", "r_1", "rc_1"]
+					self.cid = "c_poison"
+					return type("Out", (), {"text": text, "thoughts": "", "metadata": list(self.metadata), "images": []})()
+			return _Chat()
+
+	monkeypatch.setattr(cookie_pool, "GeminiClient", _SoftErrClient)
+	monkeypatch.setattr(main, "install_wire_shim", lambda client: True)
+	monkeypatch.setattr(main, "observe_generation", _fake_observe)
+	pool = CookiePool([CookieEntry("psid-a", "ts-a", "a")], init_timeout=1.0)
+	store = main.get_task_session_store(str(tmp_path / "c.sqlite"))
+
+	async def run():
+		# 1) First attempt soft-errors, retry succeeds -> returns real answer
+		w1 = main.ChatCatchupRequest(store, "http://test")
+		w1.pool = pool
+		out = await w1._send([{"role": "user", "content": "hi"}], pool_scope="s1", model="gemini-4-hydrogen", spec=main.resolve_model_spec("gemini-4-hydrogen"), tools=None, tool_choice=None, requires_history=False, generation_timeout=5.0)
+		assert out["choices"][0]["message"]["content"] == "real answer"
+
+		from task_catchup import UpstreamSoftError
+		# 2) Both attempts soft-error -> raises, drops client, does not commit receipt
+		w2 = main.ChatCatchupRequest(store, "http://test")
+		w2.pool = pool
+		with pytest.raises(UpstreamSoftError, match="Upstream soft error"):
+			await w2._send([{"role": "user", "content": "hi2"}], pool_scope="s2", model="gemini-4-hydrogen", spec=main.resolve_model_spec("gemini-4-hydrogen"), tools=None, tool_choice=None, requires_history=False, generation_timeout=5.0)
+		assert pool.slots[0].client is None
+		assert store.list_scope("s2") == []
+
+	asyncio.run(run())
+
+
+def test_quota_exhausted_switches_account_and_replays_fresh_session(tmp_path, monkeypatch):
+	import time
+	from contextlib import contextmanager
+	from gemini_webapi.exceptions import UsageLimitExceededError
+	from cookie_pool import CookieEntry, CookiePool, CookiePoolUnavailable
+	import cookie_pool
+
+	current_verify = [None]
+	sent_calls = []
+
+	@contextmanager
+	def _fake_observe(fn):
+		prev = current_verify[0]
+		current_verify[0] = fn
+		try:
+			yield
+		finally:
+			current_verify[0] = prev
+
+	class _MultiClient:
+		account_status = type("S", (), {"name": "AUTHENTICATED"})()
+		auto_refresh = False
+
+		def __init__(self, psid, *a, **kw):
+			self.psid = psid
+		async def init(self, **kw): return None
+		async def close(self): return None
+		def start_chat(self, model=None, metadata=None):
+			psid = self.psid
+			class _Chat:
+				def __init__(self):
+					self.metadata = list(metadata or [None, None, None])
+					self.cid = self.metadata[0]
+				async def send_message(self, prompt, files=None, **kw):
+					sent_calls.append((psid, prompt, list(files or ())))
+					payload = json.dumps([None, json.dumps([[prompt], None, list(self.metadata[:3]), *([None] * 47)])])
+					header = json.dumps([None, None, None, None, main.resolve_model_spec("gemini-4-hydrogen").hex_id])
+					if current_verify[0]:
+						current_verify[0]({"data": {"f.req": payload}, "headers": {main.MODEL_HEADER_KEY: header}})
+					# psid-a 第一轮成功建断点，第二轮命中额度满
+					if psid == "psid-a" and self.metadata[0] is not None:
+						raise UsageLimitExceededError("Usage limit exceeded for flash")
+					cid = f"c_{psid}"
+					rid = f"r_{len(sent_calls)}"
+					self.metadata = [cid, rid, f"rc_{len(sent_calls)}"]
+					self.cid = cid
+					return type("Out", (), {"text": f"reply from {psid}", "thoughts": "", "metadata": list(self.metadata), "images": []})()
+			return _Chat()
+
+	monkeypatch.setattr(cookie_pool, "GeminiClient", _MultiClient)
+	monkeypatch.setattr(main, "install_wire_shim", lambda client: True)
+	monkeypatch.setattr(main, "observe_generation", _fake_observe)
+	monkeypatch.setattr(main, "HYDROGEN_FREE_ONLY", True)
+	pool = CookiePool([CookieEntry("psid-a", "ts-a", "a"), CookieEntry("psid-b", "ts-b", "b")], init_timeout=1.0, cooldown_wait=0.0)
+	pool.slots[0].tier = "free"
+	pool.slots[1].tier = "free"
+	store = main.get_task_session_store(str(tmp_path / "q.sqlite"))
+	spec = main.resolve_model_spec("gemini-4-hydrogen")
+
+	async def run():
+		# Turn 1 lands on psid-a
+		w1 = main.ChatCatchupRequest(store, "http://test")
+		w1.pool = pool
+		out1 = await w1._send([{"role": "user", "content": "turn 1"}], pool_scope="s1", model="gemini-4-hydrogen", spec=spec, tools=None, tool_choice=None, requires_history=False, generation_timeout=5.0)
+		assert out1["choices"][0]["message"]["content"] == "reply from psid-a"
+
+		# Turn 2 hits quota on psid-a -> cools psid-a, discards pending, switches to psid-b and replays full history
+		w2 = main.ChatCatchupRequest(store, "http://test")
+		w2.pool = pool
+		msgs2 = [
+			{"role": "user", "content": "turn 1"},
+			{"role": "assistant", "content": "reply from psid-a"},
+			{"role": "user", "content": "turn 2"},
+		]
+		out2 = await w2._send(msgs2, pool_scope="s1", model="gemini-4-hydrogen", spec=spec, tools=None, tool_choice=None, requires_history=False, generation_timeout=5.0)
+		assert out2["choices"][0]["message"]["content"] == "reply from psid-b"
+		assert pool.slots[0].quota_cooldown_for("flash") > time.time()
+		assert "turn 1" in sent_calls[-1][1] and "turn 2" in sent_calls[-1][1]
+
+		# Turn 3 continues on psid-b via suffix (no error)
+		w3 = main.ChatCatchupRequest(store, "http://test")
+		w3.pool = pool
+		msgs3 = [*msgs2, {"role": "assistant", "content": "reply from psid-b"}, {"role": "user", "content": "turn 3"}]
+		out3 = await w3._send(msgs3, pool_scope="s1", model="gemini-4-hydrogen", spec=spec, tools=None, tool_choice=None, requires_history=False, generation_timeout=5.0)
+		assert out3["choices"][0]["message"]["content"] == "reply from psid-b"
+		assert w3.stats.get("send_mode") == "suffix"
+
+	asyncio.run(run())
+
+
+def test_quota_exhausted_free_only_does_not_leak_to_paid_account(tmp_path, monkeypatch):
+	from contextlib import contextmanager
+	from gemini_webapi.exceptions import UsageLimitExceededError
+	from cookie_pool import CookieEntry, CookiePool, CookiePoolUnavailable
+	import cookie_pool
+
+	current_verify = [None]
+
+	@contextmanager
+	def _fake_observe(fn):
+		prev = current_verify[0]
+		current_verify[0] = fn
+		try:
+			yield
+		finally:
+			current_verify[0] = prev
+
+	called_psids = []
+
+	class _TieredClient:
+		account_status = type("S", (), {"name": "AUTHENTICATED"})()
+		auto_refresh = False
+
+		def __init__(self, psid, *a, **kw):
+			self.psid = psid
+		async def init(self, **kw): return None
+		async def close(self): return None
+		def start_chat(self, model=None, metadata=None):
+			psid = self.psid
+			class _Chat:
+				def __init__(self):
+					self.metadata = list(metadata or [None, None, None])
+					self.cid = self.metadata[0]
+				async def send_message(self, prompt, **kw):
+					called_psids.append(psid)
+					payload = json.dumps([None, json.dumps([[prompt], None, list(self.metadata[:3]), *([None] * 47)])])
+					header = json.dumps([None, None, None, None, main.resolve_model_spec("gemini-4-hydrogen").hex_id])
+					if current_verify[0]:
+						current_verify[0]({"data": {"f.req": payload}, "headers": {main.MODEL_HEADER_KEY: header}})
+					raise UsageLimitExceededError("Usage limit exceeded")
+			return _Chat()
+
+	monkeypatch.setattr(cookie_pool, "GeminiClient", _TieredClient)
+	monkeypatch.setattr(main, "install_wire_shim", lambda client: True)
+	monkeypatch.setattr(main, "observe_generation", _fake_observe)
+	monkeypatch.setattr(main, "HYDROGEN_FREE_ONLY", True)
+	pool = CookiePool([CookieEntry("psid-free", "ts-f", "free"), CookieEntry("psid-paid", "ts-p", "paid")], init_timeout=1.0, cooldown_wait=0.0)
+	pool.slots[0].tier = "free"
+	pool.slots[1].tier = "paid"
+	store = main.get_task_session_store(str(tmp_path / "q2.sqlite"))
+
+	async def run():
+		w = main.ChatCatchupRequest(store, "http://test")
+		w.pool = pool
+		with pytest.raises(CookiePoolUnavailable):
+			await w._send([{"role": "user", "content": "hi"}], pool_scope="s1", model="gemini-4-hydrogen", spec=main.resolve_model_spec("gemini-4-hydrogen"), tools=None, tool_choice=None, requires_history=False, generation_timeout=5.0)
+		assert called_psids == ["psid-free"]
+		assert w.stats.get("session_reason") == "quota_exhausted"
+
+	asyncio.run(run())
+
+
+def test_hydrogen_task_pa_429_switches_from_free_to_paid(tmp_path, monkeypatch):
+	import time
+	from cookie_pool import CookieEntry, CookiePool
+	import cookie_pool
+	import pa_task_transport as pa
+
+	class _PaClient:
+		account_status = type("S", (), {"name": "AUTHENTICATED"})()
+		auto_refresh = False
+
+		def __init__(self, psid, *a, **kw):
+			self.psid = psid
+		async def init(self, **kw): return None
+		async def close(self): return None
+
+	async def fake_pa_send(self, prompt, **kwargs):
+		on_sent = kwargs.get("on_sent")
+		if callable(on_sent):
+			on_sent()
+		if self.geminiclient.psid == "psid-free":
+			raise pa.PaError("Task 通道返回状态 429: RESOURCE_EXHAUSTED")
+		rid = f"rid-paid-{len(self._metadata)}-{int(time.time() * 1000)}"
+		self._metadata = ["cid-paid", rid, "rcid-paid"]
+		return type("Out", (), {"text": "task ok on paid", "thoughts": "", "metadata": list(self.metadata), "images": []})()
+
+	monkeypatch.setattr(cookie_pool, "GeminiClient", _PaClient)
+	monkeypatch.setattr(main, "ensure_task_ready", lambda client: asyncio.sleep(0))
+	monkeypatch.setattr(main.PaTaskSession, "send_message", fake_pa_send)
+	monkeypatch.setattr(main, "HYDROGEN_FREE_ONLY", True)
+	pool = CookiePool([CookieEntry("psid-free", "ts-f", "free"), CookieEntry("psid-paid", "ts-p", "paid")], init_timeout=1.0, cooldown_wait=0.0)
+	pool.slots[0].tier = "free"
+	pool.slots[1].tier = "paid"
+	store = main.get_task_session_store(str(tmp_path / "q3.sqlite"))
+
+	async def run():
+		w = main.ChatCatchupRequest(store, "http://test")
+		w.pool = pool
+		out = await w._send([{"role": "user", "content": "run task"}], pool_scope="s1", model="gemini-4-hydrogen-task", spec=main.resolve_model_spec("gemini-4-hydrogen-task"), tools=None, tool_choice=None, requires_history=False, generation_timeout=5.0)
+		assert out["choices"][0]["message"]["content"] == "task ok on paid"
+		assert pool.slots[0].quota_cooldown_for("flash") > time.time()
+		assert store.list_scope("s1")[0]["metadata"][0] == "cid-paid"
+
+		# Next continuation after original account is already in quota cooldown skips straight to paid
+		w2 = main.ChatCatchupRequest(store, "http://test")
+		w2.pool = pool
+		out2 = await w2._send(
+			[{"role": "user", "content": "run task"}, {"role": "assistant", "content": "task ok on paid"}, {"role": "user", "content": "next"}],
+			pool_scope="s1", model="gemini-4-hydrogen-task", spec=main.resolve_model_spec("gemini-4-hydrogen-task"),
+			tools=None, tool_choice=None, requires_history=False, generation_timeout=5.0,
+		)
+		assert out2["choices"][0]["message"]["content"] == "task ok on paid"
+
+	asyncio.run(run())

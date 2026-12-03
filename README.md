@@ -146,7 +146,7 @@ g.a000xxxxx,1PSIDTS的值,号4
 | `COOKIE_COOLDOWN_BASE` / `COOKIE_COOLDOWN_MAX` | `15` / `300` | 账号级失败的冷却退避区间（秒）；SSL/临时网络错误不冷却账号 |
 | `COOKIE_VALIDATE_ON_INIT` | `true` | 新号第一次使用时跑一遍「建会话 + 读回」探针 |
 | `COOKIE_EAGER_INIT` | `false` | 启动时预热全部账号（否则等流量打到才初始化） |
-| `HYDROGEN_FREE_ONLY` | `true` | 开启后 `gemini-4-hydrogen` 普通问答仅发往免费账号（`gemini-4-hydrogen-task` 不受影响，仍走付费账号）；也可在管理面板「功能开关」即时切换 |
+| `HYDROGEN_FREE_ONLY` | `true` | 开启后 `gemini-4-hydrogen` 普通问答仅发往免费账号（`gemini-4-hydrogen-task` 不受影响，免费号与付费号均可调度）；也可在管理面板「功能开关」即时切换 |
 
 行为说明：
 

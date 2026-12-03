@@ -4,9 +4,15 @@ import hashlib
 import json
 import logging
 import os
+import time
 import uuid
 
-from cookie_pool import CookiePoolUnauthenticated, CookiePoolUnavailable
+from cookie_pool import (
+    CookiePoolUnauthenticated,
+    CookiePoolUnavailable,
+    QuotaExhaustedError,
+    quota_bucket_for_spec,
+)
 from gemini_models import BUILTIN_MODELS, FEATURE_TASK, HEX_HYDROGEN_4, build_model_arg
 from gemini_tools import parse_tool_calls
 from pa_task_session import PaTaskSession
@@ -21,12 +27,18 @@ class SessionMoved(RuntimeError):
     """读完断点、拿到会话锁之后，发现这段对话已经落到别的会话上。"""
 
 
+class UpstreamSoftError(ConnectionError):
+    """上游返回 HTTP 200 通用兜底拒答，不能写入断点以免毒化会话。"""
+
+
 MODEL = 'gemini-4-hydrogen-task'
 MODELS = {name: BUILTIN_MODELS[name] for name in (
     MODEL, 'gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-carbon', 'gemini-4-carbon-task',
 )}
 MAX_REPLAY_BYTES = 16 * 1024
 MAX_REWIND_REPLAY_BYTES = 128 * 1024
+PENDING_STALE_SECONDS = float(os.getenv('GEMINI_PENDING_STALE_SECONDS', '600'))
+_DEFAULT_READBACK_DELAYS = (0.0, 2.0, 4.0)
 
 
 def fp(value):
@@ -36,13 +48,21 @@ def fp(value):
 class CatchupRequest:
     """用已授权会话池和断点处理一次请求。"""
 
-    readback_delays = (0.0, 2.0, 4.0)
+    readback_delays = _DEFAULT_READBACK_DELAYS
+    # 客户端因 503 重试捞回时，在单次请求超时预算内多等几轮，避免 6s 就放弃而连打十几次 503。
+    retry_readback_delays = (0.0, 2.0, 3.0, 5.0, 5.0, 5.0)
 
     def _cleanup_replay_files(self):
         pass
 
     def _prepare_replay_files(self, transcript, overlay, limit):
         return None
+
+    def _inline_replay_limit(self, reason):
+        return self._replay_limit(reason)
+
+    def _quota_bucket(self):
+        return quota_bucket_for_spec(getattr(self, 'spec', None))
 
     async def _send(self, messages, *, pool_scope, model=MODEL, spec=None, tools=None, tool_choice=None,
                     requires_history=False, generation_timeout=75):
@@ -82,8 +102,8 @@ class CatchupRequest:
 
     def _tier_requirements(self):
         raw_spec = getattr(self, 'spec', None)
-        requires_paid = bool(getattr(raw_spec, 'feature', 0)) or getattr(raw_spec, 'mode', None) in (3, 8)
-        if requires_paid or raw_spec is None:
+        requires_paid = getattr(raw_spec, 'mode', None) in (3, 8)
+        if requires_paid or raw_spec is None or getattr(raw_spec, 'feature', 0):
             return requires_paid, False
         free_only = os.environ.get('HYDROGEN_FREE_ONLY', 'true').lower() == 'true'
         is_hydrogen = (
@@ -92,13 +112,24 @@ class CatchupRequest:
         )
         return False, bool(free_only and is_hydrogen)
 
-    async def _acquire(self, owner=None):
+    async def _acquire(self, owner=None, extra_exclude=None):
         pool = await self._pool()
         configured = {slot.entry.psid for slot in pool.slots}
         excluded = {psid for psid in configured if owner is not None and digest(psid) != owner}
+        if extra_exclude:
+            excluded |= set(extra_exclude)
         if owner is not None and excluded == configured:
             return 'original_account_missing'
         reason = 'original_account_unavailable' if owner is not None else 'account_unavailable'
+        quota_bucket = self._quota_bucket()
+        if owner is not None:
+            now = time.time()
+            for slot in pool.slots:
+                if digest(slot.entry.psid) == owner and slot.entry.psid not in excluded:
+                    quota_fn = getattr(slot, 'quota_cooldown_for', None)
+                    if callable(quota_fn) and quota_fn(quota_bucket, now) > now:
+                        reason = 'original_account_quota_exhausted'
+                    break
         # 免费号没有 Task 能力；4 Hydrogen 在 HYDROGEN_FREE_ONLY 时仅发免费号
         requires_paid, requires_free = self._tier_requirements()
         while configured - excluded:
@@ -106,11 +137,16 @@ class CatchupRequest:
                 acquire_kwargs = {'exclude': excluded, 'requires_paid': requires_paid}
                 if requires_free:
                     acquire_kwargs['requires_free'] = True
+                if getattr(pool, 'supports_quota_bucket', False):
+                    acquire_kwargs['quota_bucket'] = quota_bucket
                 lease = await pool.acquire(**acquire_kwargs)
             except CookiePoolUnauthenticated:
                 reason = 'upstream_unauthenticated'
                 break
-            except CookiePoolUnavailable:
+            except CookiePoolUnavailable as err:
+                self._last_acquire_error = str(err)
+                if owner is None and ('额度已满' in self._last_acquire_error or extra_exclude):
+                    reason = 'quota_exhausted'
                 break
             status = lease.client.account_status.name
             self.stats['account_status_before'] = status
@@ -120,6 +156,8 @@ class CatchupRequest:
             excluded.add(lease.psid)
             lease.release()
             reason = 'upstream_unauthenticated'
+        if owner is None and extra_exclude and reason == 'account_unavailable':
+            reason = 'quota_exhausted'
         return reason
 
     async def _select_lease(self, transcript, heads, head, offset, reason):
@@ -138,7 +176,7 @@ class CatchupRequest:
             if trigger is None:
                 trigger = failure
                 self.stats.update(fallback_trigger=trigger, unavailable_cid=self.stats['previous_cid'])
-            if failure != 'original_account_missing':
+            if failure not in {'original_account_missing', 'original_account_quota_exhausted'}:
                 retryable_failure = failure
             tried.add(owner)
             configured = {digest(slot.entry.psid) for slot in self.pool.slots}
@@ -201,11 +239,12 @@ class CatchupRequest:
     def _reply_parts(self, text, pending, metadata):
         return (*parse_tool_calls(text), '')
 
-    async def _recover(self, head):
+    async def _recover(self, head, *, delays=None):
         if not head['metadata']:
             return ABSENT
         saw_clean_none = False
-        for delay in (self.readback_delays or (0.0,)):
+        poll_delays = delays if delays is not None else self.readback_delays
+        for delay in (poll_delays or (0.0,)):
             if delay > 0:
                 await asyncio.sleep(delay)
             try:
@@ -222,7 +261,10 @@ class CatchupRequest:
             self.stats.update(session_event='resumed', session_reason='reconciled',
                               metadata_after=[fp(value) for value in metadata])
             return reply
-        return ABSENT if saw_clean_none else None  # 查不到不等于没发出去，保持原状让客户端重试
+        created_at = (head.get('pending') or {}).get('created_at') or head.get('updated_at')
+        if saw_clean_none and created_at is not None and (time.time() - float(created_at)) >= PENDING_STALE_SECONDS:
+            return ABSENT
+        return None  # 上游可能仍在生成或尚未入库，保留挂账让客户端重试继续捞回
 
     def _rewind_reason(self, transcript, heads):
         # A client can drop an unfinished tool turn when retrying. The old upstream
@@ -294,7 +336,13 @@ class CatchupRequest:
             else:
                 owner_failure = await self._acquire(pending_head['account_fingerprint'])
                 if owner_failure is None:
-                    recovered = await self._recover(pending_head)
+                    # 若测试显式覆盖了 readback_delays，保持测试预期；生产默认用更耐心的 retry_readback_delays。
+                    retry_delays = (
+                        self.retry_readback_delays
+                        if self.readback_delays == _DEFAULT_READBACK_DELAYS
+                        else self.readback_delays
+                    )
+                    recovered = await self._recover(pending_head, delays=retry_delays)
                 elif owner_failure == 'original_account_missing':
                     recovered = ABSENT
                 elif exact:
@@ -368,91 +416,125 @@ class CatchupRequest:
             reason = 'history_conflict_new_session'
             self.stats.update(routing_decision=reason, session_reason=reason, anchor_messages=0)
         head, offset, reason = await self._select_lease(transcript, heads, head, offset, reason)
-        previous = head['metadata'][0] if head else None
-        prior_config = head['configuration'] if head else {}
-        configuration, overlay = self._configuration(transcript, offset, prior_config, tools, choice)
-        # 会话记住自己的模式：Task 请求和普通问答的上下文存在完全不同的链路上，
-        # 串到同一段会话只会让上游按旧模式回答。
-        configuration = {**configuration, 'feature': self.spec.feature}
         full = transcript.render(configuration=self._configuration(transcript, 0, {}, tools, choice)[1],
                                  validate=False)
         full_bytes = self.stats['full_prompt_bytes'] = len(full.encode())
-        self.stats['session_reason'] = 'missing_tool_context'
-        sent = self._render_sent(transcript, offset, overlay, tools, choice)
-        self.replay_files = []
-        replay = not offset and len(transcript.stamps) > 1
-        if replay:
-            self.stats['fallback_trigger'] = reason
-            limit = self.stats['replay_limit_bytes'] = self._replay_limit(reason)
-            if full_bytes > limit:
-                prepared = self._prepare_replay_files(transcript, overlay, limit)
-                if prepared is None:
-                    self.stats['session_reason'] = 'replay_limit'
-                    raise RuntimeError('Refusing to automatically replay a long transcript without a usable checkpoint')
-                sent, self.replay_files = prepared
-                self.stats['replay_via_file'] = True
-        self.stats['session_reason'] = 'account_unavailable'
-        if self.lease is None:
-            failure = await self._acquire()
-            if failure:
-                self.stats['session_reason'] = failure
-                raise RuntimeError('No authenticated generation connection')
-        if head is None:
-            head = {'session_key': uuid.uuid4().hex, 'pool_scope': scope,
-                    'account_fingerprint': digest(self.lease.psid), 'metadata': None,
-                    'tail': [], 'configuration': {}, 'receipt': None}
-        pending = {'request_hash': request_hash, 'input_hash': input_hash,
-                   'prompt_digest': digest(sent), 'model': self.model,
-                   'reply_options': reply_options,
-                   'configuration': configuration,
-                   'tail': [stamp.to_json() for stamp in [*head['tail'], *(
-                       stamp for index, stamp in zip(transcript.message_indices, transcript.stamps)
-                       if index >= offset)][-MAX_STORED_MESSAGES:]]}
-        if getattr(self.spec, 'feature', 0) == FEATURE_TASK:
-            # Task 走 PA 通道，但会话编排（续聊/补聊/切聊）仍由 catchup 管，
-            # 这里只把发送层换成 PA 适配器，其余逻辑一行不动。
-            self.chat = PaTaskSession(
-                self.lease.client,
-                model_hash=self.spec.hex_id,
-                mode=self.spec.mode,
-                think=self.spec.think_wire,
-                metadata=head['metadata'],
-            )
-        else:
-            self.chat = self.lease.client.start_chat(model=build_model_arg(self.spec), metadata=head['metadata'])
-        self.store.save(**self._fields(head), pending=pending)
-        start = self._wire_count()
-        self.stats.update(session_event='unconfirmed', session_reason=reason,
-                          send_mode='suffix' if offset else 'full', skipped_messages=offset,
-                          sent_messages=len(messages) - offset,
-                          sent_roles=[item['role'] for item in messages[offset:]])
-        if self.stats.get('fallback_trigger') and self.stats['send_mode'] == 'full':
-            logger.warning("gemini_catchup event=fallback_new_session reason=%s previous_cid=%s sent_messages=%d",
-                           self.stats['fallback_trigger'], self.stats['previous_cid'], self.stats['sent_messages'])
-        try:
-            response = await asyncio.wait_for(self._generate_prompt(sent, full_bytes), generation_timeout)
-            metadata = list(self.chat.metadata[:3])
-            if previous and metadata[0] != previous:
-                raise RuntimeError('Upstream changed the conversation during continuation')
-            if head['metadata'] and metadata[1] == head['metadata'][1]:
-                raise RuntimeError('Upstream did not advance the reply ID')
-            return self._commit(head, pending, metadata, response['choices'][0]['message']['content'])
-        except (Exception, asyncio.CancelledError) as error:
-            if self._wire_count() == start:
-                self.store.discard_pending(head)
-                self.stats.update(session_event='blocked', session_reason='not_sent')
+        quota_excluded = set()
+        pool = await self._pool()
+        max_switches = max(1, len(getattr(pool, 'slots', None) or ()))
+        for attempt in range(max_switches):
+            previous = head['metadata'][0] if head else None
+            prior_config = head['configuration'] if head else {}
+            configuration, overlay = self._configuration(transcript, offset, prior_config, tools, choice)
+            # 会话记住自己的模式：Task 请求和普通问答的上下文存在完全不同的链路上，
+            # 串到同一段会话只会让上游按旧模式回答。
+            configuration = {**configuration, 'feature': self.spec.feature}
+            self.stats['session_reason'] = 'missing_tool_context'
+            sent = self._render_sent(transcript, offset, overlay, tools, choice)
+            self.replay_files = []
+            replay = not offset and len(transcript.stamps) > 1
+            if replay:
+                self.stats['fallback_trigger'] = reason
+                limit = self.stats['replay_limit_bytes'] = self._replay_limit(reason)
+                inline_limit = self._inline_replay_limit(reason)
+                if full_bytes > inline_limit:
+                    prepared = self._prepare_replay_files(transcript, overlay, limit)
+                    if prepared is not None:
+                        sent, self.replay_files = prepared
+                        self.stats['replay_via_file'] = True
+                    elif full_bytes > limit:
+                        self.stats['session_reason'] = 'replay_limit'
+                        raise RuntimeError('Refusing to automatically replay a long transcript without a usable checkpoint')
+            self.stats['session_reason'] = 'account_unavailable'
+            if self.lease is None:
+                self._last_acquire_error = ''
+                failure = await self._acquire(extra_exclude=quota_excluded)
+                if failure:
+                    self.stats['session_reason'] = failure
+                    if quota_excluded and failure == 'quota_exhausted':
+                        raise CookiePoolUnavailable(
+                            f"可用账号额度已满，且池中暂无其他可切换账号（{self._last_acquire_error or '无其他可用账号'}）"
+                        )
+                    raise CookiePoolUnavailable(self._last_acquire_error or '没有可用的 Gemini 账号')
+            if head is None:
+                head = {'session_key': uuid.uuid4().hex, 'pool_scope': scope,
+                        'account_fingerprint': digest(self.lease.psid), 'metadata': None,
+                        'tail': [], 'configuration': {}, 'receipt': None}
+            pending = {'request_hash': request_hash, 'input_hash': input_hash,
+                       'prompt_digest': digest(sent), 'model': self.model,
+                       'created_at': time.time(),
+                       'reply_options': reply_options,
+                       'configuration': configuration,
+                       'tail': [stamp.to_json() for stamp in [*head['tail'], *(
+                           stamp for index, stamp in zip(transcript.message_indices, transcript.stamps)
+                           if index >= offset)][-MAX_STORED_MESSAGES:]]}
+            if getattr(self.spec, 'feature', 0) == FEATURE_TASK:
+                # Task 走 PA 通道，但会话编排（续聊/补聊/切聊）仍由 catchup 管，
+                # 这里只把发送层换成 PA 适配器，其余逻辑一行不动。
+                self.chat = PaTaskSession(
+                    self.lease.client,
+                    model_hash=self.spec.hex_id,
+                    mode=self.spec.mode,
+                    think=self.spec.think_wire,
+                    metadata=head['metadata'],
+                )
             else:
-                self.stats['session_reason'] = 'upstream_unconfirmed'
-                observed_cid = self.chat.cid
-                if previous and observed_cid and observed_cid != previous:
-                    self.stats.update(session_reason='upstream_changed_cid', observed_cid=fp(observed_cid))
-                if not isinstance(error, asyncio.CancelledError):
-                    recovered = await self._recover({**head, 'pending': pending})
-                    if recovered is ABSENT:
-                        self.store.discard_pending(head)
-                    elif recovered is not None:
-                        return recovered
-            raise
+                self.chat = self.lease.client.start_chat(model=build_model_arg(self.spec), metadata=head['metadata'])
+            self.store.save(**self._fields(head), pending=pending)
+            start = self._wire_count()
+            self.stats.update(session_event='unconfirmed', session_reason=reason,
+                              send_mode='suffix' if offset else 'full', skipped_messages=offset,
+                              sent_messages=len(messages) - offset,
+                              sent_roles=[item['role'] for item in messages[offset:]])
+            if self.stats.get('fallback_trigger') and self.stats['send_mode'] == 'full':
+                logger.warning("gemini_catchup event=fallback_new_session reason=%s previous_cid=%s sent_messages=%d",
+                               self.stats['fallback_trigger'], self.stats['previous_cid'], self.stats['sent_messages'])
+            try:
+                response = await asyncio.wait_for(self._generate_prompt(sent, full_bytes), generation_timeout)
+                metadata = list(self.chat.metadata[:3])
+                if previous and metadata[0] != previous:
+                    raise RuntimeError('Upstream changed the conversation during continuation')
+                if head['metadata'] and metadata[1] == head['metadata'][1]:
+                    raise RuntimeError('Upstream did not advance the reply ID')
+                return self._commit(head, pending, metadata, response['choices'][0]['message']['content'])
+            except QuotaExhaustedError:
+                self.store.discard_pending(head)
+                self._cleanup_replay_files()
+                if self.lease is not None:
+                    quota_excluded.add(self.lease.psid)
+                    self.lease.release()
+                    self.lease = None
+                self.chat = None
+                if attempt + 1 >= max_switches:
+                    self.stats.update(session_event='blocked', session_reason='quota_exhausted', pending_discarded=True)
+                    raise
+                logger.warning(
+                    "gemini_catchup event=quota_exhausted_switch request_id=%s previous_cid=%s attempt=%d",
+                    self.stats.get('request_id'), self.stats.get('previous_cid'), attempt + 1,
+                )
+                head, offset, reason = None, 0, 'quota_exhausted_switch'
+                self.stats['anchor_messages'] = 0
+                continue
+            except (Exception, asyncio.CancelledError) as error:
+                if isinstance(error, UpstreamSoftError):
+                    self.store.discard_pending(head)
+                    self.stats.update(session_event='blocked', session_reason='upstream_soft_error', pending_discarded=True)
+                elif self._wire_count() == start:
+                    self.store.discard_pending(head)
+                    self.stats.update(session_event='blocked', session_reason='not_sent', pending_discarded=True)
+                else:
+                    self.stats['session_reason'] = 'upstream_unconfirmed'
+                    observed_cid = self.chat.cid
+                    if previous and observed_cid and observed_cid != previous:
+                        self.stats.update(session_reason='upstream_changed_cid', observed_cid=fp(observed_cid))
+                    if not isinstance(error, asyncio.CancelledError):
+                        recovered = await self._recover({**head, 'pending': pending})
+                        if recovered is ABSENT:
+                            self.store.discard_pending(head)
+                            self.stats['pending_discarded'] = True
+                        elif recovered is not None:
+                            return recovered
+                raise
 
     @staticmethod
     def _render_sent(transcript, offset, overlay, tools, choice):

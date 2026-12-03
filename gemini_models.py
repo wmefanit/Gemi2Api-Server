@@ -198,7 +198,7 @@ BUILTIN_MODELS: Dict[str, ModelSpec] = {
 		needs_login=True,
 	),
 	# Task 模式（featureMode 40）：官网「Task / 代为执行任务」，同一批 Chat 模型套 Task 外壳。
-	# 只有账号的 Task 菜单里出现对应模型时官网才会真的执行；免费号通常没有 Task 菜单。
+	# 4 Hydrogen Task 免费号与付费号均可使用；4 Carbon Task 仍建议走付费/Ultra 档。
 	# 必须走持久会话（不能 temporary），且需要先写偏好 222 + UVb0T 条款（见 gemini_task.py）。
 	"gemini-4-hydrogen-task": ModelSpec(
 		name="gemini-4-hydrogen-task",
