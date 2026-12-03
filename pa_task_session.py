@@ -73,17 +73,22 @@ class PaTaskSession:
 		"""发一次 Task；返回值形状对齐 ModelOutput（text / thoughts / metadata）。"""
 		from pa_task_client import generate_task
 
-		output = await generate_task(
-			self.geminiclient,
-			prompt,
-			model_header_json=self._header,
-			model_hash=self._hash,
-			language=self._language,
-			mode=self._mode,
-			think=self._think,
-			gem=self._gem,
-			metadata=tuple(self._metadata[:3]) if self._metadata else (),
-		)
+		call_kwargs = {
+			"model_header_json": self._header,
+			"model_hash": self._hash,
+			"language": self._language,
+			"mode": self._mode,
+			"think": self._think,
+			"gem": self._gem,
+			"metadata": tuple(self._metadata[:3]) if self._metadata else (),
+		}
+		if files:
+			call_kwargs["files"] = list(files)
+		if kwargs.get("on_sent") is not None:
+			call_kwargs["on_sent"] = kwargs["on_sent"]
+		if kwargs.get("timeout") is not None:
+			call_kwargs["timeout"] = kwargs["timeout"]
+		output = await generate_task(self.geminiclient, prompt, **call_kwargs)
 		# 上游可能只回 cid，后续轮次按实际拿到的补齐，不要拿旧值覆盖
 		self._metadata = list(getattr(output, "metadata", None) or [])
 		self.last_output = output

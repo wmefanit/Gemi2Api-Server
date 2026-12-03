@@ -1300,6 +1300,13 @@
                             <span class="slider"></span>
                         </label>
                     </div>
+                    <div class="config-item">
+                        <div class="feature-copy" title="开启后 gemini-4-hydrogen 普通问答仅调度到免费账号，避免消耗付费号额度"><span class="feature-name">Hydrogen 仅用免费号</span><span class="feature-description">普通问答不占用付费账号</span></div>
+                        <label class="toggle" aria-label="切换 Hydrogen 仅用免费号">
+                            <input type="checkbox" id="toggleHydrogenFreeOnly" onchange="toggleFeature('hydrogenFreeOnly')">
+                            <span class="slider"></span>
+                        </label>
+                    </div>
                 </div>
             </div>
         </section>
@@ -1741,6 +1748,7 @@
                 document.getElementById('toggleTemporary').checked = data.temporary_chat || false;
                 document.getElementById('toggleAutoDelete').checked = data.auto_delete_chat || false;
                 document.getElementById('toggleDisableBuiltin').checked = data.disable_builtin_models || false;
+                document.getElementById('toggleHydrogenFreeOnly').checked = data.hydrogen_free_only !== false;
 
                 // 当前激活的 Gem ID（供配置弹窗和 Gems 卡片高亮使用）
                 currentGemId = data.gem_id || '';

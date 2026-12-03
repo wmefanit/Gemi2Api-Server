@@ -137,7 +137,7 @@ class FakePool:
         self.text = 'ACK'
         self.open = 0
 
-    async def acquire(self, exclude=None):
+    async def acquire(self, exclude=None, **kwargs):
         assert self.account not in (exclude or set())
         self.open += 1
 
@@ -168,8 +168,16 @@ class FakePool:
 
 
 @pytest.fixture
-def transports(tmp_path):
+def transports(tmp_path, monkeypatch):
     # Each fixture worker has an independent SDK fake; no outgoing connection is possible.
+    monkeypatch.setattr(task_catchup.CatchupRequest, 'readback_delays', (0.0, 0.01))
+
+    async def pa_send_message(self, prompt, files=None, temporary=False, **kwargs):
+        return await self.geminiclient.generate_content(
+            prompt, chat=self, temporary=temporary, current_retry=0
+        )
+
+    monkeypatch.setattr(task_catchup.PaTaskSession, 'send_message', pa_send_message)
     workers = []
 
     def create(name='a', account='account-A', status='OFFLINE'):
@@ -269,7 +277,7 @@ def test_uses_an_accessible_older_checkpoint_before_full_replay(transports, prim
     if primary_status != 'missing':
         failed_pool = FakePool(worker, 'account-A', primary_status)
 
-        async def acquire(exclude):
+        async def acquire(exclude, **kwargs):
             if 'account-A' not in exclude:
                 if primary_status == 'unavailable':
                     raise CookiePoolUnavailable('Primary account is cooling down')
@@ -371,12 +379,11 @@ def test_unconfirmed_request_blocks_equivalent_resume_after_worker_restart(trans
 
     monkeypatch.setattr(task_catchup, 'completed_turn', no_readback)
     status, _, stats = send(a, messages)
-    assert status == 0 and stats['session_event'] == 'unconfirmed'
+    assert status == 0 and stats['session_reason'] == 'upstream_unconfirmed'
     a, pool = transports()
-    # 读不回确认记录时不能再把整段对话永久停在 409：照原样再发一次，
-    # 最坏情况是上游多一句没被回答的用户消息。
+    # 上游确认未落地时已清理卡点，允许重试（换普通模型时按隔离策略新开会话）
     status, _, stats = send(a, messages, model='gemini-4-hydrogen')
-    assert status == 200 and stats.get('unconfirmed_continued')
+    assert status == 200 and stats['session_event'] == 'replaced'
 
 
 def test_shared_store_queues_one_conversation_and_runs_another_in_parallel(tmp_path):
@@ -417,11 +424,12 @@ def test_unconfirmed_continuation_does_not_block_the_conversation(transports):
 def test_unconfirmed_first_prompt_does_not_get_resent_with_changed_config(transports):
     a, pool = transports()
     pool.error = RuntimeError('first request failed')
-    assert send(a, [user('first')])[2]['session_event'] == 'unconfirmed'
+    assert send(a, [user('first')])[2]['session_reason'] == 'upstream_unconfirmed'
+    assert not a.store.list_scope('project')
     a, pool = transports()
-    for options in ({}, {'model': 'gemini-4-neon', 'tools': []}):
-        assert send(a, [user('first')], **options)[2]['session_reason'] == 'prior_request_unconfirmed'
-    assert not pool.calls
+    status, _, stats = send(a, [user('first')], model='gemini-4-neon', tools=[])
+    assert status == 200 and stats['session_event'] == 'started'
+    assert len(pool.calls) == 1
 
 
 @pytest.mark.parametrize('change', [None, 'prompt', 'parent', 'incomplete', 'wrong_chat', 'branched'])

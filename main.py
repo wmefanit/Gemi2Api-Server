@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import secrets
+import shutil
 import tempfile
 import time
 import uuid
@@ -37,9 +38,11 @@ from PIL import Image
 from pydantic import BaseModel, ConfigDict
 
 from cookie_pool import (
+	CookieEntry,
 	CookieLease,
 	CookiePool,
 	CookiePoolUnavailable,
+	drop_sdk_cookie_cache,
 	is_transient_network_failure,
 	load_cookie_entries,
 	load_extra_cookies,
@@ -47,6 +50,7 @@ from cookie_pool import (
 from gemini_models import (
 	BUILTIN_MODELS,
 	FEATURE_TASK,
+	HEX_HYDROGEN_4,
 	TIER_SUFFIXES,
 	ModelSpec,
 	build_model_arg,
@@ -75,6 +79,7 @@ from request_cache import RequestRegistry
 from request_cache import fingerprint as request_fingerprint
 from pa_task_session import PaTaskSession
 from task_catchup import MAX_REPLAY_BYTES, MODELS as CATCHUP_MODELS, CatchupRequest
+from task_transcript import digest as transcript_digest
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
@@ -89,6 +94,8 @@ gemini_pool = None
 gemini_pool_lock = asyncio.Lock()
 #: 同请求合并 / 答案重放（见 request_cache.py）
 request_registry = RequestRegistry()
+#: catchup 飞行中后台任务：客户端断连/超时不掐断上游生成与回读捞取，重试直接复用等待同一任务
+_INFLIGHT_CATCHUP: Dict[tuple, asyncio.Task] = {}
 #: 当前请求的 id，写进日志和响应头，用来把一次调用在几十行日志里串起来
 REQUEST_ID: ContextVar[str] = ContextVar("request_id", default="-")
 MAX_HTTP_FRESH_REPLAY_BYTES = 256 * 1024
@@ -136,13 +143,22 @@ async def _init_gemini_client_background():
 		logger.warning(f"Gemini client init failed (service running without API access): {e}")
 
 
-async def _cookie_keepalive_loop():
-	"""周期巡检账号池：SDK 的轮换任务停摆或会话失效时重建客户端。
+def _keepalive_tick_seconds() -> float:
+	if COOKIE_SERVICE_URL:
+		candidates = [COOKIE_ACTIVITY_INTERVAL, 60.0]
+		if COOKIE_KEEPALIVE_INTERVAL > 0:
+			candidates.append(COOKIE_KEEPALIVE_INTERVAL)
+		return max(15.0, min(candidates))
+	return COOKIE_KEEPALIVE_INTERVAL
 
-	没有这道巡检，空闲的服务不会轮换 1PSIDTS，登录态过期后只能重新导 Cookie。
-	"""
+
+async def _cookie_keepalive_loop():
+	"""周期巡检账号池：同步 Cookie Keeper、发送空闲活跃心跳或重建失效客户端。"""
 	while True:
-		await asyncio.sleep(COOKIE_KEEPALIVE_INTERVAL)
+		interval = _keepalive_tick_seconds()
+		if interval <= 0:
+			return
+		await asyncio.sleep(interval)
 		pool = gemini_pool
 		if pool is None:
 			continue
@@ -160,7 +176,7 @@ async def lifespan(app: FastAPI):
 		logger.info("gemini_catchup enabled route=/v1/chat/completions max_fresh_replay_bytes=%d max_account_replay_bytes=%d",
 			MAX_HTTP_FRESH_REPLAY_BYTES, MAX_REPLAY_BYTES)
 	init_task = asyncio.create_task(_init_gemini_client_background()) if COOKIE_INIT_ON_STARTUP else None
-	keepalive_task = asyncio.create_task(_cookie_keepalive_loop()) if COOKIE_KEEPALIVE_INTERVAL > 0 else None
+	keepalive_task = asyncio.create_task(_cookie_keepalive_loop()) if (COOKIE_KEEPALIVE_INTERVAL > 0 or COOKIE_SERVICE_URL) else None
 	try:
 		yield
 	finally:
@@ -217,7 +233,8 @@ def get_cached_1psidts_path(psid: str) -> str:
 	"""Return the cache path for a rotated 1PSIDTS value."""
 	if not psid or not re.match("^[\\w\\-\\.]+$", psid):
 		return ""
-	return os.path.join(GEMINI_COOKIE_PATH, f".cached_1psidts_{psid}.txt")
+	base = (os.environ.get("GEMINI_COOKIE_PATH") or "").strip() or GEMINI_COOKIE_PATH
+	return os.path.join(base, f".cached_1psidts_{psid}.txt")
 
 
 def load_cached_1psidts(psid: str) -> str:
@@ -274,6 +291,7 @@ TASK_CATCHUP_DB = os.environ.get("TASK_CATCHUP_DB", "").strip()
 ENABLE_THINKING = os.environ.get("ENABLE_THINKING", "false").lower() == "true"
 TEMPORARY_CHAT = os.environ.get("TEMPORARY_CHAT", "false").lower() == "true"
 DISABLE_BUILTIN_MODELS = os.environ.get("DISABLE_BUILTIN_MODELS", "false").lower() == "true"
+HYDROGEN_FREE_ONLY = os.environ.get("HYDROGEN_FREE_ONLY", "true").lower() == "true"
 AUTO_DELETE_CHAT = os.environ.get("AUTO_DELETE_CHAT", "true").lower() == "true" and not TEMPORARY_CHAT
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "").rstrip("/")
 
@@ -291,6 +309,10 @@ COOKIE_EAGER_INIT = os.environ.get("COOKIE_EAGER_INIT", "false").lower() == "tru
 # 账号池保活巡检间隔（秒，0=关闭）。SDK 的轮换循环一旦失败就永久停摆，
 # 空闲服务也不会自己续期，所以由服务端定期重建客户端。
 COOKIE_KEEPALIVE_INTERVAL = max(0.0, float(_env_number("COOKIE_KEEPALIVE_INTERVAL", 600.0)))
+# 独立 Cookie Keeper 服务（配置后网关关闭 SDK auto_refresh，改由独立服务保鲜并由网关补发活跃心跳）
+COOKIE_SERVICE_URL = (os.environ.get("COOKIE_SERVICE_URL") or "").strip().rstrip("/")
+COOKIE_SERVICE_TOKEN = (os.environ.get("COOKIE_SERVICE_TOKEN") or "").strip()
+COOKIE_ACTIVITY_INTERVAL = max(15.0, float(_env_number("COOKIE_ACTIVITY_INTERVAL", 90.0)))
 SECRET_FILE_PATH = os.path.join(os.path.dirname(__file__), "secrets", "proxy_secret")
 GEMINI_COOKIE_PATH = os.path.join(os.path.dirname(__file__), "secrets")
 SESSION_VALIDATION_PROMPT = "Reply with exactly OK."
@@ -1090,6 +1112,30 @@ async def _iter_stream_with_heartbeat(stream, interval: float = 15.0):
 			yield None
 
 
+def build_keeper_client():
+	if not COOKIE_SERVICE_URL:
+		return None
+	from cookie_keeper_client import CookieKeeperClient
+
+	cookie_dir = (os.environ.get("GEMINI_COOKIE_PATH") or "").strip() or GEMINI_COOKIE_PATH
+	fallback_path = os.path.join(cookie_dir, ".keeper_fallback.json")
+	return CookieKeeperClient(
+		COOKIE_SERVICE_URL,
+		token=COOKIE_SERVICE_TOKEN or API_KEY,
+		fallback_file=fallback_path,
+	)
+
+
+async def push_cookie_to_keeper(*, psid: str, psidts: str, extras: Optional[Dict[str, str]] = None, label: str = "") -> Optional[bool]:
+	pool = gemini_pool
+	client = getattr(pool, "keeper_client", None) if pool is not None else None
+	if client is None:
+		client = build_keeper_client()
+	if client is None:
+		return None
+	return await client.push_cookie(psid=psid, psidts=psidts, extras=extras, label=label)
+
+
 async def get_gemini_pool() -> CookiePool:
 	"""懒初始化多 Cookie 轮询池（首次用到才解析配置）。"""
 	global gemini_pool
@@ -1100,21 +1146,32 @@ async def get_gemini_pool() -> CookiePool:
 		if gemini_pool is not None:
 			return gemini_pool
 
-		# 传运行时变量而不是只读 os.environ：管理面板保存 Cookie 后能立刻生效
-		entries = load_cookie_entries(single=(SECURE_1PSID, SECURE_1PSIDTS))
+		keeper_client = build_keeper_client()
+		entries: List[CookieEntry] = []
+		if keeper_client is not None:
+			keeper_accounts = await keeper_client.fetch_accounts()
+			if keeper_accounts:
+				entries = [CookieEntry(acc.psid, acc.psidts, acc.label) for acc in keeper_accounts]
+
+		if not entries:
+			# 传运行时变量而不是只读 os.environ：管理面板保存 Cookie 后能立刻生效
+			entries = load_cookie_entries(single=(SECURE_1PSID, SECURE_1PSIDTS))
+
 		if not entries:
 			raise HTTPException(
 				status_code=500,
 				detail="Missing SECURE_1PSID/SECURE_1PSIDTS. 单账号填这两个，多账号用 GEMINI_COOKIES 或 COOKIES_FILE。",
 			)
 
-		gemini_pool = CookiePool(
+		pool = CookiePool(
 			entries,
 			client_factory=CatchupGeminiClient if TASK_CATCHUP_DB and API_KEY else None,
 			install_shim=install_wire_shim,
 			validator=validate_gemini_client_session if COOKIE_VALIDATE_ON_INIT else None,
 			psidts_cache=load_cached_1psidts,
 			extra_cookies=load_extra_cookies(),
+			keeper_client=keeper_client,
+			activity_interval=COOKIE_ACTIVITY_INTERVAL,
 			proxy=GEMINI_PROXY,
 			max_concurrency=COOKIE_MAX_CONCURRENCY,
 			cooldown_base=COOKIE_COOLDOWN_BASE,
@@ -1122,20 +1179,60 @@ async def get_gemini_pool() -> CookiePool:
 			stall_timeout=COOKIE_STALL_TIMEOUT,
 			cooldown_wait=COOKIE_COOLDOWN_WAIT,
 		)
+		if keeper_client is not None:
+			await pool.sync_from_keeper()
+		gemini_pool = pool
 		logger.info(
-			"Cookie 池已装载 %s 个账号：%s",
+			"Cookie 池已装载 %s 个账号（模式=%s）：%s",
 			len(entries),
+			f"CookieKeeper({COOKIE_SERVICE_URL})" if keeper_client is not None else "本地自管",
 			", ".join(entry.name for entry in entries),
 		)
 		return gemini_pool
 
 
-async def acquire_lease(pool: CookiePool, tried: Optional[set] = None) -> CookieLease:
+def model_requires_paid(spec: Optional[ModelSpec]) -> bool:
+	"""这个模型是否必须付费账号：免费号只有问答，Task 与 Neon/Carbon 会挂到超时。"""
+	if spec is None:
+		return False
+	return bool(spec.feature) or spec.mode in (3, 8)
+
+
+def model_requires_free(spec: Optional[ModelSpec]) -> bool:
+	"""4 Hydrogen 普通问答是否限制只发免费号（默认开启，由 HYDROGEN_FREE_ONLY 控制）。"""
+	if not HYDROGEN_FREE_ONLY or spec is None or model_requires_paid(spec):
+		return False
+	return spec.hex_id == HEX_HYDROGEN_4 or spec.name.startswith("gemini-4-hydrogen")
+
+
+async def acquire_lease(
+	pool: CookiePool,
+	tried: Optional[set] = None,
+	requires_paid: bool = False,
+	requires_free: bool = False,
+) -> CookieLease:
 	"""从池里借一个账号；池子彻底没号时回 503，让客户端稍后重试。"""
 	try:
-		return await pool.acquire(exclude=tried)
+		acquire_kwargs: Dict[str, Any] = {"exclude": tried, "requires_paid": requires_paid}
+		if requires_free:
+			acquire_kwargs["requires_free"] = True
+		return await pool.acquire(**acquire_kwargs)
 	except CookiePoolUnavailable as e:
 		raise HTTPException(status_code=503, detail=f"Gemini 账号全部不可用：{e}")
+
+
+async def _generate_task_for_client(client, prompt: str, model_spec: ModelSpec, *, files: Any = None, gem: str = ""):
+	from pa_task_client import generate_task
+
+	return await generate_task(
+		client,
+		prompt,
+		model_hash=model_spec.hex_id,
+		mode=model_spec.mode,
+		think=model_spec.think_wire,
+		gem=gem,
+		files=files,
+	)
 
 
 async def generate_with_cookie_pool(pool: CookiePool, conversation: str, gen_kwargs: Dict[str, Any], model_spec: ModelSpec) -> tuple:
@@ -1146,13 +1243,28 @@ async def generate_with_cookie_pool(pool: CookiePool, conversation: str, gen_kwa
 	last_error: Optional[BaseException] = None
 
 	for attempt in range(1, attempts + 1):
-		lease = await acquire_lease(pool, tried)
+		lease = await acquire_lease(
+			pool,
+			tried,
+			requires_paid=model_requires_paid(model_spec),
+			requires_free=model_requires_free(model_spec),
+		)
 		tried.add(lease.psid)
 		try:
-			if model_spec.feature:
-				await ensure_task_ready(lease.client)
-			with active_model_spec(model_spec):
-				response = await lease.client.generate_content(conversation, **gen_kwargs)
+			if model_spec.feature == FEATURE_TASK:
+				with active_model_spec(model_spec):
+					response = await _generate_task_for_client(
+						lease.client,
+						conversation,
+						model_spec,
+						files=gen_kwargs.get("files"),
+						gem=gen_kwargs.get("gem", ""),
+					)
+			else:
+				if model_spec.feature:
+					await ensure_task_ready(lease.client)
+				with active_model_spec(model_spec):
+					response = await lease.client.generate_content(conversation, **gen_kwargs)
 			lease.succeed()
 			return response, lease.client
 		except Exception as e:
@@ -1196,14 +1308,25 @@ async def fetch_live_quota() -> Optional[Dict[str, Any]]:
 	"""用临时客户端拉一次账号额度/套餐（池里的客户端状态可能不干净，单独建一个最稳）。"""
 	global LAST_QUOTA
 
-	if not SECURE_1PSID or not SECURE_1PSIDTS:
+	psid, psidts = SECURE_1PSID, SECURE_1PSIDTS
+	slot_extras: Dict[str, str] = {}
+	pool = gemini_pool
+	if pool is not None and pool.slots:
+		slot = next((s for s in pool.slots if s.keeper_status != "auth_failed"), pool.slots[0])
+		psid = slot.entry.psid or psid
+		psidts = slot.entry.psidts or psidts
+		slot_extras = dict(slot.extras or {})
+
+	if not psid or not psidts:
 		return None
 
 	from cookie_pool import load_extra_cookies, mask_email, quota_view
 
-	client = GeminiClient(SECURE_1PSID, SECURE_1PSIDTS, proxy=GEMINI_PROXY)
+	drop_sdk_cookie_cache(psid)
+	client = GeminiClient(psid, psidts, proxy=GEMINI_PROXY)
 	try:
 		extras = load_extra_cookies()
+		extras.update(slot_extras)
 		if extras:
 			client.cookies = extras
 		await client.init(timeout=30, auto_close=False, auto_refresh=False)
@@ -1341,13 +1464,61 @@ class ChatCatchupRequest(CatchupRequest):
 		self.pool = self.lease = self.chat = None
 		self.wire_count = 0
 		self.output = None
+		self.replay_files = []
+		self._replay_tmpdir = None
+
+	def _cleanup_replay_files(self):
+		if self._replay_tmpdir:
+			shutil.rmtree(self._replay_tmpdir, ignore_errors=True)
+			self._replay_tmpdir = None
+		self.replay_files = []
 
 	def _replay_limit(self, reason):
-		# A self-contained HTTP history needs no checkpoint to open a fresh chat.
-		# Large instruction/tool blocks count towards this budget, even with a short dialogue.
-		if reason in {'anchor_miss', 'insufficient_anchor', 'client_rewind', 'history_conflict'}:
+		# HTTP 请求自带完整历史，合法重开路径统一按 HTTP 大上限处理；不再误卡在 16KB。
+		if reason in {
+			'anchor_miss', 'insufficient_anchor', 'client_rewind',
+			'history_conflict', 'history_conflict_new_session',
+			'ambiguous_anchor_new_session', 'feature_changed',
+			'reconciled_new_session', 'original_account_missing',
+		}:
 			return MAX_HTTP_FRESH_REPLAY_BYTES
 		return super()._replay_limit(reason)
+
+	def _prepare_replay_files(self, transcript, overlay, limit):
+		# 重开会话且完整历史超限时，把早先历史打包成 conversation_history.txt 走附件上传。
+		last_user_idx = None
+		for idx in range(len(transcript.messages) - 1, -1, -1):
+			if transcript.messages[idx].get('role') == 'user':
+				last_user_idx = idx
+				break
+		if last_user_idx is None:
+			return None
+		instruction_indices = {idx for idx, _ in transcript.instructions}
+		history_blocks = [
+			transcript.blocks[i] for i in range(last_user_idx)
+			if i not in instruction_indices
+		]
+		if not history_blocks:
+			return None
+		short_parts = [
+			*overlay,
+			*(block for _, block in transcript.instructions),
+			"[Prior conversation history is attached in conversation_history.txt. Read it as context and continue seamlessly from the latest turn below.]",
+			*(
+				transcript.blocks[i]
+				for i in range(last_user_idx, len(transcript.messages))
+				if i not in instruction_indices
+			),
+			"Assistant: ",
+		]
+		short_sent = "\n\n".join(part for part in short_parts if part)
+		if len(short_sent.encode()) > limit:
+			return None
+		tmpdir = tempfile.mkdtemp(prefix="catchup_replay_")
+		history_path = Path(tmpdir) / "conversation_history.txt"
+		history_path.write_text("\n\n".join(history_blocks), encoding="utf-8")
+		self._replay_tmpdir = tmpdir
+		return short_sent, [str(history_path)]
 
 	async def _pool(self):
 		if self.pool is None:
@@ -1357,6 +1528,9 @@ class ChatCatchupRequest(CatchupRequest):
 	def _wire_count(self):
 		return self.wire_count
 
+	def _tier_requirements(self):
+		return model_requires_paid(self.spec), model_requires_free(self.spec)
+
 	@staticmethod
 	def _configuration(transcript, offset, previous, tools, choice):
 		configuration, overlay = CatchupRequest._configuration(transcript, offset, previous, tools, choice)
@@ -1365,6 +1539,16 @@ class ChatCatchupRequest(CatchupRequest):
 			if instruction:
 				overlay.append(f"System: {instruction}")
 		return configuration, overlay
+
+	@staticmethod
+	def _render_sent(transcript, offset, overlay, tools, choice):
+		rendered = transcript.render(offset, configuration=overlay)
+		_, reminder = build_tools_instruction(tools, choice)
+		if reminder and (offset == 0 or (transcript.messages and transcript.messages[-1].get('role') == 'tool')):
+			suffix = "\n\nAssistant: "
+			if rendered.endswith(suffix):
+				return rendered[:-len(suffix)] + "\n\n" + reminder + suffix
+		return rendered
 
 	def _reply_options(self, tools, choice):
 		return {"tool_calls": bool(build_tools_instruction(tools, choice)[0]), "task": self.spec.feature == FEATURE_TASK}
@@ -1388,12 +1572,24 @@ class ChatCatchupRequest(CatchupRequest):
 		# Task 走 PA 通道：没有 StreamGenerate 的 f.req 包，跳过 wire 校验。
 		# 会话续接仍由 catchup 的 metadata 驱动，和问答链路共用同一套断点。
 		if isinstance(self.chat, PaTaskSession):
+			start = self.wire_count
+			files = list(getattr(self, "replay_files", None) or ())
+			def _mark_sent():
+				self.wire_count += 1
 			try:
 				with active_model_spec(self.spec):
-					self.output = await self.chat.send_message(sent, temporary=False)
+					pa_kwargs = {"temporary": False, "on_sent": _mark_sent}
+					if files:
+						pa_kwargs["files"] = files
+					if getattr(self, "_generation_timeout", None):
+						pa_kwargs["timeout"] = max(30.0, float(self._generation_timeout) - 5.0)
+					self.output = await self.chat.send_message(sent, **pa_kwargs)
 			except Exception as error:
-				self.lease.fail(error)
+				if self.wire_count != start:
+					self.lease.fail(error)
 				raise
+			finally:
+				self._cleanup_replay_files()
 			self.lease.succeed()
 			self.stats['prompt_tokens'] = len(sent.split())
 			return {'choices': [{'message': {'content': getattr(self.output, 'text', '') or ''}}]}
@@ -1412,13 +1608,21 @@ class ChatCatchupRequest(CatchupRequest):
 				raise RuntimeError("Unexpected upstream generation request")
 			self.wire_count += 1
 
+		files = list(getattr(self, "replay_files", None) or ())
 		try:
 			with active_model_spec(self.spec), observe_generation(verify):
-				self.output = await self.chat.send_message(sent, temporary=False, current_retry=0)
+				self.output = await self.chat.send_message(
+					sent,
+					files=files or None,
+					temporary=False,
+					current_retry=0,
+				)
 		except Exception as error:
 			if self.wire_count != start:
 				self.lease.fail(error)
 			raise
+		finally:
+			self._cleanup_replay_files()
 		if self.wire_count != start + 1:
 			raise RuntimeError("Unverified upstream generation request")
 		self.lease.succeed()
@@ -1426,43 +1630,112 @@ class ChatCatchupRequest(CatchupRequest):
 		return {'choices': [{'message': {'content': self.output.text or ''}}]}
 
 
+_CATCHUP_ERROR_MESSAGES = {
+	"store_busy": "同一会话正在处理或排队超时，请稍后重试。",
+	"account_unavailable": "当前没有可用的 Gemini 账号，请稍后重试。",
+	"original_account_unavailable": "原会话所属账号暂时冷却或不可用，已保留断点，请稍后重试以继续原会话。",
+	"upstream_unauthenticated": "账号登录态已失效或未通过鉴权，请检查 Cookie Keeper 或重新导入 Cookie。",
+	"upstream_unconfirmed": "请求已发往 Gemini 但等回复超时/断流且暂未捞回，已保留挂账，重试同一请求即可继续捞回。",
+	"prior_request_unconfirmed": "上一轮请求尚未确认且原账号暂时不可用，已保留挂账，请稍后重试。",
+	"invalid_request": "请求消息格式无效（消息不能为空且必须以 user 或 tool 消息结尾）。",
+	"missing_tool_context": "工具结果缺少配对的工具调用上下文（tool_call_id 不匹配或前序调用已丢失）。",
+	"missing_history": "仅传了 previous_response_id 且本地无对应断点，无法凭游标恢复对话，请附带完整历史消息。",
+	"replay_limit": "需要新开会话重发历史，但附带历史后仍超出单次发送上限。",
+	"upstream_changed_cid": "上游返回了与原会话不同的会话 ID，已拒绝续接以防串线。",
+	"not_sent": "向 Gemini 发包前校验或建连失败，请求未送达上游。",
+	"original_account_missing": "原会话所属账号已不在当前账号池内，且重开会话失败。",
+	"request_rejected": "请求在路由或上游响应阶段被拒绝，请查看 cause 与日志定位。",
+}
+
+
 async def create_catchup_completion(request, spec, api_key, completion_id, created_time, base_url):
-	worker = ChatCatchupRequest(get_task_session_store(TASK_CATCHUP_DB), base_url)
 	# 一个 API key 对应一个信任域。请求体内的 user 与会话 id 不参与授权。
 	scope = hmac.new(api_key.encode(), b"gemi2api/task-catchup/v1", hashlib.sha256).hexdigest()
-	try:
-		result = await worker._send(
-			[message.model_dump(mode="json", exclude_none=True) for message in request.messages],
-			pool_scope=scope, model=request.model, spec=spec, tools=request.tools, tool_choice=request.tool_choice,
-			requires_history=bool((request.model_extra or {}).get('previous_response_id')),
-			generation_timeout=max(75, COOKIE_STALL_TIMEOUT + 10),
+	messages_payload = [message.model_dump(mode="json", exclude_none=True) for message in request.messages]
+	reply_options = {"tool_calls": bool(build_tools_instruction(request.tools, request.tool_choice)[0]),
+					 "task": spec.feature == FEATURE_TASK}
+	request_hash = transcript_digest([
+		request.model, spec.hex_id, spec.mode, spec.feature, spec.think_wire,
+		messages_payload, request.tools, request.tool_choice, reply_options,
+	])
+	inflight_key = (str(TASK_CATCHUP_DB), scope, request_hash)
+	req_id = REQUEST_ID.get()
+
+	task = _INFLIGHT_CATCHUP.get(inflight_key)
+	if task is None or task.done():
+		worker = ChatCatchupRequest(get_task_session_store(TASK_CATCHUP_DB), base_url)
+		requires_history = bool((request.model_extra or {}).get('previous_response_id'))
+		generation_timeout = (
+			max(120, COOKIE_STALL_TIMEOUT + 45)
+			if spec.feature == FEATURE_TASK
+			else max(75, COOKIE_STALL_TIMEOUT + 10)
 		)
-	except Exception as error:
-		reason = worker.stats.get('session_reason', 'request_rejected')
-		if reason in {'store_busy', 'account_unavailable', 'original_account_unavailable', 'upstream_unauthenticated'}:
+		worker._generation_timeout = generation_timeout
+
+		async def _run_catchup():
+			try:
+				result = await worker._send(
+					messages_payload,
+					pool_scope=scope, model=request.model, spec=spec, tools=request.tools,
+					tool_choice=request.tool_choice, requires_history=requires_history,
+					generation_timeout=generation_timeout,
+				)
+				return result, dict(worker.stats), None
+			except Exception as error:
+				reason = worker.stats.get('session_reason', 'request_rejected')
+				logger.warning(
+					"gemini_catchup_error request_id=%r reason=%s error=%r",
+					req_id, reason, error,
+				)
+				return error, dict(worker.stats), reason
+			finally:
+				if _INFLIGHT_CATCHUP.get(inflight_key) is asyncio.current_task():
+					_INFLIGHT_CATCHUP.pop(inflight_key, None)
+				stats = worker.stats
+				logger.info(
+					"gemini_catchup request_id=%r event=%s reason=%s trigger=%s send_mode=%s anchor=%d sent=%d previous_cid=%s cid=%s full_bytes=%s replay_limit_bytes=%s",
+					req_id, stats.get('session_event'), stats.get('session_reason'), stats.get('fallback_trigger'),
+					stats.get('send_mode'), stats.get('anchor_messages', 0), stats.get('sent_messages', 0),
+					stats.get('previous_cid'), stats.get('session_cid'),
+					stats.get('full_prompt_bytes'), stats.get('replay_limit_bytes'),
+				)
+
+		task = asyncio.create_task(_run_catchup())
+		_INFLIGHT_CATCHUP[inflight_key] = task
+
+	# 客户端超时/断连时仅取消当前协程等待，后台任务继续把上游生成和回读捞取跑完落库。
+	outcome, stats, reason = await asyncio.shield(task)
+	if reason is not None:
+		if reason in {
+			'store_busy', 'account_unavailable', 'original_account_unavailable',
+			'upstream_unauthenticated', 'upstream_unconfirmed', 'prior_request_unconfirmed',
+		}:
 			status = 503
-		elif reason in {'invalid_request', 'missing_tool_context'}:
+			headers = {"Retry-After": "1" if reason == 'store_busy' else "2"}
+		elif reason in {'invalid_request', 'missing_tool_context', 'missing_history'}:
 			status = 400
-		elif reason in {'missing_history', 'ambiguous_anchor', 'history_conflict', 'replay_limit',
-						'ambiguous_pending', 'prior_request_unconfirmed', 'reconciled_but_history_diverged'}:
-			status = 409
+			headers = None
+		elif reason == 'replay_limit':
+			status = 413
+			headers = None
 		else:
 			status = 502
-		headers = {"Retry-After": "1"} if reason == 'store_busy' else None
-		raise HTTPException(status_code=status, detail={"code": reason}, headers=headers) from error
-	finally:
-		stats = worker.stats
-		logger.info(
-			"gemini_catchup request_id=%r event=%s reason=%s trigger=%s send_mode=%s anchor=%d sent=%d previous_cid=%s cid=%s full_bytes=%s replay_limit_bytes=%s",
-			REQUEST_ID.get(), stats.get('session_event'), stats.get('session_reason'), stats.get('fallback_trigger'),
-			stats.get('send_mode'), stats.get('anchor_messages', 0), stats.get('sent_messages', 0),
-			stats.get('previous_cid'), stats.get('session_cid'),
-			stats.get('full_prompt_bytes'), stats.get('replay_limit_bytes'),
+			headers = None
+		detail = {
+			"code": reason,
+			"message": _CATCHUP_ERROR_MESSAGES.get(reason, f"网关处理失败（{reason}），请查看日志 request_id={req_id}。"),
+			"request_id": req_id,
+		}
+		outcome_text = str(outcome).strip()
+		detail["cause"] = (
+			f"{type(outcome).__name__}: {outcome_text[:200]}" if outcome_text else type(outcome).__name__
 		)
+		raise HTTPException(status_code=status, detail=detail, headers=headers) from outcome
+	result = outcome
 	choice = result['choices'][0]
 	message = choice['message']
 	reply_tokens = len((message.get('content') or '').split())
-	prompt_tokens = worker.stats.get('prompt_tokens', 0)
+	prompt_tokens = stats.get('prompt_tokens', 0)
 	response = {"id": completion_id, "created": created_time, "model": request.model}
 	if request.stream:
 		async def stream_reply():
@@ -1565,7 +1838,11 @@ async def create_chat_completion(
 		pool = await get_gemini_pool()
 
 		if request.stream:
-			lease = await acquire_lease(pool)
+			lease = await acquire_lease(
+				pool,
+				requires_paid=model_requires_paid(model_spec),
+				requires_free=model_requires_free(model_spec),
+			)
 			gemini_client = lease.client
 			# Real streaming using upstream generate_content_stream
 			async def generate_stream():
@@ -1604,7 +1881,18 @@ async def create_chat_completion(
 					# Task 模型内部强制走非流式：上游 Task 流的进度帧会长时间没有正文，
 					# 很多客户端等到 think 后就断开；这里用后台任务 + 心跳，最后一次性发结果和文件。
 					if model_spec.feature:
-						task = asyncio.create_task(gemini_client.generate_content(conversation, **gen_kwargs))
+						if model_spec.feature == FEATURE_TASK:
+							task = asyncio.create_task(
+								_generate_task_for_client(
+									gemini_client,
+									conversation,
+									model_spec,
+									files=gen_kwargs.get("files"),
+									gem=gen_kwargs.get("gem", ""),
+								)
+							)
+						else:
+							task = asyncio.create_task(gemini_client.generate_content(conversation, **gen_kwargs))
 						while not task.done():
 							done, _ = await asyncio.wait({task}, timeout=15)
 							if not done:
@@ -1612,8 +1900,10 @@ async def create_chat_completion(
 						try:
 							task_response = task.result()
 						except Exception as e:
+							stream_failed = True
+							lease.fail(e)
 							logger.error("Task generation failed: %s", e)
-							yield make_chunk({"content": "\n\n[Task 生成失败，请稍后重试]"})
+							yield make_chunk({"content": f"\n\n[Task 生成失败：{type(e).__name__}: {str(e)[:120]}]"})
 							yield make_chunk({}, finish_reason="stop")
 							yield "data: [DONE]\n\n"
 							return

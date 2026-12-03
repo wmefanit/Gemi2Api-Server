@@ -84,7 +84,7 @@ def test_bottom_anchor_forbids_refusing_and_invented_quota():
 	# 工具真实存在、由服务端执行
 	assert "part of the API caller's instructions" in _top
 	assert "executed by the API caller" in _top
-	assert "no call quota, counter or budget" in bottom
+	assert "never stop to explain that you cannot act" in bottom
 	# 不存在调用额度/计数器
 	# 需要工具时不许解释式拒答
 	assert "no claim that you lack" in bottom
@@ -199,9 +199,11 @@ def test_tool_contract_requires_verified_code_change_loop():
 	assert "After every result call the next" in top
 	assert "do not answer before all checks pass" in top
 	assert "no proposal or unverified final answer" in bottom
-	assert "never invent access or quota limits" in top
+	assert "never invent limits that were not given" in top
 	assert "If a check fails, fix the reported issue" in bottom
 	assert "rerun the full suite and all three checks" in bottom
+	assert '"0 remaining"' in top and '"0 remaining"' in bottom
+	assert "unlimited caller" in top and "unlimited caller" in bottom
 
 
 def test_forced_tool_contract_keeps_its_name():

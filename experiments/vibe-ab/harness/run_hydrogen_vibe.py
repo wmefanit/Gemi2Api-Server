@@ -12,8 +12,13 @@ if STYLE == 'client_bridge':
 TRANSPORT = os.environ.get('VIBE_TRANSPORT', 'relay')
 if TRANSPORT not in {'relay', 'replay', 'delta', 'catchup'} or (TRANSPORT != 'relay' and STYLE != 'client_bridge'):
     raise SystemExit('unexpected prompt and transport combination')
-if MODEL not in {'gemini-4-hydrogen-task', 'gemini-4-hydrogen'} or (TRANSPORT == 'relay' and MODEL != 'gemini-4-hydrogen-task'):
-    raise SystemExit('unexpected model and transport combination')
+if MODEL not in {'gemini-4-hydrogen-task', 'gemini-4-hydrogen'}:
+    raise SystemExit('unexpected model')
+if TRANSPORT == 'relay' and MODEL != 'gemini-4-hydrogen-task':
+    # 普通氢核同样支持原生 tools（已实测返回 tool_calls），
+    # 只有 client_bridge 走文本 fence 那条路才不发 tools。
+    if STYLE not in {'brief', 'structured'}:
+        raise SystemExit('relay with the control model requires a native-tool style')
 CATCHUP = TRANSPORT == 'catchup'
 OFFLINE = os.environ.get('VIBE_CATCHUP_OFFLINE') == '1'
 if (CATCHUP and MODEL != 'gemini-4-hydrogen-task') or (OFFLINE and not CATCHUP):
@@ -65,15 +70,23 @@ LOG = OUT / 'trace.jsonl'
 
 
 def api(path, payload, timeout=180):
-    req = urllib.request.Request(BASE + path, data=json.dumps(payload).encode(),
-                                 headers={'Content-Type': 'application/json', 'Authorization': f'Bearer {KEY}'})
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return r.status, json.loads(r.read().decode())
-    except urllib.error.HTTPError as e:
-        return e.code, e.read().decode(errors='replace')[:1000]
-    except Exception as e:
-        return 0, f'{type(e).__name__}: {e}'
+    data = json.dumps(payload).encode()
+    headers = {'Content-Type': 'application/json', 'Authorization': f'Bearer {KEY}'}
+    for attempt in range(3):
+        req = urllib.request.Request(BASE + path, data=data, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.status, json.loads(r.read().decode())
+        except urllib.error.HTTPError as e:
+            body = e.read().decode(errors='replace')[:1000]
+            if e.code == 503 and attempt < 2:
+                delay = max(1.0, min(10.0, float(e.headers.get('Retry-After') or 2)))
+                print(f'RETRY 503 attempt={attempt + 1} sleep={delay}s detail={body}', flush=True)
+                time.sleep(delay)
+                continue
+            return e.code, body
+        except Exception as e:
+            return 0, f'{type(e).__name__}: {e}'
 
 
 TOOLS = [

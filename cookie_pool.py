@@ -30,6 +30,7 @@ import logging
 import os
 import re
 import ssl
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -378,12 +379,85 @@ def _schedule_close(client: Any) -> None:
 	loop.create_task(_safe_close(client))
 
 
+def drop_sdk_cookie_cache(psid: str, extra_dirs: Sequence[str] = ()) -> int:
+	"""清理 SDK 写下的旧缓存文件，避免覆盖调用方传入的最新 Cookie。"""
+	if not psid:
+		return 0
+	candidates: List[Path] = []
+	env_dir = (os.environ.get("GEMINI_COOKIE_PATH") or "").strip()
+	if env_dir:
+		candidates.append(Path(env_dir))
+	candidates.append(Path(__file__).parent / "secrets")
+	candidates.append(Path(tempfile.gettempdir()) / "gemini_webapi")
+	for raw_dir in extra_dirs:
+		if raw_dir:
+			candidates.append(Path(raw_dir))
+
+	seen: Set[Path] = set()
+	removed = 0
+	for base in candidates:
+		try:
+			resolved = base.resolve()
+		except Exception:
+			resolved = base
+		if resolved in seen or not base.is_dir():
+			continue
+		seen.add(resolved)
+		for exact in (
+			base / f".cached_cookies_{psid}.json",
+			base / f".cached_1psidts_{psid}.txt",
+		):
+			if exact.is_file():
+				try:
+					exact.unlink()
+					removed += 1
+				except OSError:
+					pass
+		for path in base.glob(".cached_cookies_*.json"):
+			try:
+				data = json.loads(path.read_text(encoding="utf-8"))
+			except Exception:
+				continue
+			items = data if isinstance(data, list) else (data.get("cookies") if isinstance(data, dict) else None) or []
+			if any(isinstance(item, dict) and item.get("name") == "__Secure-1PSID" and item.get("value") == psid for item in items):
+				try:
+					path.unlink()
+					removed += 1
+				except OSError:
+					pass
+	return removed
+
+
+def _update_client_psidts(client: Any, psidts: str) -> None:
+	if not client or not psidts:
+		return
+	jars = (
+		getattr(client, "cookies", None),
+		getattr(getattr(client, "client", None), "cookies", None),
+		getattr(getattr(client, "_live_client", None), "cookies", None),
+	)
+	for jar in jars:
+		if jar is None:
+			continue
+		if isinstance(jar, dict):
+			jar["__Secure-1PSIDTS"] = psidts
+		elif hasattr(jar, "set"):
+			try:
+				jar.set("__Secure-1PSIDTS", psidts, domain=".google.com", secure=True)
+			except TypeError:
+				try:
+					jar.set("__Secure-1PSIDTS", psidts)
+				except Exception:
+					pass
+
+
 class ClientSlot:
 	"""一个账号的运行时状态：客户端 + 在途数 + 冷却计时。"""
 
 	def __init__(self, entry: CookieEntry, index: int):
 		self.entry = entry
 		self.index = index
+		self.extras: Dict[str, str] = {}
 		self.client: Optional[GeminiClient] = None
 		self.init_lock = asyncio.Lock()
 		self.inflight = 0
@@ -393,10 +467,26 @@ class ClientSlot:
 		self.auth_failed = False
 		self.cooldown_until = 0.0
 		self.last_used = 0.0
+		self.last_activity_at = 0.0
 		self.last_error = ""
+		self.keeper_version = 0
+		self.keeper_status = "active"
+		self.tier = "unknown"  # free | paid | unknown，由 Cookie Keeper 或探测得知
 
 	def available(self, now: Optional[float] = None) -> bool:
 		return (now if now is not None else time.time()) >= self.cooldown_until
+
+	def can_serve(self, requires_paid: bool = False, requires_free: bool = False) -> bool:
+		"""该账号能否承接这次请求。免费号只有问答，Task 与 Neon/Carbon 会直接挂死；
+		开启仅限免费号时，付费号也会被跳过以节省付费额度。
+		"""
+		# 档位未知时先放行：真正的拦截在 init 之后按探测到的档位补一次，
+		# 免得升级前只有付费号、却因为没标档位把 Task 全拒了。
+		if requires_paid and self.tier == "free":
+			return False
+		if requires_free and self.tier == "paid":
+			return False
+		return True
 
 
 class CookieLease:
@@ -459,6 +549,8 @@ class CookiePool:
 		validator: Optional[Callable[[GeminiClient, str], Any]] = None,
 		psidts_cache: Optional[Callable[[str], str]] = None,
 		extra_cookies: Optional[Dict[str, str]] = None,
+		keeper_client: Optional[Any] = None,
+		activity_interval: float = 90.0,
 		proxy: Optional[str] = None,
 		max_concurrency: int = 0,
 		cooldown_base: float = 15.0,
@@ -474,6 +566,8 @@ class CookiePool:
 		self.validator = validator
 		self.psidts_cache = psidts_cache
 		self.extra_cookies = {k: v for k, v in (extra_cookies or {}).items() if k and v}
+		self.keeper_client = keeper_client
+		self.activity_interval = max(15.0, float(activity_interval))
 		# 出口代理：直连打多了 Google 会按 IP 拦（temporarily flagged），SOCKS5 用 socks5h://
 		self.proxy = (proxy or "").strip() or None
 		if self.proxy:
@@ -525,14 +619,105 @@ class CookiePool:
 			return False
 		return bool(cached) and cached != slot.entry.psidts
 
-	async def keepalive_once(self) -> List[str]:
-		"""重建已失效或轮换停摆的客户端。
+	async def sync_from_keeper(self) -> int:
+		"""从独立 Cookie Keeper 同步最新账号凭据与状态。"""
+		if self.keeper_client is None:
+			return 0
+		accounts = await self.keeper_client.fetch_accounts()
+		if not accounts:
+			return 0
 
-		只靠 SDK 自己的 start_auto_refresh 不够：任何一次轮换失败（网络抖动、401）
-		都会让那个循环退出而不重启，会话随后过期。这里按槽位巡检并重建，
-		让 1PSIDTS 继续被轮换，服务才能长期不换 Cookie。
+		slot_by_psid = {slot.entry.psid: slot for slot in self.slots}
+		updated = 0
+		for acc in accounts:
+			slot = slot_by_psid.get(acc.psid)
+			if slot is None:
+				slot = ClientSlot(CookieEntry(acc.psid, acc.psidts, acc.label), len(self.slots))
+				self.slots.append(slot)
+				slot_by_psid[acc.psid] = slot
+				updated += 1
+
+			new_label = acc.label or slot.entry.label
+			cred_changed = (
+				acc.psidts != slot.entry.psidts
+				or dict(acc.extras or {}) != slot.extras
+				or new_label != slot.entry.label
+			)
+			if cred_changed:
+				old_psidts = slot.entry.psidts
+				slot.entry = CookieEntry(acc.psid, acc.psidts, new_label)
+				slot.extras = dict(acc.extras or {})
+				if acc.psidts != old_psidts and slot.client is not None and not _is_unauthenticated(slot.client):
+					_update_client_psidts(slot.client, acc.psidts)
+				updated += 1
+
+			slot.keeper_version = acc.version
+			slot.keeper_status = acc.status
+			if acc.tier and acc.tier != slot.tier:
+				slot.tier = acc.tier
+			if acc.status == "auth_failed":
+				slot.auth_failed = True
+				slot.last_error = acc.last_error or "Cookie Keeper 报告登录已失效"
+				stale = slot.client
+				if stale is not None:
+					slot.client = None
+					_schedule_close(stale)
+			elif acc.status == "active" and (slot.auth_failed or cred_changed):
+				slot.auth_failed = False
+				slot.cooldown_until = 0.0
+				slot.account_failures = 0
+				slot.last_error = ""
+		return updated
+
+	async def keepalive_once(self) -> List[str]:
+		"""周期巡检账号池。
+
+		- 独立 Cookie Keeper 模式下：同步 Keeper 最新 1PSIDTS、清理坏会话，并对空闲活跃
+		客户端补发 ``_sync_activity()`` 活跃心跳（SDK 的内置心跳随 ``auto_refresh=False``
+		一起被关掉了，所以由网关自己接管）。
+		- 本地直连模式下：巡检 SDK 轮换任务，停摆则重建客户端。
 		"""
-		rebuilt: List[str] = []
+		if self.keeper_client is not None:
+			await self.sync_from_keeper()
+			rebuilt: List[str] = []
+			now = time.time()
+			for slot in self.slots:
+				if slot.keeper_status == "auth_failed":
+					continue
+				client = slot.client
+				if client is not None:
+					if _is_unauthenticated(client):
+						slot.client = None
+						await _safe_close(client)
+					else:
+						last_touch = max(slot.last_used, slot.last_activity_at)
+						if (now - last_touch) >= self.activity_interval and hasattr(client, "_sync_activity"):
+							try:
+								await client._sync_activity()
+								slot.last_activity_at = time.time()
+							except Exception as e:
+								logger.warning("账号 %s 活跃心跳失败：%s", slot.entry.name, e)
+								if _is_unauthenticated(client) or looks_like_auth_failure(str(e)):
+									slot.client = None
+									await _safe_close(client)
+								else:
+									continue
+							else:
+								continue
+						else:
+							continue
+				if not slot.available():
+					continue
+				try:
+					await self._ensure_client(slot)
+					rebuilt.append(slot.entry.name)
+				except Exception as e:
+					logger.warning("账号 %s 保活重建失败：%s", slot.entry.name, e)
+			if rebuilt:
+				logger.info("账号池保活重建：%s", "，".join(rebuilt))
+			return rebuilt
+
+		rebuilt = []
 		for slot in self.slots:
 			client = slot.client
 			if client is not None:
@@ -565,7 +750,7 @@ class CookiePool:
 		candidates = [slot for slot in self.slots if slot.entry.psid not in exclude and slot.available(now)]
 		if not candidates:
 			return None
-		healthy = [slot for slot in candidates if slot.account_failures < self.degrade_after]
+		healthy = [slot for slot in candidates if slot.account_failures < self.degrade_after and not slot.auth_failed]
 		if healthy:
 			candidates = healthy
 		if self.max_concurrency > 0:
@@ -575,21 +760,45 @@ class CookiePool:
 		candidates.sort(key=lambda slot: (self._busy(slot), slot.last_used, slot.index))
 		return candidates[0]
 
-	async def acquire(self, exclude: Optional[Set[str]] = None) -> CookieLease:
+	def _pick_for(self, exclude: Set[str], requires_paid: bool, requires_free: bool = False) -> Optional[ClientSlot]:
+		"""按请求要求取号：需要付费档的请求不会落到免费号上；仅限免费号的模型也不会落到付费号上。"""
+		capable = {slot.entry.psid for slot in self.slots if slot.can_serve(requires_paid, requires_free=requires_free)}
+		return self._pick(exclude | (set(slot.entry.psid for slot in self.slots) - capable))
+
+	async def acquire(
+		self,
+		exclude: Optional[Set[str]] = None,
+		requires_paid: bool = False,
+		requires_free: bool = False,
+	) -> CookieLease:
 		"""借一个可用账号；一个都借不到就抛 CookiePoolUnavailable。"""
 		if not self.slots:
 			raise CookiePoolUnavailable("没有配置任何 Gemini 账号（SECURE_1PSID 或 GEMINI_COOKIES）")
 
 		skipped: Set[str] = set(exclude or set())
 		eligible = [slot for slot in self.slots if slot.entry.psid not in skipped]
+		if requires_paid and eligible and all(slot.tier == "free" for slot in eligible):
+			raise CookiePoolUnavailable(
+				"该模型需要付费账号（Task / Neon / Carbon），当前池里只有免费账号"
+			)
+		if requires_free and eligible and all(slot.tier == "paid" for slot in eligible):
+			raise CookiePoolUnavailable(
+				"该模型已配置仅使用免费账号（HYDROGEN_FREE_ONLY），当前池里只有付费账号"
+			)
 		errors: List[str] = []
 		waited = False
-		for _ in range(len(self.slots) * 2):
-			slot = self._pick(skipped)
+		synced_keeper = False
+		for _ in range(len(self.slots) * 2 + 1):
+			slot = self._pick_for(skipped, requires_paid, requires_free=requires_free)
 			if slot is None:
+				if self.keeper_client is not None and not synced_keeper:
+					synced_keeper = True
+					if await self.sync_from_keeper():
+						eligible = [s for s in self.slots if s.entry.psid not in skipped]
+						continue
 				# 全在冷却：等最近的一个解冻再借（只等一次），别把冷却期变成 503 风暴
 				if not waited and self.cooldown_wait > 0:
-					gap = self._next_cooldown_gap(skipped)
+					gap = self._next_cooldown_gap(skipped, requires_paid=requires_paid, requires_free=requires_free)
 					if gap is not None and gap <= self.cooldown_wait:
 						waited = True
 						logger.info("全部账号冷却中，等待 %.1fs 后重试取号", gap)
@@ -606,6 +815,22 @@ class CookiePool:
 				# 表现为服务莫名其妙整体 503 五分钟，而账号其实完全正常。
 				if slot.available():
 					self.report_failure(slot, e, permanent=isinstance(e, CookiePoolUnauthenticated) or looks_like_auth_failure(str(e)))
+				continue
+			if requires_paid and slot.tier == "free":
+				# 档位是 init 之后才探测到的：免费号跑 Task / Neon / Carbon 会一直挂到超时，
+				# 这里直接换号，并把原因说清楚，别让调用方以为是网络问题。
+				errors.append(f"{slot.entry.name}: 免费账号不支持 Task / Neon / Carbon")
+				slot.client = None
+				_schedule_close(client)
+				continue
+			if requires_free and slot.tier == "paid":
+				# 仅限免费号的模型不消耗付费号；保留已初始化的付费客户端给 Task / Neon / Carbon 用
+				errors.append(f"{slot.entry.name}: 付费账号不承接仅限免费号的模型（HYDROGEN_FREE_ONLY）")
+				continue
+			if requires_paid and _is_unauthenticated(client):
+				# 会话不是完整登录（account_status 未认证）：问答还能用，但 Task / Neon 会卡到
+				# 上游超时再报 502。这类账号直接不派付费档请求，避免 130s 卡死。
+				errors.append(f"{slot.entry.name}: 会话非完整登录，不支持 Task / Neon / Carbon")
 				continue
 			slot.inflight += 1
 			slot.last_used = time.time()
@@ -649,28 +874,43 @@ class CookiePool:
 				stale, slot.client = slot.client, None
 				await _safe_close(stale)
 
+			if self.keeper_client is not None:
+				await self.sync_from_keeper()
+				if slot.keeper_status == "auth_failed":
+					slot.auth_failed = True
+					raise CookiePoolUnauthenticated(slot.last_error or f"账号 {slot.entry.name} Cookie 已失效")
+
 			attempts = await self._psidts_attempts(slot)
 			if not attempts:
 				raise CookiePoolUnavailable(f"账号 {slot.entry.name} 没有可用的 1PSIDTS")
 
 			last_error: Optional[BaseException] = None
 			retried_sdk_cache = False
+			use_auto_refresh = self.keeper_client is None
 			while attempts:
 				source, psidts = attempts.pop(0)
 				client = None
 				try:
 					logger.info("初始化账号 %s（%s 1PSIDTS）", slot.entry.name, source)
+					if not use_auto_refresh:
+						drop_sdk_cookie_cache(slot.entry.psid)
 					client = (self.client_factory or GeminiClient)(slot.entry.psid, psidts, proxy=self.proxy)
-					if self.extra_cookies:
+					merged_extras = dict(self.extra_cookies)
+					if slot.extras:
+						merged_extras.update(slot.extras)
+					if merged_extras:
 						# 整段 Cookie 里的 OSID / __Secure-OSID / SID 等：多账号会话靠它们选中登录态
-						client.cookies = self.extra_cookies
+						client.cookies = merged_extras
 					# gemini_webapi 只在 init 成功后才使用 timeout，init 本身卡住（如握手/重定向挂起）时会无限等待，
 					# 这里在外层兜一个总超时，超时按普通初始化失败处理，继续尝试下一个 1PSIDTS 来源。
 					try:
-						await asyncio.wait_for(client.init(timeout=self.init_timeout, auto_refresh=True), timeout=self.init_timeout)
+						await asyncio.wait_for(
+							client.init(timeout=self.init_timeout, auto_refresh=use_auto_refresh),
+							timeout=self.init_timeout,
+						)
 					except asyncio.TimeoutError as te:
 						raise TimeoutError(f"client.init 超过 {self.init_timeout:.0f}s 未完成") from te
-					if _is_unauthenticated(client):
+					if await self._session_dead(client):
 						# SDK 可能把带页面令牌的访客会话当作 init 成功。若它用了缓存，
 						# 用户状态检查可能刚清掉旧缓存；用新客户端再尝试配置一次。
 						if not retried_sdk_cache and getattr(client, "_cookie_source", "").startswith("Cache"):
@@ -682,18 +922,23 @@ class CookiePool:
 						self.install_shim(client)
 					if self.validator is not None:
 						await self.validator(client, f"cookie-pool:{slot.entry.name}:{source}")
-					if _is_unauthenticated(client):
+					if await self._session_dead(client):
 						raise AuthError("UNAUTHENTICATED: Gemini 拒绝登录态")
 					self._apply_stall_budget(client)
 					slot.client = client
 					slot.auth_failed = False
 					slot.cooldown_until = 0.0
 					slot.last_error = ""
+					slot.last_activity_at = time.time()
+					self._learn_tier(slot, client)
+					mode_note = "由 Cookie Keeper 托管" if not use_auto_refresh else (
+						f"自动轮换{'进行中' if self._refresh_alive(client) else '未启动'}"
+					)
 					logger.info(
-						"账号 %s 初始化成功（%s 1PSIDTS，自动轮换%s）",
+						"账号 %s 初始化成功（%s 1PSIDTS，%s）",
 						slot.entry.name,
 						source,
-						"进行中" if self._refresh_alive(client) else "未启动",
+						mode_note,
 					)
 					return client
 				except Exception as e:
@@ -713,6 +958,30 @@ class CookiePool:
 			except Exception as e:
 				logger.warning("预热账号 %s 失败：%s", slot.entry.name, e)
 
+	async def _session_dead(self, client: Any) -> bool:
+		"""判断会话是否真的失效。
+
+		SDK 的 ``account_status`` 会误报：实测有账号 init 成功、状态显示 UNAUTHENTICATED，
+		但 generate_content 正常返回。所以只有状态异常 **且** 一次轻量鉴权调用也失败，
+		才认定账号死了；否则会把好号误判进冷却，表现为服务整体 503。
+		"""
+		if not _is_unauthenticated(client):
+			return False
+		probe = getattr(client, "_fetch_quota", None)
+		if probe is None:
+			return True
+		try:
+			await asyncio.wait_for(probe(), timeout=20)
+			logger.info("账号状态显示未登录，但鉴权调用成功，按会话有效处理")
+			return False
+		except AuthError:
+			return True
+		except Exception as e:
+			if looks_like_auth_failure(str(e)) or isinstance(e, CookiePoolUnauthenticated):
+				return True
+			logger.info("账号状态显示未登录，鉴权探测异常（%s），暂按会话有效处理", str(e)[:80])
+			return False
+
 	def _apply_stall_budget(self, client: GeminiClient) -> None:
 		"""把「上游多久不吐字算卡死」压到 stall_timeout。
 
@@ -727,13 +996,43 @@ class CookiePool:
 			if isinstance(current, (int, float)) and current > self.stall_timeout:
 				setattr(client, attr, self.stall_timeout)
 
-	def _next_cooldown_gap(self, exclude: Set[str]) -> Optional[float]:
-		"""还要等多久才有账号解冻；没有任何账号时返回 None。"""
+	def _learn_tier(self, slot: ClientSlot, client: GeminiClient) -> None:
+		"""从已初始化的客户端读出账号档位（FREE/PRO/ULTRA），并回写给 Cookie Keeper。
+
+		档位只描述事实：免费号只有问答能力，Task 与 Neon/Carbon 由取号方按请求过滤。
+		"""
+		view = quota_view(client) or {}
+		label = str(view.get("tier") or "").strip()
+		normalized = "unknown"
+		low = label.lower()
+		if low:
+			normalized = "paid" if ("ultra" in low or "pro" in low) else ("free" if "free" in low else "unknown")
+		if normalized == "unknown":
+			return
+		if normalized != slot.tier:
+			logger.info("账号 %s 档位识别为 %s（%s）", slot.entry.name, normalized, label or "?")
+			slot.tier = normalized
+		if self.keeper_client is not None and label:
+			asyncio.create_task(self._push_tier(slot.entry.psid, label))
+
+	async def _push_tier(self, psid: str, label: str) -> None:
+		try:
+			await self.keeper_client.set_tier(psid, label)
+		except Exception as e:
+			logger.debug("回写账号档位失败：%s", e)
+
+	def _next_cooldown_gap(
+		self,
+		exclude: Set[str],
+		requires_paid: bool = False,
+		requires_free: bool = False,
+	) -> Optional[float]:
+		"""还要等多久才有符合档位要求的账号解冻；没有任何账号时返回 None。"""
 		now = time.time()
 		gaps = [
 			slot.cooldown_until - now
 			for slot in self.slots
-			if slot.entry.psid not in exclude
+			if slot.entry.psid not in exclude and slot.can_serve(requires_paid, requires_free=requires_free)
 		]
 		if not gaps:
 			return None
@@ -812,6 +1111,10 @@ class CookiePool:
 					"label": slot.entry.name,
 					"psid_masked": mask_secret(slot.entry.psid),
 					"initialized": slot.client is not None,
+					"auth_failed": slot.auth_failed,
+					"tier": slot.tier,
+					"keeper_status": slot.keeper_status if self.keeper_client is not None else None,
+					"keeper_version": slot.keeper_version if self.keeper_client is not None else None,
 					"inflight": slot.inflight,
 					"successes": slot.successes,
 					"failures": slot.failures,

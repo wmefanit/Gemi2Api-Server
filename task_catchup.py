@@ -1,17 +1,18 @@
 """异步续接路由，由服务入口和隔离实验共用。"""
 import asyncio
-import logging
 import hashlib
 import json
+import logging
+import os
 import uuid
 
 from cookie_pool import CookiePoolUnauthenticated, CookiePoolUnavailable
-from gemini_models import BUILTIN_MODELS, FEATURE_TASK, build_model_arg
-from pa_task_session import PaTaskSession
+from gemini_models import BUILTIN_MODELS, FEATURE_TASK, HEX_HYDROGEN_4, build_model_arg
 from gemini_tools import parse_tool_calls
-from task_readback import completed_turn
-from task_transcript import MAX_STORED_MESSAGES, Stamp, Transcript, digest, is_client_rewind, locate_tail
+from pa_task_session import PaTaskSession
+from task_readback import ABSENT, completed_turn
 from task_session_store import StoreBusy
+from task_transcript import MAX_STORED_MESSAGES, Stamp, Transcript, digest, is_client_rewind, locate_tail
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +35,14 @@ def fp(value):
 
 class CatchupRequest:
     """用已授权会话池和断点处理一次请求。"""
+
+    readback_delays = (0.0, 2.0, 4.0)
+
+    def _cleanup_replay_files(self):
+        pass
+
+    def _prepare_replay_files(self, transcript, overlay, limit):
+        return None
 
     async def _send(self, messages, *, pool_scope, model=MODEL, spec=None, tools=None, tool_choice=None,
                     requires_history=False, generation_timeout=75):
@@ -66,9 +75,22 @@ class CatchupRequest:
         return head['session_key'] if head else f'scope:{scope}'
 
     def _release(self):
+        self._cleanup_replay_files()
         if self.lease is not None:
             self.lease.release()
         self.chat = self.lease = None
+
+    def _tier_requirements(self):
+        raw_spec = getattr(self, 'spec', None)
+        requires_paid = bool(getattr(raw_spec, 'feature', 0)) or getattr(raw_spec, 'mode', None) in (3, 8)
+        if requires_paid or raw_spec is None:
+            return requires_paid, False
+        free_only = os.environ.get('HYDROGEN_FREE_ONLY', 'true').lower() == 'true'
+        is_hydrogen = (
+            getattr(raw_spec, 'hex_id', None) == HEX_HYDROGEN_4
+            or str(getattr(raw_spec, 'name', '')).startswith('gemini-4-hydrogen')
+        )
+        return False, bool(free_only and is_hydrogen)
 
     async def _acquire(self, owner=None):
         pool = await self._pool()
@@ -77,9 +99,14 @@ class CatchupRequest:
         if owner is not None and excluded == configured:
             return 'original_account_missing'
         reason = 'original_account_unavailable' if owner is not None else 'account_unavailable'
+        # 免费号没有 Task 能力；4 Hydrogen 在 HYDROGEN_FREE_ONLY 时仅发免费号
+        requires_paid, requires_free = self._tier_requirements()
         while configured - excluded:
             try:
-                lease = await pool.acquire(exclude=excluded)
+                acquire_kwargs = {'exclude': excluded, 'requires_paid': requires_paid}
+                if requires_free:
+                    acquire_kwargs['requires_free'] = True
+                lease = await pool.acquire(**acquire_kwargs)
             except CookiePoolUnauthenticated:
                 reason = 'upstream_unauthenticated'
                 break
@@ -100,6 +127,7 @@ class CatchupRequest:
         if head is None:
             return head, offset, reason
         tried = set()
+        blocked_keys = set()
         trigger = retryable_failure = None
         while head is not None:
             owner = head['account_fingerprint']
@@ -114,20 +142,25 @@ class CatchupRequest:
                 retryable_failure = failure
             tried.add(owner)
             configured = {digest(slot.entry.psid) for slot in self.pool.slots}
-            head, offset, count, alternate = locate_tail(transcript, [
-                item for item in heads if item['account_fingerprint'] in configured - tried
-            ])
-            if alternate in {'ambiguous_anchor', 'history_conflict'}:
-                # 换号后同样分不清该续哪条：按新会话处理，别把 409 甩给客户端
-                self.stats.update(routing_decision=f'{alternate}_new_session',
-                                  session_reason=f'{alternate}_new_session')
-                head, offset, count, alternate = None, 0, 0, f'{alternate}_new_session'
-                return head, offset, alternate
-            if head is not None:
-                self.stats.update(anchor_messages=count, previous_cid=fp(head['metadata'][0]))
+            while True:
+                head, offset, count, alternate = locate_tail(transcript, [
+                    item for item in heads
+                    if item['account_fingerprint'] in configured - tried
+                    and item['session_key'] not in blocked_keys
+                ])
+                if alternate in {'ambiguous_anchor', 'history_conflict'}:
+                    # 换号后同样分不清该续哪条：按新会话处理，别把 409 甩给客户端
+                    self.stats.update(routing_decision=f'{alternate}_new_session',
+                                      session_reason=f'{alternate}_new_session')
+                    return None, 0, f'{alternate}_new_session'
+                if head is None:
+                    break
                 if head['pending']:
-                    self.stats.update(session_event='unconfirmed', session_reason='prior_request_unconfirmed')
-                    raise RuntimeError('The alternate checkpoint has a pending request')
+                    # 备选断点带未确认挂账：跳过这个脏断点，继续找下一个干净断点
+                    blocked_keys.add(head['session_key'])
+                    continue
+                self.stats.update(anchor_messages=count, previous_cid=fp(head['metadata'][0]))
+                break
         if retryable_failure:
             self.stats['session_reason'] = retryable_failure
             raise RuntimeError('No usable lease for any matching continuation')
@@ -170,19 +203,26 @@ class CatchupRequest:
 
     async def _recover(self, head):
         if not head['metadata']:
-            return None
-        try:
-            result = await asyncio.wait_for(completed_turn(self.lease.client, head['metadata'],
-                                                           head['pending']['prompt_digest']), 8)
-        except Exception:
-            return None  # no evidence of acceptance or rejection; keep the pending record
-        if result is None:
-            return None
-        metadata, text = result
-        reply = self._commit(head, head['pending'], metadata, text)
-        self.stats.update(session_event='resumed', session_reason='reconciled',
-                          metadata_after=[fp(value) for value in metadata])
-        return reply
+            return ABSENT
+        saw_clean_none = False
+        for delay in (self.readback_delays or (0.0,)):
+            if delay > 0:
+                await asyncio.sleep(delay)
+            try:
+                result = await asyncio.wait_for(
+                    completed_turn(self.lease.client, head['metadata'], head['pending']['prompt_digest']), 8
+                )
+            except Exception:
+                continue
+            if result is None:
+                saw_clean_none = True
+                continue
+            metadata, text = result
+            reply = self._commit(head, head['pending'], metadata, text)
+            self.stats.update(session_event='resumed', session_reason='reconciled',
+                              metadata_after=[fp(value) for value in metadata])
+            return reply
+        return ABSENT if saw_clean_none else None  # 查不到不等于没发出去，保持原状让客户端重试
 
     def _rewind_reason(self, transcript, heads):
         # A client can drop an unfinished tool turn when retrying. The old upstream
@@ -195,9 +235,6 @@ class CatchupRequest:
                 matches.append(item)
         if not matches:
             return 'anchor_miss'
-        if any(item['pending'] for item in matches):
-            self.stats.update(session_event='unconfirmed', session_reason='prior_request_unconfirmed')
-            raise RuntimeError('An unfinished tool turn still has an unconfirmed upstream request')
         if len(matches) == 1:
             self.stats['previous_cid'] = fp(matches[0]['metadata'][0])
         return 'client_rewind'
@@ -219,31 +256,66 @@ class CatchupRequest:
                  and item['pending']['request_hash'] == request_hash]
         receipts = [item for item in heads if len(transcript.stamps) >= 2 and item['receipt']
                     and item['receipt']['request_hash'] == request_hash]
-        if not exact and any(item['pending'] and item['metadata'] is None
-                             and item['pending'].get('input_hash') == input_hash for item in heads):
-            self.stats.update(session_event='unconfirmed', session_reason='prior_request_unconfirmed')
-            raise RuntimeError('A cold-start request with the same dialogue is still unconfirmed')
+        stale = [item for item in heads if item['pending'] and item['metadata'] is None
+                 and item['pending'].get('input_hash') == input_hash]
+        if not exact and stale:
+            # 这轮从没拿到过 cid，上游没有可核对的会话，留着它只会让同一句话永久 409。
+            # 客户端手里本来就有完整历史，作废重发最坏是多问一次。
+            for item in stale:
+                self.store.discard_pending(item)
+            heads = self.store.list_scope(scope)
+            head, offset, count, reason = locate_tail(transcript, heads)
+            self.stats.update(session_event='resumed', session_reason='cold_start_discarded',
+                              discarded_pending=len(stale))
         # 请求正文逐字相同就返回已确认的答复：重复请求必须幂等，
         # 断点尾部是否唯一、命中哪个会话，都与这次重放无关。
-        if len(receipts) == 1 and not exact:
-            cid = fp(receipts[0]['metadata'][0])
+        if receipts:
+            latest_receipt = max(receipts, key=lambda item: item.get('updated_at') or 0)
+            for item in exact:
+                if item['session_key'] != latest_receipt['session_key']:
+                    self.store.discard_pending(item)
+            cid = fp(latest_receipt['metadata'][0])
             self.stats.update(session_event='resumed', session_reason='receipt_match',
                               previous_cid=cid, session_cid=cid, send_mode='receipt')
-            return receipts[0]['receipt']['response']
-        if len(exact) > 1 or len(receipts) > 1 or (exact and receipts):
-            self.stats.update(session_event='unconfirmed', session_reason='ambiguous_pending')
-            raise RuntimeError('More than one pending request matches')
+            return latest_receipt['receipt']['response']
+        if len(exact) > 1:
+            newest_exact = max(exact, key=lambda item: item.get('updated_at') or 0)
+            for item in exact:
+                if item['session_key'] != newest_exact['session_key']:
+                    self.store.discard_pending(item)
+            exact = [newest_exact]
         pending_head = exact[0] if exact else head if head and head['pending'] else None
         if pending_head:
             metadata = pending_head['metadata']
             self.stats.update(session_event='unconfirmed', session_reason='prior_request_unconfirmed',
                               previous_cid=fp(metadata[0]) if metadata else None)
-            if not metadata or await self._acquire(pending_head['account_fingerprint']) is not None:
-                raise RuntimeError('Original pending session is unavailable')
-            recovered = await self._recover(pending_head)
-            if recovered is None:
-                # 客户端已经带着新消息继续往下走了。上一轮没拿到回执，但没必要
-                # 把整段对话永久卡在 409 上：按现有断点继续，最坏情况是上游多留
+            if metadata is None:
+                recovered = ABSENT
+            else:
+                owner_failure = await self._acquire(pending_head['account_fingerprint'])
+                if owner_failure is None:
+                    recovered = await self._recover(pending_head)
+                elif owner_failure == 'original_account_missing':
+                    recovered = ABSENT
+                elif exact:
+                    # 原号只是临时不可用：保留 pending 让客户端 503 重试，等原号恢复后捞回，不重复发。
+                    self.stats.update(session_event='unconfirmed', session_reason=owner_failure)
+                    raise RuntimeError('Original pending session is temporarily unavailable')
+                else:
+                    recovered = None
+            if recovered is ABSENT:
+                # 没有 cid 或原账号已不在或确认上游未落地：作废卡点重发。
+                self.store.discard_pending(pending_head)
+                self._release()
+                heads = self.store.list_scope(scope)
+                head, offset, count, reason = locate_tail(transcript, heads)
+                self.stats.update(session_reason='pending_discarded')
+            elif recovered is None:
+                if exact:
+                    # 同一请求重发且读回失败：保留 pending 等客户端 503 重试再捞，不盲目重发。
+                    self.stats.update(session_event='unconfirmed', session_reason='upstream_unconfirmed')
+                    raise RuntimeError('Upstream turn is still unconfirmed')
+                # 客户端已经带着新消息继续往下走了。按现有断点继续，最坏情况是上游多留
                 # 一句没被回答的用户消息。
                 self.stats.update(unconfirmed_continued=True)
                 # 上一轮那个 chat 会话作废，重新借号再开一段，避免同时挂着两个。
@@ -256,8 +328,9 @@ class CatchupRequest:
                 heads = self.store.list_scope(scope)
                 head, offset, count, reason = locate_tail(transcript, heads)
                 if head is None or head['session_key'] not in {pending_head['session_key'], locked_key}:
-                    self.stats.update(session_event='blocked', session_reason='reconciled_but_history_diverged')
-                    raise RuntimeError('Retry the prior request or provide its confirmed reply')
+                    # 捞回旧回复后与客户端新历史分叉：无法接回旧会话，降级新开，不抛 409。
+                    head, offset, count = None, 0, 0
+                    reason = 'reconciled_new_session'
 
         self.stats.update(routing_decision=reason, anchor_messages=count, session_reason=reason,
                           session_event='blocked', session_cid=None)
@@ -290,6 +363,10 @@ class CatchupRequest:
             head, offset, count = None, 0, 0
             reason = 'client_rewind'
             self.stats.update(routing_decision=reason, session_reason=reason, anchor_messages=count)
+        elif reason == 'history_conflict' and head is None:
+            # 早期历史被改写且最近锚点不足以接回：降级新开会话，不抛 409。
+            reason = 'history_conflict_new_session'
+            self.stats.update(routing_decision=reason, session_reason=reason, anchor_messages=0)
         head, offset, reason = await self._select_lease(transcript, heads, head, offset, reason)
         previous = head['metadata'][0] if head else None
         prior_config = head['configuration'] if head else {}
@@ -300,15 +377,20 @@ class CatchupRequest:
         full = transcript.render(configuration=self._configuration(transcript, 0, {}, tools, choice)[1],
                                  validate=False)
         full_bytes = self.stats['full_prompt_bytes'] = len(full.encode())
+        self.stats['session_reason'] = 'missing_tool_context'
+        sent = self._render_sent(transcript, offset, overlay, tools, choice)
+        self.replay_files = []
         replay = not offset and len(transcript.stamps) > 1
         if replay:
             self.stats['fallback_trigger'] = reason
             limit = self.stats['replay_limit_bytes'] = self._replay_limit(reason)
             if full_bytes > limit:
-                self.stats['session_reason'] = 'replay_limit'
-                raise RuntimeError('Refusing to automatically replay a long transcript without a usable checkpoint')
-        self.stats['session_reason'] = 'missing_tool_context'
-        sent = transcript.render(offset, configuration=overlay)
+                prepared = self._prepare_replay_files(transcript, overlay, limit)
+                if prepared is None:
+                    self.stats['session_reason'] = 'replay_limit'
+                    raise RuntimeError('Refusing to automatically replay a long transcript without a usable checkpoint')
+                sent, self.replay_files = prepared
+                self.stats['replay_via_file'] = True
         self.stats['session_reason'] = 'account_unavailable'
         if self.lease is None:
             failure = await self._acquire()
@@ -366,9 +448,15 @@ class CatchupRequest:
                     self.stats.update(session_reason='upstream_changed_cid', observed_cid=fp(observed_cid))
                 if not isinstance(error, asyncio.CancelledError):
                     recovered = await self._recover({**head, 'pending': pending})
-                    if recovered is not None:
+                    if recovered is ABSENT:
+                        self.store.discard_pending(head)
+                    elif recovered is not None:
                         return recovered
             raise
+
+    @staticmethod
+    def _render_sent(transcript, offset, overlay, tools, choice):
+        return transcript.render(offset, configuration=overlay)
 
     @staticmethod
     def _configuration(transcript, offset, previous, tools, choice):

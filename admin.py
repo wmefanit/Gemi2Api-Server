@@ -18,7 +18,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
-from cookie_pool import load_extra_cookies, serialize_extra_cookies, split_cookie_bundle
+from cookie_pool import drop_sdk_cookie_cache, load_extra_cookies, serialize_extra_cookies, split_cookie_bundle
 
 
 def _get_version() -> str:
@@ -209,7 +209,19 @@ async def verify_admin_token(request: Request):
 async def get_status(token: str = Depends(verify_admin_token)):
 	"""获取服务状态"""
 	import main
-	from main import API_KEY, AUTO_DELETE_CHAT, DISABLE_BUILTIN_MODELS, ENABLE_THINKING, GEM_ID, HOST, PORT, SECURE_1PSID, SECURE_1PSIDTS, TEMPORARY_CHAT
+	from main import (
+		API_KEY,
+		AUTO_DELETE_CHAT,
+		DISABLE_BUILTIN_MODELS,
+		ENABLE_THINKING,
+		GEM_ID,
+		HOST,
+		HYDROGEN_FREE_ONLY,
+		PORT,
+		SECURE_1PSID,
+		SECURE_1PSIDTS,
+		TEMPORARY_CHAT,
+	)
 
 	# 检查 cookie 是否有效（简单检查是否存在）
 	cookie_valid = bool(SECURE_1PSID and SECURE_1PSIDTS)
@@ -219,8 +231,10 @@ async def get_status(token: str = Depends(verify_admin_token)):
 	pool_rows = pool.snapshot() if pool is not None else []
 	if pool_rows:
 		last_quota = getattr(main, "LAST_QUOTA", None)
-		for row in pool_rows:
-			row["quota"] = last_quota or row.get("quota")
+		# 只有单账号时才把全局额度兜上去；多账号下每行额度必须各算各的，
+		# 之前统一覆盖会把一个号的套餐贴到所有号上，面板显示全错。
+		if last_quota and len(pool_rows) == 1 and not pool_rows[0].get("quota"):
+			pool_rows[0]["quota"] = last_quota
 
 	# 计算平均响应时间
 	avg_response_time = 0
@@ -231,6 +245,16 @@ async def get_status(token: str = Depends(verify_admin_token)):
 	error_rate = 0
 	if _stats["total_requests"] > 0:
 		error_rate = round(_stats["error_count"] / _stats["total_requests"] * 100, 1)
+
+	keeper_client = getattr(pool, "keeper_client", None) if pool is not None else None
+	keeper_url = getattr(main, "COOKIE_SERVICE_URL", "")
+	keeper_info = {
+		"enabled": bool(keeper_url),
+		"url": keeper_url,
+		"reachable": getattr(keeper_client, "reachable", None) if keeper_client is not None else None,
+		"last_sync_at": getattr(keeper_client, "last_sync_at", 0.0) if keeper_client is not None else 0.0,
+		"last_error": getattr(keeper_client, "last_error", "") if keeper_client is not None else "",
+	}
 
 	return {
 		"running": True,
@@ -245,12 +269,14 @@ async def get_status(token: str = Depends(verify_admin_token)):
 		"cookie_count": len(pool_rows) or (1 if cookie_valid else 0),
 		"cookie_accounts": pool_rows,
 		"cookie_extra_names": sorted(load_extra_cookies().keys()),
+		"cookie_keeper": keeper_info,
 		"secure_1psid_masked": mask_cookie(SECURE_1PSID),
 		"secure_1psidts_masked": mask_cookie(SECURE_1PSIDTS),
 		"thinking_enabled": ENABLE_THINKING,
 		"temporary_chat": TEMPORARY_CHAT,
 		"auto_delete_chat": AUTO_DELETE_CHAT,
 		"disable_builtin_models": DISABLE_BUILTIN_MODELS,
+		"hydrogen_free_only": HYDROGEN_FREE_ONLY,
 		"gem_id": GEM_ID,
 		"version": _get_version(),
 		"start_time": datetime.fromtimestamp(_start_time).strftime("%Y-%m-%d %H:%M:%S"),
@@ -295,6 +321,8 @@ async def update_config(config: ConfigUpdate, token: str = Depends(verify_admin_
 			env_key = "AUTO_DELETE_CHAT"
 		elif config.feature == "disableBuiltin":
 			env_key = "DISABLE_BUILTIN_MODELS"
+		elif config.feature == "hydrogenFreeOnly":
+			env_key = "HYDROGEN_FREE_ONLY"
 
 		if env_key:
 			write_env({env_key: str(config.enabled).lower()})
@@ -316,6 +344,10 @@ async def update_config(config: ConfigUpdate, token: str = Depends(verify_admin_
 
 				# /v1/models 每次请求读取模块全局，面板切换即时生效并持久化到 .env
 				main.DISABLE_BUILTIN_MODELS = config.enabled
+			elif config.feature == "hydrogenFreeOnly":
+				import main
+
+				main.HYDROGEN_FREE_ONLY = config.enabled
 			return {"success": True, "message": f"功能 {config.feature} 已{'启用' if config.enabled else '禁用'}"}
 
 	# 更新网络配置
@@ -397,31 +429,8 @@ async def restart_service(token: str = Depends(verify_admin_token)):
 
 
 def _drop_cookie_cache(psid: str) -> None:
-	"""删掉该账号留下的 cookie 缓存。
-
-	gemini-webapi 会把上一轮的 cookie 落到 secrets/.cached_cookies_*.json，且**缓存优先**
-	于调用方传入的 cookie；换号/换 1PSIDTS 后不清理的话，新 cookie 会一直撞在旧缓存上。
-	"""
-	import json
-
-	secret_dir = Path(__file__).parent / "secrets"
-	try:
-		for path in secret_dir.glob(".cached_cookies_*.json"):
-			try:
-				data = json.loads(path.read_text(encoding="utf-8"))
-			except Exception:
-				continue
-			items = data if isinstance(data, list) else (data.get("cookies") if isinstance(data, dict) else None) or []
-			for item in items:
-				if isinstance(item, dict) and item.get("name") == "__Secure-1PSID" and item.get("value") == psid:
-					path.unlink(missing_ok=True)
-					break
-	except Exception:
-		pass
-	try:
-		(secret_dir / f".cached_1psidts_{psid}.txt").unlink(missing_ok=True)
-	except Exception:
-		pass
+	"""删掉该账号留下的 cookie 缓存（含自定义 GEMINI_COOKIE_PATH / secrets / /tmp）。"""
+	drop_sdk_cookie_cache(psid)
 
 
 class CookieUpdate(BaseModel):
@@ -458,10 +467,18 @@ async def update_cookies(cookies: CookieUpdate, token: str = Depends(verify_admi
 	# 同步进进程环境：池子/图片代理都有读 os.environ 的路径，只改模块变量会拿到旧值
 
 
+	# 同步推送到独立 Cookie Keeper（如已启用）
+	keeper_ok = await main.push_cookie_to_keeper(psid=psid, psidts=psidts, extras=extras)
+
 	# 池子里的旧客户端作废：下次请求按新 Cookie 重建
 	await main.reset_gemini_pool()
 
-	return {"success": True, "message": "Cookie 已保存并生效"}
+	suffix = ""
+	if keeper_ok is True:
+		suffix = "（已同步 Cookie Keeper）"
+	elif keeper_ok is False:
+		suffix = "（注意：同步 Cookie Keeper 失败）"
+	return {"success": True, "message": f"Cookie 已保存并生效{suffix}"}
 
 
 @router.post("/api/cookies-save-reinit")
@@ -489,18 +506,25 @@ async def save_cookies_and_reinit(cookies: CookieUpdate, token: str = Depends(ve
 	main.SECURE_1PSIDTS = psidts
 	# 同上：环境变量也要跟着改，否则重置后的池子还会读到旧 Cookie
 
+	keeper_ok = await main.push_cookie_to_keeper(psid=psid, psidts=psidts, extras=extras)
 
 	# 重新初始化：关掉池里全部客户端，再按新配置重建
 	await main.reset_gemini_pool()
 
+	suffix = ""
+	if keeper_ok is True:
+		suffix = "（已同步 Cookie Keeper）"
+	elif keeper_ok is False:
+		suffix = "（注意：同步 Cookie Keeper 失败）"
+
 	try:
 		client = await main.get_gemini_client()
 		if client:
-			return {"success": True, "message": "Cookie 已保存，Gemini 重新连接成功"}
+			return {"success": True, "message": f"Cookie 已保存，Gemini 重新连接成功{suffix}"}
 		else:
-			return {"success": False, "message": "Cookie 已保存，但 Gemini 连接失败"}
+			return {"success": False, "message": f"Cookie 已保存，但 Gemini 连接失败{suffix}"}
 	except Exception as e:
-		return {"success": False, "message": f"Cookie 已保存，但 Gemini 重连失败: {str(e)}"}
+		return {"success": False, "message": f"Cookie 已保存，但 Gemini 重连失败: {str(e)}{suffix}"}
 
 
 @router.post("/api/reinit")

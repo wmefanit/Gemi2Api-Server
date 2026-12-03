@@ -7,6 +7,9 @@ from gemini_webapi.utils import extract_json_from_response, get_nested_value
 
 from task_transcript import digest
 
+# 上游明确回答“这轮没有落地”；查询本身的失败用异常/None 表示，两者不能混为一谈。
+ABSENT = object()
+
 
 async def completed_turn(client, previous, prompt_digest):
     """Return only a finalized direct successor with the exact submitted prompt."""

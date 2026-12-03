@@ -110,7 +110,7 @@ def test_instruction_lists_tool_names():
 	top, bottom = gt.build_tools_instruction(TOOLS, None)
 	assert "run_command" in top and "read_file" in top
 	# 末尾锚点必须显式否认「没有工具 / 有调用额度」，这是话术产生的主因
-	assert "quota" in bottom
+	assert "never stop to explain" in bottom
 	assert gt.TOOL_FENCE_OPEN in bottom
 
 

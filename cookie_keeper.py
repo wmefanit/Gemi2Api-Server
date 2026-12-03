@@ -1,0 +1,1186 @@
+"""独立 Cookie 保鲜服务（Cookie Keeper）。
+
+把“保存最新 Cookie、后台轮换 ``__Secure-1PSIDTS``、判活与持久化”从各个网关实例拆出来，
+作为单一真相源运行，解决多实例踩踏、SDK 缓存覆盖新配置、以及带多余 Cookie 调
+``RotateCookies`` 触发 401 的老问题。
+
+核心原则：
+1. 调 ``accounts.google.com/RotateCookies`` 时 **只带** ``__Secure-1PSID`` 和
+   ``__Secure-1PSIDTS``，绝不混入 ``OSID`` / ``SID`` 等额外 Cookie。
+2. 429 只按 ``Retry-After`` / 指数退避冷却，绝不误判死号。
+3. 401/403 不直接判死刑，带完整 Cookie 调一次 ``gemini.google.com/app`` 探针复核；
+   确认跳登录页或无 ``SNlM0e`` 才标 ``auth_failed``。
+4. 通过 ``seed_psidts`` 区分“配置未改重启（保留磁盘轮换出来的新值）”与“用户手动换了配置
+   Cookie（用新配置覆盖）”。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import random
+import re
+import tempfile
+import threading
+import time
+from contextlib import asynccontextmanager
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Protocol
+
+import httpx
+import uvicorn
+from dotenv import load_dotenv
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from pydantic import BaseModel, Field
+
+from cookie_pool import (
+	CookieEntry,
+	load_cookie_entries,
+	load_extra_cookies,
+	mask_secret,
+	split_cookie_bundle,
+)
+
+load_dotenv(override=False)
+
+logger = logging.getLogger("cookie_keeper")
+if not logger.handlers:
+	logging.basicConfig(
+		level=os.environ.get("LOG_LEVEL", "INFO").upper(),
+		format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+	)
+
+ROTATE_COOKIES_URL = "https://accounts.google.com/RotateCookies"
+GEMINI_APP_URL = "https://gemini.google.com/app"
+ROTATE_BODY = '[000,"-0000000000000000000"]'
+TS_COOKIE_NAMES = ("__Secure-1PSIDTS", "__Secure-3PSIDTS", "__Secure-1PSIDRTS", "__Secure-3PSIDRTS")
+
+
+def sync_ts_cookies(rec: "AccountRecord", psidts: str) -> None:
+	"""把轮换出的新值同步到同族的 1PSIDTS / 3PSIDTS / 1PSIDRTS / 3PSIDRTS。
+
+	Google 对这四个 Cookie 下发的都是同一串；只更新 1PSIDTS 会让 RTS 一直是旧值，
+	RTS 一过期上游就只回 200、不再下发新值，随后整个会话被判失效。
+	"""
+	if not psidts:
+		return
+	for key in TS_COOKIE_NAMES:
+		if key in rec.extras:
+			rec.extras[key] = psidts
+
+
+def normalize_tier(raw: Any) -> str:
+	"""把各处不同的档位写法归一成 free / paid / unknown。
+
+	只记录事实，不做取号策略：免费号能不能跑某个模型，由取号方按请求判断。
+	"""
+	text = str(raw or "").strip().lower()
+	if not text:
+		return "unknown"
+	if "ultra" in text or "pro" in text or text in ("paid", "plus", "advanced"):
+		return "paid"
+	if "free" in text or text in ("basic", "anonymous", "guest"):
+		return "free"
+	return "unknown"
+
+
+ROTATE_HEADERS = {
+	"Content-Type": "application/json",
+	"Origin": "https://accounts.google.com",
+}
+APP_PROBE_HEADERS = {
+	"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+	"Referer": "https://gemini.google.com/",
+}
+_SNLM0E_RE = re.compile(r'"SNlM0e":\s*"([^"]+)"')
+_ALLOWED_GOOGLE_DOMAINS = ("google.com", "gemini.google.com", "accounts.google.com")
+
+
+def _env_float(name: str, default: float) -> float:
+	raw = (os.environ.get(name) or "").strip()
+	if not raw:
+		return default
+	try:
+		return float(raw)
+	except ValueError:
+		return default
+
+
+def default_state_file() -> str:
+	explicit = (os.environ.get("COOKIE_KEEPER_STATE_FILE") or "").strip()
+	if explicit:
+		return explicit
+	base = (os.environ.get("GEMINI_COOKIE_PATH") or "").strip() or os.path.join(
+		os.path.dirname(os.path.abspath(__file__)),
+		"secrets",
+	)
+	return os.path.join(base, "cookie_keeper_state.json")
+
+
+@dataclass
+class AccountRecord:
+	"""单个账号在 Cookie Keeper 中的持久化状态。"""
+
+	psid: str
+	psidts: str
+	seed_psidts: str = ""
+	extras: Dict[str, str] = field(default_factory=dict)
+	label: str = ""
+	tier: str = "unknown"  # free | paid | unknown，只记事实，不做取号策略
+	tier_label: str = ""
+	status: str = "active"  # active | cooldown | auth_failed
+	version: int = 1
+	consecutive_429: int = 0
+	consecutive_errors: int = 0
+	unchanged_streak: int = 0
+	last_alert_at: float = 0.0
+	cooldown_until: float = 0.0
+	last_rotated_at: float = 0.0
+	last_checked_at: float = 0.0
+	updated_at: float = field(default_factory=time.time)
+	last_error: str = ""
+
+	@property
+	def name(self) -> str:
+		return self.label or mask_secret(self.psid)
+
+	def to_public_dict(self, include_secrets: bool = True) -> Dict[str, Any]:
+		data: Dict[str, Any] = {
+			"label": self.name,
+			"psid_masked": mask_secret(self.psid),
+			"psidts_masked": mask_secret(self.psidts),
+			"has_osid": bool(self.extras.get("OSID") or self.extras.get("__Secure-OSID")),
+			"extra_cookie_names": sorted(self.extras.keys()),
+			"tier": self.tier,
+			"tier_label": self.tier_label,
+			"status": self.status,
+			"version": self.version,
+			"consecutive_429": self.consecutive_429,
+			"consecutive_errors": self.consecutive_errors,
+			"unchanged_streak": self.unchanged_streak,
+			"last_alert_at": self.last_alert_at,
+			"cooldown_until": self.cooldown_until,
+			"cooldown_remaining": round(max(0.0, self.cooldown_until - time.time()), 1),
+			"last_rotated_at": self.last_rotated_at,
+			"last_checked_at": self.last_checked_at,
+			"updated_at": self.updated_at,
+			"last_error": self.last_error,
+		}
+		if include_secrets:
+			data["psid"] = self.psid
+			data["psidts"] = self.psidts
+			data["extras"] = dict(self.extras)
+		return data
+
+
+@dataclass
+class RotateHttpResult:
+	status_code: int = 0
+	new_psidts: str = ""
+	retry_after: Optional[float] = None
+	error: Optional[BaseException] = None
+
+
+@dataclass
+class ProbeResult:
+	status_code: int = 0
+	authenticated: bool = False
+	has_snlm0e: bool = False
+	redirected_login: bool = False
+	detail: str = ""
+	error: Optional[BaseException] = None
+
+
+class KeeperTransport(Protocol):
+	async def post_rotate(self, psid: str, psidts: str) -> RotateHttpResult: ...
+
+	async def probe_app(self, psid: str, psidts: str, extras: Dict[str, str]) -> ProbeResult: ...
+
+	async def close(self) -> None: ...
+
+
+class CurlCffiKeeperTransport:
+	"""基于 curl_cffi 的默认真实传输层，走 Chrome TLS 指纹与可选代理。"""
+
+	def __init__(self, proxy: Optional[str] = None, timeout: float = 30.0):
+		self.proxy = (proxy or "").strip() or None
+		self.timeout = float(timeout)
+
+	def _build_session(self):
+		from curl_cffi import CurlFollow, CurlHttpVersion
+		from curl_cffi.requests import AsyncSession
+		from gemini_webapi.constants import BROWSER_TYPE
+
+		follow = CurlFollow.ALL if self.proxy else CurlFollow.SAFE
+		return AsyncSession(
+			impersonate=BROWSER_TYPE,
+			proxy=self.proxy,
+			allow_redirects=follow,
+			http_version=CurlHttpVersion.NONE,
+			timeout=self.timeout,
+		)
+
+	async def post_rotate(self, psid: str, psidts: str) -> RotateHttpResult:
+		from curl_cffi.requests import Cookies
+
+		jar = Cookies()
+		# 关键：RotateCookies 只能携带 1PSID + 1PSIDTS，混入其它 Cookie 容易 401
+		jar.set("__Secure-1PSID", psid, domain=".google.com", path="/", secure=True)
+		jar.set("__Secure-1PSIDTS", psidts, domain=".google.com", path="/", secure=True)
+		try:
+			async with self._build_session() as session:
+				session.cookies.update(jar)
+				response = await session.post(
+					ROTATE_COOKIES_URL,
+					headers=ROTATE_HEADERS,
+					data=ROTATE_BODY,
+				)
+				retry_after = _parse_retry_after(response.headers.get("Retry-After"))
+				new_psidts = ""
+				for cookie in session.cookies.jar:
+					if cookie.name == "__Secure-1PSIDTS" and cookie.value:
+						new_psidts = cookie.value
+						break
+				if not new_psidts and hasattr(response, "cookies") and response.cookies:
+					new_psidts = response.cookies.get("__Secure-1PSIDTS") or ""
+				return RotateHttpResult(
+					status_code=int(response.status_code),
+					new_psidts=str(new_psidts or "").strip(),
+					retry_after=retry_after,
+				)
+		except Exception as exc:
+			return RotateHttpResult(error=exc)
+
+	async def probe_app(self, psid: str, psidts: str, extras: Dict[str, str]) -> ProbeResult:
+		from curl_cffi.requests import Cookies
+
+		jar = Cookies()
+		jar.set("__Secure-1PSID", psid, domain=".google.com", path="/", secure=True)
+		jar.set("__Secure-1PSIDTS", psidts, domain=".google.com", path="/", secure=True)
+		for key, val in (extras or {}).items():
+			if key and val and key not in ("__Secure-1PSID", "__Secure-1PSIDTS"):
+				jar.set(key, val, domain=".google.com", path="/", secure=True)
+		try:
+			async with self._build_session() as session:
+				session.cookies.update(jar)
+				response = await session.get(GEMINI_APP_URL, headers=APP_PROBE_HEADERS)
+				final_url = str(getattr(response, "url", "") or "")
+				text = getattr(response, "text", "") or ""
+				redirected_login = "accounts.google.com" in final_url
+				has_snlm0e = bool(_SNLM0E_RE.search(text))
+				authenticated = response.status_code == 200 and not redirected_login and has_snlm0e
+				detail = ""
+				if redirected_login:
+					detail = "被重定向到 accounts.google.com 登录页"
+				elif not has_snlm0e:
+					detail = f"页面缺少 SNlM0e（HTTP {response.status_code}）"
+				return ProbeResult(
+					status_code=int(response.status_code),
+					authenticated=authenticated,
+					has_snlm0e=has_snlm0e,
+					redirected_login=redirected_login,
+					detail=detail,
+				)
+		except Exception as exc:
+			return ProbeResult(error=exc)
+
+	async def close(self) -> None:
+		return None
+
+
+def _parse_retry_after(raw: Optional[str]) -> Optional[float]:
+	if not raw:
+		return None
+	text = raw.strip()
+	if not text:
+		return None
+	try:
+		seconds = float(text)
+		return max(1.0, seconds)
+	except ValueError:
+		return None
+
+
+class CookieKeeperStore:
+	"""带磁盘原子持久化的账号状态存储。"""
+
+	def __init__(self, state_file: Optional[str] = None):
+		self.state_file = Path(state_file or default_state_file())
+		self._lock = threading.RLock()
+		self._accounts: Dict[str, AccountRecord] = {}
+		self._load()
+
+	def _load(self) -> None:
+		if not self.state_file.is_file():
+			return
+		try:
+			payload = json.loads(self.state_file.read_text(encoding="utf-8"))
+		except Exception as exc:
+			logger.warning("读取 Cookie Keeper 状态文件失败（%s）：%s", self.state_file, exc)
+			return
+		items = payload.get("accounts") if isinstance(payload, dict) else None
+		if not isinstance(items, list):
+			return
+		with self._lock:
+			for raw in items:
+				if not isinstance(raw, dict):
+					continue
+				psid = str(raw.get("psid") or "").strip()
+				psidts = str(raw.get("psidts") or "").strip()
+				if not psid or not psidts:
+					continue
+				extras = {
+					str(k): str(v)
+					for k, v in (raw.get("extras") or {}).items()
+					if isinstance(k, str) and isinstance(v, str) and k and v
+				}
+				self._accounts[psid] = AccountRecord(
+					psid=psid,
+					psidts=psidts,
+					seed_psidts=str(raw.get("seed_psidts") or ""),
+					extras=extras,
+					label=str(raw.get("label") or ""),
+					tier=normalize_tier(raw.get("tier") or raw.get("tier_label")),
+					tier_label=str(raw.get("tier_label") or ""),
+					status=str(raw.get("status") or "active"),
+					version=int(raw.get("version") or 1),
+					consecutive_429=int(raw.get("consecutive_429") or 0),
+					consecutive_errors=int(raw.get("consecutive_errors") or 0),
+					cooldown_until=float(raw.get("cooldown_until") or 0.0),
+					last_rotated_at=float(raw.get("last_rotated_at") or 0.0),
+					last_checked_at=float(raw.get("last_checked_at") or 0.0),
+					updated_at=float(raw.get("updated_at") or time.time()),
+					last_error=str(raw.get("last_error") or ""),
+				)
+
+	def _save_locked(self) -> None:
+		self.state_file.parent.mkdir(parents=True, exist_ok=True)
+		payload = {
+			"schema": 1,
+			"updated_at": time.time(),
+			"accounts": [asdict(rec) for rec in self._accounts.values()],
+		}
+		data = json.dumps(payload, ensure_ascii=False, indent=2)
+		fd, tmp_name = tempfile.mkstemp(
+			prefix=".cookie_keeper_",
+			suffix=".tmp",
+			dir=str(self.state_file.parent),
+		)
+		try:
+			with os.fdopen(fd, "w", encoding="utf-8") as fh:
+				fh.write(data)
+			os.chmod(tmp_name, 0o600)
+			os.replace(tmp_name, self.state_file)
+		except Exception:
+			try:
+				os.unlink(tmp_name)
+			except OSError:
+				pass
+			raise
+
+	def list_accounts(self, include_unhealthy: bool = True) -> List[AccountRecord]:
+		with self._lock:
+			# 用 asdict 复制：手写字段列表漏掉过 tier，导致 /health 显示档位永远是 unknown
+			records = [
+				AccountRecord(**{**asdict(rec), "extras": dict(rec.extras)})
+				for rec in self._accounts.values()
+				if include_unhealthy or rec.status != "auth_failed"
+			]
+		return records
+
+	def get(self, psid: str) -> Optional[AccountRecord]:
+		with self._lock:
+			rec = self._accounts.get(psid)
+			if rec is None:
+				return None
+			return AccountRecord(**{**asdict(rec), "extras": dict(rec.extras)})
+
+	def seed_entry(
+		self,
+		entry: CookieEntry,
+		*,
+		extras: Optional[Dict[str, str]] = None,
+		tier: str = "",
+		tier_label: str = "",
+	) -> AccountRecord:
+		"""启动种子导入：保留已轮换新值，但若配置显式换了新 Cookie 则覆盖。"""
+		now = time.time()
+		clean_extras = {
+			k: v
+			for k, v in (extras or {}).items()
+			if k and v and k not in ("__Secure-1PSID", "__Secure-1PSIDTS")
+		}
+		with self._lock:
+			existing = self._accounts.get(entry.psid)
+			if existing is None:
+				rec = AccountRecord(
+					psid=entry.psid,
+					psidts=entry.psidts,
+					seed_psidts=entry.psidts,
+					extras=clean_extras,
+					label=entry.label,
+					tier=normalize_tier(tier or tier_label),
+					tier_label=tier_label,
+					status="active",
+					version=1,
+					updated_at=now,
+				)
+				self._accounts[entry.psid] = rec
+				self._save_locked()
+				return AccountRecord(**{**asdict(rec), "extras": dict(rec.extras)})
+
+			changed = False
+			if entry.label and entry.label != existing.label and not existing.label:
+				existing.label = entry.label
+				changed = True
+			# 档位也是配置事实：显式给了就以配置为准（人工可纠正自动探测的误判）
+			new_tier = normalize_tier(tier or tier_label)
+			if new_tier != "unknown" and new_tier != existing.tier:
+				existing.tier = new_tier
+				existing.tier_label = tier_label or existing.tier_label
+				changed = True
+			elif tier_label and tier_label != existing.tier_label:
+				existing.tier_label = tier_label
+				changed = True
+			if clean_extras and clean_extras != existing.extras:
+				merged = dict(existing.extras)
+				merged.update(clean_extras)
+				if merged != existing.extras:
+					existing.extras = merged
+					changed = True
+
+			# 只有配置中的 1PSIDTS 相比上次 seed 发生真实变化时才覆盖磁盘值；
+			# 否则保留服务运行期自动轮换出的更新 1PSIDTS。
+			if entry.psidts and entry.psidts != existing.seed_psidts:
+				existing.seed_psidts = entry.psidts
+				if entry.psidts != existing.psidts:
+					existing.psidts = entry.psidts
+					existing.status = "active"
+					existing.consecutive_429 = 0
+					existing.consecutive_errors = 0
+					existing.cooldown_until = 0.0
+					existing.last_error = ""
+					existing.version += 1
+					existing.updated_at = now
+				changed = True
+
+			if changed:
+				self._save_locked()
+			return AccountRecord(**{**asdict(existing), "extras": dict(existing.extras)})
+
+	def upsert(
+		self,
+		*,
+		psid: str,
+		psidts: str,
+		extras: Optional[Dict[str, str]] = None,
+		label: str = "",
+		replace_extras: bool = False,
+		tier: str = "",
+		tier_label: str = "",
+	) -> AccountRecord:
+		"""人工/扩展/面板提交新 Cookie：立即激活并持久化。"""
+		now = time.time()
+		clean_extras = {
+			k: v
+			for k, v in (extras or {}).items()
+			if k and v and k not in ("__Secure-1PSID", "__Secure-1PSIDTS")
+		}
+		with self._lock:
+			existing = self._accounts.get(psid)
+			if existing is None:
+				rec = AccountRecord(
+					psid=psid,
+					psidts=psidts,
+					seed_psidts=psidts,
+					extras=clean_extras,
+					label=label,
+					tier=normalize_tier(tier or tier_label),
+					tier_label=tier_label,
+					status="active",
+					version=1,
+					updated_at=now,
+				)
+				self._accounts[psid] = rec
+				self._save_locked()
+				return AccountRecord(**{**asdict(rec), "extras": dict(rec.extras)})
+
+			if replace_extras:
+				merged_extras = clean_extras
+			else:
+				merged_extras = dict(existing.extras)
+				merged_extras.update(clean_extras)
+
+			cred_changed = psidts != existing.psidts or merged_extras != existing.extras
+			existing.psidts = psidts
+			existing.extras = merged_extras
+			if label:
+				existing.label = label
+			new_tier = normalize_tier(tier or tier_label)
+			if new_tier != "unknown":
+				existing.tier = new_tier
+			if tier_label:
+				existing.tier_label = tier_label
+			existing.status = "active"
+			existing.consecutive_429 = 0
+			existing.consecutive_errors = 0
+			existing.cooldown_until = 0.0
+			existing.last_error = ""
+			if cred_changed:
+				existing.version += 1
+				existing.updated_at = now
+			self._save_locked()
+			return AccountRecord(**{**asdict(existing), "extras": dict(existing.extras)})
+
+	def update_extras_only(self, psid: str, extras: Dict[str, str]) -> Optional[AccountRecord]:
+		clean_extras = {
+			k: v
+			for k, v in (extras or {}).items()
+			if k and v and k not in ("__Secure-1PSID", "__Secure-1PSIDTS")
+		}
+		if not clean_extras:
+			return self.get(psid)
+		with self._lock:
+			rec = self._accounts.get(psid)
+			if rec is None:
+				return None
+			merged = dict(rec.extras)
+			merged.update(clean_extras)
+			if merged != rec.extras:
+				rec.extras = merged
+				rec.version += 1
+				rec.updated_at = time.time()
+				self._save_locked()
+			return AccountRecord(**{**asdict(rec), "extras": dict(rec.extras)})
+
+	def record_rotation_success(self, psid: str, new_psidts: str, now: Optional[float] = None) -> Optional[AccountRecord]:
+		ts = time.time() if now is None else now
+		with self._lock:
+			rec = self._accounts.get(psid)
+			if rec is None:
+				return None
+			rec.last_checked_at = ts
+			rec.last_rotated_at = ts
+			rec.status = "active"
+			rec.consecutive_429 = 0
+			rec.consecutive_errors = 0
+			rec.cooldown_until = 0.0
+			rec.last_error = ""
+			if new_psidts and new_psidts != rec.psidts:
+				rec.psidts = new_psidts
+				sync_ts_cookies(rec, new_psidts)
+				rec.version += 1
+				rec.updated_at = ts
+			rec.unchanged_streak = 0
+			self._save_locked()
+			return AccountRecord(**{**asdict(rec), "extras": dict(rec.extras)})
+
+	def record_rotation_unchanged(self, psid: str, note: str, now: Optional[float] = None) -> Optional[AccountRecord]:
+		ts = time.time() if now is None else now
+		with self._lock:
+			rec = self._accounts.get(psid)
+			if rec is None:
+				return None
+			rec.last_checked_at = ts
+			rec.last_rotated_at = ts
+			rec.last_error = note
+			rec.unchanged_streak += 1
+			# 上游连续不给新值，通常是 __Secure-1PSIDRTS 已过期：会话还没死，但已经无法续期
+			if rec.unchanged_streak == 2:
+				logger.warning(
+					"账号 %s 连续 %s 次未拿到新 1PSIDTS：__Secure-1PSIDRTS 可能已过期，建议尽快重新导出 Cookie",
+					rec.name, rec.unchanged_streak,
+				)
+			self._save_locked()
+			return AccountRecord(**{**asdict(rec), "extras": dict(rec.extras)})
+
+	def record_cooldown(
+		self,
+		psid: str,
+		*,
+		delay: float,
+		reason: str,
+		is_429: bool = False,
+		now: Optional[float] = None,
+	) -> Optional[AccountRecord]:
+		ts = time.time() if now is None else now
+		with self._lock:
+			rec = self._accounts.get(psid)
+			if rec is None:
+				return None
+			rec.last_checked_at = ts
+			if is_429:
+				rec.consecutive_429 += 1
+			else:
+				rec.consecutive_errors += 1
+			rec.status = "cooldown"
+			rec.cooldown_until = ts + max(1.0, delay)
+			rec.last_error = reason[:300]
+			self._save_locked()
+			return AccountRecord(**{**asdict(rec), "extras": dict(rec.extras)})
+
+	def record_recovered(self, psid: str, note: str = "", now: Optional[float] = None) -> Optional[AccountRecord]:
+		"""判活通过后把账号放回 active。
+
+		之前 auth_failed 是单向状态：一旦误判就再也不会被巡检到，只能人工重导。
+		"""
+		ts = time.time() if now is None else now
+		with self._lock:
+			rec = self._accounts.get(psid)
+			if rec is None:
+				return None
+			rec.status = "active"
+			rec.cooldown_until = 0.0
+			rec.consecutive_429 = 0
+			rec.consecutive_errors = 0
+			rec.unchanged_streak = 0
+			rec.last_checked_at = ts
+			rec.last_error = note[:300]
+			rec.updated_at = ts
+			self._save_locked()
+			return AccountRecord(**{**asdict(rec), "extras": dict(rec.extras)})
+
+	def record_auth_failed(self, psid: str, reason: str, now: Optional[float] = None) -> Optional[AccountRecord]:
+		ts = time.time() if now is None else now
+		with self._lock:
+			rec = self._accounts.get(psid)
+			if rec is None:
+				return None
+			rec.last_checked_at = ts
+			rec.status = "auth_failed"
+			rec.cooldown_until = 0.0
+			rec.last_error = reason[:300]
+			rec.version += 1
+			rec.updated_at = ts
+			self._save_locked()
+			return AccountRecord(**{**asdict(rec), "extras": dict(rec.extras)})
+
+	def set_tier(self, psid: str, tier_label: str) -> Optional[AccountRecord]:
+		"""记录探测到的账号档位事实（不改变可用状态）。"""
+		normalized = normalize_tier(tier_label)
+		with self._lock:
+			rec = self._accounts.get(psid)
+			if rec is None:
+				return None
+			if normalized == "unknown" and not tier_label:
+				return AccountRecord(**{**asdict(rec), "extras": dict(rec.extras)})
+			if normalized != rec.tier or (tier_label and tier_label != rec.tier_label):
+				rec.tier = normalized
+				rec.tier_label = tier_label or rec.tier_label
+				rec.updated_at = time.time()
+				self._save_locked()
+			return AccountRecord(**{**asdict(rec), "extras": dict(rec.extras)})
+
+	def delete(self, psid: str) -> bool:
+		with self._lock:
+			removed = self._accounts.pop(psid, None)
+			if removed is not None:
+				self._save_locked()
+				return True
+			return False
+
+
+class CookieKeeperService:
+	"""Cookie 保鲜调度器：单账号加锁、节流、退避与复核。"""
+
+	def __init__(
+		self,
+		store: CookieKeeperStore,
+		transport: KeeperTransport,
+		*,
+		rotate_interval: float = 600.0,
+		min_rotate_interval: float = 60.0,
+		jitter_seconds: float = 15.0,
+		recheck_interval: float = 1800.0,
+		time_fn=time.time,
+	):
+		self.store = store
+		self.transport = transport
+		self.recheck_interval = max(60.0, recheck_interval)
+		self.rotate_interval = max(60.0, float(rotate_interval))
+		self.min_rotate_interval = max(1.0, float(min_rotate_interval))
+		self.jitter_seconds = max(0.0, float(jitter_seconds))
+		self._time_fn = time_fn
+		self._account_locks: Dict[str, asyncio.Lock] = {}
+		self._bg_task: Optional[asyncio.Task] = None
+		self._stop_event = asyncio.Event()
+
+	def _lock_for(self, psid: str) -> asyncio.Lock:
+		lock = self._account_locks.get(psid)
+		if lock is None:
+			lock = asyncio.Lock()
+			self._account_locks[psid] = lock
+		return lock
+
+	def seed_from_env(self) -> List[AccountRecord]:
+		"""从现有环境变量 / COOKIES_FILE 导入种子账号。"""
+		single_psid = (os.environ.get("SECURE_1PSID") or "").strip()
+		single_psidts = (os.environ.get("SECURE_1PSIDTS") or "").strip()
+		extras = load_extra_cookies()
+		entries = load_cookie_entries(single=(single_psid, single_psidts) if (single_psid or single_psidts) else None)
+		seeded: List[AccountRecord] = []
+		for idx, entry in enumerate(entries):
+			entry_extras: Dict[str, str] = {}
+			if extras and ((single_psid and entry.psid == single_psid) or (len(entries) == 1 and idx == 0)):
+				entry_extras = extras
+			seeded.append(self.store.seed_entry(entry, extras=entry_extras))
+		return seeded
+
+	async def rotate_account(self, psid: str, *, force: bool = False) -> Dict[str, Any]:
+		async with self._lock_for(psid):
+			rec = self.store.get(psid)
+			if rec is None:
+				raise KeyError(f"账号不存在：{mask_secret(psid)}")
+
+			now = self._time_fn()
+			if not force:
+				if rec.status == "auth_failed":
+					return {"psid_masked": mask_secret(psid), "action": "skipped", "reason": "auth_failed", "account": rec}
+				if rec.cooldown_until > now:
+					return {"psid_masked": mask_secret(psid), "action": "skipped", "reason": "cooldown", "account": rec}
+				if rec.last_rotated_at > 0 and (now - rec.last_rotated_at) < self.min_rotate_interval:
+					return {"psid_masked": mask_secret(psid), "action": "skipped", "reason": "too_frequent", "account": rec}
+
+			res = await self.transport.post_rotate(rec.psid, rec.psidts)
+			if res.error is not None:
+				delay = self._error_backoff(rec.consecutive_errors)
+				updated = self.store.record_cooldown(
+					psid,
+					delay=delay,
+					reason=f"轮换网络异常（{res.error}）",
+					is_429=False,
+					now=now,
+				)
+				logger.warning("账号 %s 轮换网络异常，冷却 %.0fs：%s", rec.name, delay, res.error)
+				return {"psid_masked": mask_secret(psid), "action": "cooldown", "reason": str(res.error), "account": updated}
+
+			if res.status_code == 200:
+				if res.new_psidts and res.new_psidts != rec.psidts:
+					updated = self.store.record_rotation_success(psid, res.new_psidts, now=now)
+					logger.info("账号 %s 1PSIDTS 轮换成功（version=%s）", rec.name, updated.version if updated else "?")
+					return {"psid_masked": mask_secret(psid), "action": "rotated", "changed": True, "account": updated}
+				# 200 但没下发新值：会话可能已经死了（上游对失效会话也照回 200）。
+				# 必须探活复核，不能当成"轮换正常"，否则面板一直显示正常、网关却全是 401。
+				probe = await self.transport.probe_app(rec.psid, res.new_psidts or rec.psidts, rec.extras)
+				if probe.authenticated:
+					note = "RotateCookies 返回 200，1PSIDTS 未变化（会话仍有效）"
+					if rec.unchanged_streak >= 1:
+						# 连续两次拿不到新值：会话还活着但已经续不动了，面板要直接提示重导
+						note = f"上游连续拒绝轮换（1PSIDTS 未变化 {rec.unchanged_streak + 1} 次），Cookie 已无法续期，请重新导出"
+					updated = self.store.record_rotation_unchanged(psid, note, now=now)
+					logger.info("账号 %s 轮换返回 200 但 1PSIDTS 未变化，/app 复核登录态有效", rec.name)
+					return {"psid_masked": mask_secret(psid), "action": "unchanged", "account": updated}
+				if probe.error is not None or probe.status_code >= 500 or probe.status_code == 429:
+					delay = self._error_backoff(rec.consecutive_errors)
+					reason = f"1PSIDTS 未变化且 /app 复核异常：{probe.error or probe.status_code}"
+					updated = self.store.record_cooldown(psid, delay=delay, reason=reason, is_429=(probe.status_code == 429), now=now)
+					logger.warning("账号 %s %s，暂不判死号，冷却 %.0fs", rec.name, reason, delay)
+					return {"psid_masked": mask_secret(psid), "action": "cooldown", "reason": reason, "account": updated}
+				has_osid = bool(rec.extras.get("OSID") or rec.extras.get("__Secure-OSID"))
+				osid_hint = "" if has_osid else "（缺少 OSID，请导出完整 Cookie）"
+				# 只有明确的登录跳转/401/403 才算死号。单纯"页面里没有 SNlM0e"不可靠：
+				# 实测同一份 Cookie 在网关侧生成请求是正常的，误判会把好号直接停用。
+				hard_failure = probe.redirected_login or probe.status_code in (401, 403)
+				if not hard_failure:
+					# /app 没拿到令牌不等于会话坏了：实测这类账号照样能正常对话。
+					# 只记一笔说明，不改状态、不进冷却——否则会把好号挡在轮询之外。
+					reason = f"1PSIDTS 未变化且 /app 复核未取到会话令牌（{probe.detail}），维持可用{osid_hint}"
+					updated = self.store.record_rotation_unchanged(psid, reason, now=now)
+					logger.warning("账号 %s %s", rec.name, reason)
+					return {"psid_masked": mask_secret(psid), "action": "unchanged", "reason": reason, "account": updated}
+				reason = f"1PSIDTS 未变化且 /app 确认未登录：{probe.detail}{osid_hint}"
+				updated = self.store.record_auth_failed(psid, reason, now=now)
+				await self._alert(f"账号 {rec.name} 已停用", reason)
+				logger.error("账号 %s 登录已失效：%s", rec.name, reason)
+				return {"psid_masked": mask_secret(psid), "action": "auth_failed", "reason": reason, "account": updated}
+
+			if res.status_code == 429:
+				delay = res.retry_after if res.retry_after is not None else self._rate_limit_backoff(rec.consecutive_429)
+				updated = self.store.record_cooldown(
+					psid,
+					delay=delay,
+					reason=f"RotateCookies 触发 429 限流，退避 {delay:.0f}s",
+					is_429=True,
+					now=now,
+				)
+				logger.warning("账号 %s 轮换触发 429，退避 %.0fs", rec.name, delay)
+				return {"psid_masked": mask_secret(psid), "action": "rate_limited", "delay": delay, "account": updated}
+
+			if res.status_code in (401, 403):
+				probe = await self.transport.probe_app(rec.psid, rec.psidts, rec.extras)
+				if probe.error is not None or (probe.status_code >= 500 or probe.status_code == 429):
+					delay = self._error_backoff(rec.consecutive_errors)
+					reason = f"RotateCookies 返回 {res.status_code}，/app 复核异常：{probe.error or probe.status_code}"
+					updated = self.store.record_cooldown(psid, delay=delay, reason=reason, is_429=(probe.status_code == 429), now=now)
+					logger.warning("账号 %s %s，暂不判死号，冷却 %.0fs", rec.name, reason, delay)
+					return {"psid_masked": mask_secret(psid), "action": "cooldown", "reason": reason, "account": updated}
+
+				if probe.authenticated:
+					delay = self.rotate_interval
+					reason = f"RotateCookies 返回 {res.status_code}，但 /app 登录态仍有效，保留现有 Cookie 并暂停轮换"
+					updated = self.store.record_cooldown(psid, delay=delay, reason=reason, is_429=False, now=now)
+					logger.warning("账号 %s %s", rec.name, reason)
+					return {"psid_masked": mask_secret(psid), "action": "rotate_rejected_session_alive", "account": updated}
+
+				has_osid = bool(rec.extras.get("OSID") or rec.extras.get("__Secure-OSID"))
+				osid_hint = "" if has_osid else "（缺少 OSID，请导出完整 Cookie）"
+				reason = f"RotateCookies {res.status_code} 且 /app 确认未登录：{probe.detail}{osid_hint}"
+				updated = self.store.record_auth_failed(psid, reason, now=now)
+				await self._alert(f"账号 {rec.name} 已停用", reason)
+				return {"psid_masked": mask_secret(psid), "action": "auth_failed", "reason": reason, "account": updated}
+
+			delay = self._error_backoff(rec.consecutive_errors)
+			reason = f"RotateCookies 返回 HTTP {res.status_code}"
+			updated = self.store.record_cooldown(psid, delay=delay, reason=reason, is_429=False, now=now)
+			logger.warning("账号 %s %s，冷却 %.0fs", rec.name, reason, delay)
+			return {"psid_masked": mask_secret(psid), "action": "cooldown", "reason": reason, "account": updated}
+
+	async def probe_account(self, psid: str) -> ProbeResult:
+		rec = self.store.get(psid)
+		if rec is None:
+			raise KeyError(f"账号不存在：{mask_secret(psid)}")
+		return await self.transport.probe_app(rec.psid, rec.psidts, rec.extras)
+
+	async def tick_once(self) -> List[Dict[str, Any]]:
+		"""巡检一次：正常账号到期轮换，被判失效的账号定期复核并自动恢复。"""
+		now = self._time_fn()
+		results: List[Dict[str, Any]] = []
+		for rec in self.store.list_accounts(include_unhealthy=True):
+			if rec.status == "auth_failed":
+				# 单向状态会让一次误判永久废掉账号，所以失效号也要按间隔复查
+				if now - max(rec.last_checked_at, rec.last_alert_at) < self.recheck_interval:
+					continue
+				results.append(await self.recheck_account(rec.psid))
+				continue
+			if rec.cooldown_until > now:
+				continue
+			if rec.last_rotated_at > 0:
+				jitter = random.uniform(-self.jitter_seconds, self.jitter_seconds) if self.jitter_seconds else 0.0
+				due_at = rec.last_rotated_at + max(self.min_rotate_interval, self.rotate_interval + jitter)
+				if now < due_at:
+					continue
+			try:
+				results.append(await self.rotate_account(rec.psid))
+			except Exception as exc:
+				logger.exception("轮换账号 %s 时发生未预期异常：%s", rec.name, exc)
+		return results
+
+	async def recheck_account(self, psid: str) -> Dict[str, Any]:
+		"""复核一个被判失效的账号：探活通过就恢复，不再需要人工重导。"""
+		async with self._lock_for(psid):
+			rec = self.store.get(psid)
+			if rec is None:
+				raise KeyError(f"账号不存在：{mask_secret(psid)}")
+			probe = await self.transport.probe_app(rec.psid, rec.psidts, rec.extras)
+			now = self._time_fn()
+			if probe.authenticated:
+				updated = self.store.record_recovered(psid, "定期复核已恢复登录态", now=now)
+				await self._alert(f"账号 {rec.name} 已恢复", "定期复核通过，重新参与轮换")
+				return {"psid_masked": mask_secret(psid), "action": "recovered", "account": updated}
+			if probe.error is None and (probe.redirected_login or probe.status_code in (401, 403)):
+				self.store.record_auth_failed(psid, f"复核仍未登录：{probe.detail}", now=now)
+				return {"psid_masked": mask_secret(psid), "action": "auth_failed", "reason": probe.detail}
+			# 探活本身不可靠（网络/风控页）：保留原状态，等下一轮
+			logger.info("账号 %s 复核未能确认状态（%s），保持现状", rec.name, probe.detail)
+			return {"psid_masked": mask_secret(psid), "action": "unknown", "reason": probe.detail}
+
+	async def _alert(self, title: str, text: str) -> None:
+		"""账号状态变化告警一次：写日志 + 落文件 + 可选 webhook。"""
+		logger.error("%s：%s", title, text)
+		line = f"{time.strftime('%F %T')} {title} {text}"
+		try:
+			path = Path(os.environ.get("COOKIE_ALERT_LOG") or "secrets/cookie_alerts.log")
+			path.parent.mkdir(parents=True, exist_ok=True)
+			with path.open("a", encoding="utf-8") as fh:
+				fh.write(line + "\n")
+		except Exception as exc:
+			logger.warning("写告警文件失败：%s", exc)
+		hook = (os.environ.get("COOKIE_ALERT_WEBHOOK") or "").strip()
+		if not hook:
+			return
+		try:
+			async with httpx.AsyncClient(timeout=8.0) as client:
+				await client.post(hook, json={"title": title, "text": text})
+		except Exception as exc:
+			logger.warning("推送告警 webhook 失败：%s", exc)
+
+	async def start_background(self, poll_interval: float = 15.0) -> None:
+		if self._bg_task is not None and not self._bg_task.done():
+			return
+		self._stop_event.clear()
+
+		async def _loop():
+			while not self._stop_event.is_set():
+				try:
+					await self.tick_once()
+				except Exception as exc:
+					logger.warning("Cookie Keeper 后台巡检异常：%s", exc)
+				try:
+					await asyncio.wait_for(self._stop_event.wait(), timeout=max(1.0, poll_interval))
+				except asyncio.TimeoutError:
+					continue
+
+		self._bg_task = asyncio.create_task(_loop())
+
+	async def stop_background(self) -> None:
+		self._stop_event.set()
+		if self._bg_task is not None and not self._bg_task.done():
+			self._bg_task.cancel()
+			try:
+				await self._bg_task
+			except asyncio.CancelledError:
+				pass
+		self._bg_task = None
+		await self.transport.close()
+
+	@staticmethod
+	def _rate_limit_backoff(consecutive_429: int) -> float:
+		return float(min(960, 60 * (2 ** min(consecutive_429, 4))))
+
+	@staticmethod
+	def _error_backoff(consecutive_errors: int) -> float:
+		return float(min(300, 15 * (2 ** min(consecutive_errors, 4))))
+
+
+# ---------------------------------------------------------------------------
+# FastAPI 应用
+# ---------------------------------------------------------------------------
+class CookieTierRequest(BaseModel):
+	tier_label: str = ""
+
+
+class CookieUpsertItem(BaseModel):
+	psid: str = ""
+	psidts: str = ""
+	cookie_raw: str = ""
+	extras: Dict[str, str] = Field(default_factory=dict)
+	label: str = ""
+	replace_extras: bool = False
+	tier: str = ""
+	tier_label: str = ""
+
+
+class CookieUpsertRequest(BaseModel):
+	psid: str = ""
+	psidts: str = ""
+	cookie_raw: str = ""
+	extras: Dict[str, str] = Field(default_factory=dict)
+	label: str = ""
+	replace_extras: bool = False
+	tier: str = ""
+	tier_label: str = ""
+	validate_login: bool = False
+	accounts: List[CookieUpsertItem] = Field(default_factory=list)
+
+
+def _extract_extension_cookies(payload: Any) -> tuple[str, str, Dict[str, str], str]:
+	"""解析浏览器扩展推送的 Cookie JSON（兼容列表或 {cookies: [...], label: ...}）。"""
+	label = ""
+	items: Any = payload
+	if isinstance(payload, dict):
+		label = str(payload.get("label") or payload.get("email") or "").strip()
+		if isinstance(payload.get("cookie_raw"), str):
+			psid, psidts, extras = split_cookie_bundle(payload["cookie_raw"])
+			return psid, psidts, extras, label
+		items = payload.get("cookies") if isinstance(payload.get("cookies"), list) else []
+
+	if not isinstance(items, list):
+		return "", "", {}, label
+
+	psid = ""
+	psidts = ""
+	extras: Dict[str, str] = {}
+	for item in items:
+		if not isinstance(item, dict):
+			continue
+		domain = str(item.get("domain") or "").lstrip(".").lower()
+		if domain and not any(domain == d or domain.endswith("." + d) for d in _ALLOWED_GOOGLE_DOMAINS):
+			continue
+		name = str(item.get("name") or "").strip()
+		value = str(item.get("value") or "").strip()
+		if not name or not value:
+			continue
+		if name == "__Secure-1PSID":
+			psid = value
+		elif name == "__Secure-1PSIDTS":
+			psidts = value
+		else:
+			extras[name] = value
+	return psid, psidts, extras, label
+
+
+def create_app(
+	service: Optional[CookieKeeperService] = None,
+	*,
+	enable_background: bool = True,
+	seed_on_startup: Optional[bool] = None,
+) -> FastAPI:
+	should_seed = (service is None) if seed_on_startup is None else seed_on_startup
+	if service is None:
+		proxy = (os.environ.get("COOKIE_PROXY") or os.environ.get("GEMINI_PROXY") or "").strip() or None
+		rotate_interval = _env_float("COOKIE_ROTATE_INTERVAL", 600.0)
+		min_rotate = _env_float("COOKIE_MIN_ROTATE_INTERVAL", 60.0)
+		store = CookieKeeperStore(default_state_file())
+		transport = CurlCffiKeeperTransport(proxy=proxy)
+		service = CookieKeeperService(
+			store,
+			transport,
+			rotate_interval=rotate_interval,
+			min_rotate_interval=min_rotate,
+		)
+
+	@asynccontextmanager
+	async def lifespan(_app: FastAPI):
+		if should_seed:
+			service.seed_from_env()
+		if enable_background:
+			poll = _env_float("COOKIE_KEEPER_POLL_INTERVAL", 15.0)
+			await service.start_background(poll_interval=poll)
+		try:
+			yield
+		finally:
+			await service.stop_background()
+
+	app = FastAPI(title="Gemini Cookie Keeper Service", lifespan=lifespan)
+	app.state.keeper_service = service
+
+	def _expected_token() -> str:
+		return (os.environ.get("COOKIE_SERVICE_TOKEN") or os.environ.get("API_KEY") or "").strip()
+
+	def _verify_token(
+		authorization: Optional[str] = Header(None),
+		x_cookie_token: Optional[str] = Header(None),
+	) -> None:
+		expected = _expected_token()
+		if not expected:
+			return
+		token = ""
+		if authorization and authorization.startswith("Bearer "):
+			token = authorization[7:].strip()
+		elif x_cookie_token:
+			token = x_cookie_token.strip()
+		if token != expected:
+			raise HTTPException(status_code=401, detail="invalid cookie keeper token")
+
+	@app.get("/health")
+	async def health():
+		accounts = service.store.list_accounts(include_unhealthy=True)
+		return {
+			"ok": True,
+			"total": len(accounts),
+			"active": sum(1 for a in accounts if a.status == "active"),
+			"cooldown": sum(1 for a in accounts if a.status == "cooldown"),
+			"auth_failed": sum(1 for a in accounts if a.status == "auth_failed"),
+			"state_file": str(service.store.state_file),
+			"accounts": [a.to_public_dict(include_secrets=False) for a in accounts],
+		}
+
+	@app.get("/v1/cookies", dependencies=[Depends(_verify_token)])
+	async def list_cookies(include_unhealthy: bool = Query(True)):
+		accounts = service.store.list_accounts(include_unhealthy=include_unhealthy)
+		return {
+			"accounts": [a.to_public_dict(include_secrets=True) for a in accounts],
+			"fetched_at": time.time(),
+		}
+
+	@app.get("/v1/cookies/{psid}", dependencies=[Depends(_verify_token)])
+	async def get_cookie(psid: str):
+		rec = service.store.get(psid)
+		if rec is None:
+			raise HTTPException(status_code=404, detail="account not found")
+		return rec.to_public_dict(include_secrets=True)
+
+	@app.post("/v1/cookies/{psid}/tier", dependencies=[Depends(_verify_token)])
+	async def set_cookie_tier(psid: str, body: CookieTierRequest):
+		rec = service.store.set_tier(psid, body.tier_label)
+		if rec is None:
+			raise HTTPException(status_code=404, detail="account not found")
+		return rec.to_public_dict(include_secrets=False)
+
+	@app.post("/v1/cookies", dependencies=[Depends(_verify_token)])
+	async def upsert_cookies(body: CookieUpsertRequest):
+		items = body.accounts or [
+			CookieUpsertItem(
+				psid=body.psid,
+				psidts=body.psidts,
+				cookie_raw=body.cookie_raw,
+				extras=body.extras,
+				label=body.label,
+				replace_extras=body.replace_extras,
+				tier=body.tier,
+				tier_label=body.tier_label,
+			)
+		]
+		saved: List[Dict[str, Any]] = []
+		for item in items:
+			psid, psidts, raw_extras = split_cookie_bundle(item.cookie_raw, item.psid, item.psidts)
+			if not psid or not psidts:
+				raise HTTPException(status_code=400, detail="需要有效的 __Secure-1PSID 和 __Secure-1PSIDTS")
+			merged_extras = dict(raw_extras)
+			merged_extras.update(item.extras or {})
+			rec = service.store.upsert(
+				psid=psid,
+				psidts=psidts,
+				extras=merged_extras,
+				label=item.label,
+				replace_extras=item.replace_extras,
+				tier=item.tier,
+				tier_label=item.tier_label,
+			)
+			if body.validate_login:
+				probe = await service.probe_account(psid)
+				# 与自动判定同一套标准：只有明确登录跳转/401/403 才算导入失败，
+				# 否则网络抖动或风控页会把刚导入的好 Cookie 直接判死。
+				if probe.error is None and (probe.redirected_login or probe.status_code in (401, 403)):
+					rec = service.store.record_auth_failed(psid, f"手动导入探活失败：{probe.detail}") or rec
+			saved.append(rec.to_public_dict(include_secrets=False))
+		return {"success": True, "accounts": saved}
+
+	@app.post("/v1/cookies/sync", dependencies=[Depends(_verify_token)])
+	async def sync_from_extension(request: Request):
+		payload = await request.json()
+		psid, psidts, extras, label = _extract_extension_cookies(payload)
+		if not psid:
+			raise HTTPException(status_code=400, detail="未在同步数据中找到 __Secure-1PSID")
+		if not psidts:
+			existing = service.store.update_extras_only(psid, extras)
+			if existing is None:
+				raise HTTPException(status_code=400, detail="新账号同步需要 __Secure-1PSIDTS")
+			return {"success": True, "updated": "extras_only", "account": existing.to_public_dict(include_secrets=False)}
+		rec = service.store.upsert(psid=psid, psidts=psidts, extras=extras, label=label)
+		return {"success": True, "updated": "full", "account": rec.to_public_dict(include_secrets=False)}
+
+	@app.post("/v1/cookies/{psid}/rotate", dependencies=[Depends(_verify_token)])
+	async def trigger_rotate(psid: str, force: bool = Query(False)):
+		try:
+			result = await service.rotate_account(psid, force=force)
+		except KeyError as exc:
+			raise HTTPException(status_code=404, detail=str(exc)) from exc
+		account = result.pop("account", None)
+		if account is not None:
+			result["account"] = account.to_public_dict(include_secrets=False)
+		return result
+
+	@app.delete("/v1/cookies/{psid}", dependencies=[Depends(_verify_token)])
+	async def delete_cookie(psid: str):
+		if not service.store.delete(psid):
+			raise HTTPException(status_code=404, detail="account not found")
+		return {"success": True}
+
+	return app
+
+
+app = create_app()
+
+
+def main() -> None:
+	host = os.environ.get("COOKIE_KEEPER_HOST", "0.0.0.0")
+	port = int(os.environ.get("COOKIE_KEEPER_PORT", "18089"))
+	uvicorn.run(app, host=host, port=port)
+
+
+if __name__ == "__main__":
+	main()

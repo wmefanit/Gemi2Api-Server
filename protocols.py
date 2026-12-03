@@ -183,13 +183,20 @@ async def _stream_chunks(model_name: str, prompt: str) -> AsyncIterator[tuple]:
 
 	spec = _resolve(model_name)
 	pool = await main.get_gemini_pool()
-	lease = await main.acquire_lease(pool)
+	lease = await main.acquire_lease(
+		pool,
+		requires_paid=main.model_requires_paid(spec),
+		requires_free=main.model_requires_free(spec),
+	)
 	token = main.gemini_wire_push_spec(spec)
 	try:
 		if spec.feature:
 			# Task 上游流长时间只有 think 进度，客户端会断开；这里缓冲生成 + 心跳。
-			await main.ensure_task_ready(lease.client)
-			task = asyncio.create_task(lease.client.generate_content(prompt, **_gen_kwargs(spec)))
+			if spec.feature == main.FEATURE_TASK:
+				task = asyncio.create_task(main._generate_task_for_client(lease.client, prompt, spec))
+			else:
+				await main.ensure_task_ready(lease.client)
+				task = asyncio.create_task(lease.client.generate_content(prompt, **_gen_kwargs(spec)))
 			while not task.done():
 				done, _ = await asyncio.wait({task}, timeout=15)
 				if not done:

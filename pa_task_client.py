@@ -21,6 +21,7 @@ from typing import Any, List, Optional
 
 import pa_task_transport as pa
 from gemini_task import ensure_task_ready
+from gemini_webapi.utils.upload_file import parse_file_name, upload_file
 
 logger = logging.getLogger(__name__)
 
@@ -218,7 +219,7 @@ class PaChannel:
 			return
 		self.ended = True
 		try:
-			await self.send([pa.END_MESSAGE])
+			await asyncio.wait_for(self.send([pa.END_MESSAGE]), timeout=3.0)
 		except Exception as error:
 			logger.debug("Task 结束消息发送失败：%s", error)
 
@@ -232,10 +233,13 @@ class PaChannel:
 			f"&RID={self.rid}&TYPE=terminate&zx={pa.zx()}"
 		)
 		try:
-			await self.session.post(
-				f"{pa.CHANNEL_URL}?{query}",
-				data="",
-				headers=pa.channel_request_headers(self.language, method="POST", beacon=True, account_id=self.account_id),
+			await asyncio.wait_for(
+				self.session.post(
+					f"{pa.CHANNEL_URL}?{query}",
+					data="",
+					headers=pa.channel_request_headers(self.language, method="POST", beacon=True, account_id=self.account_id),
+				),
+				timeout=3.0,
 			)
 		except Exception as error:
 			logger.debug("Task 会话关闭失败：%s", error)
@@ -340,8 +344,48 @@ async def generate_task(
 		logger.warning("Task 通道读取期间 SDK 更换了连接，重连后重投一次：%s", error)
 		init = getattr(client, "init", None)
 		if init is not None:
-			await init(timeout=30, auto_refresh=True)
+			await init(timeout=30, auto_refresh=getattr(client, "auto_refresh", True))
 		return await _generate_task_once(client, prompt, **kwargs)
+
+
+async def _upload_pa_files(client: Any, files: Any) -> list[tuple[str, str]]:
+	items = list(files or ())
+	if not items:
+		return []
+	upload_session = getattr(client, "_live_client", None) or getattr(client, "client", None)
+	if upload_session is None:
+		raise pa.PaError("客户端未初始化，无法上传 Task 附件")
+	push_id = getattr(client, "push_id", "") or ""
+	if not push_id:
+		raise pa.PaError("客户端缺少 push_id，无法上传 Task 附件")
+
+	uploaded: list[tuple[str, str]] = []
+	for item in items:
+		if isinstance(item, tuple) and len(item) == 2:
+			file_arg, filename = item
+		else:
+			file_arg, filename = item, parse_file_name(item)
+		last_error: Optional[BaseException] = None
+		for attempt in range(2):
+			try:
+				url = await upload_file(
+					file_arg,
+					client=upload_session,
+					push_id=push_id,
+					filename=filename,
+				)
+				uploaded.append((url, filename))
+				last_error = None
+				break
+			except Exception as error:
+				last_error = error
+				if attempt == 0 and "502" in str(error):
+					await asyncio.sleep(0.5)
+					continue
+				raise
+		if last_error is not None:
+			raise last_error
+	return uploaded
 
 
 async def _generate_task_once(
@@ -356,6 +400,8 @@ async def _generate_task_once(
 	gem: str = "",
 	context_id: str = "",
 	metadata: tuple = (),
+	files: Any = None,
+	on_sent: Any = None,
 	timeout: float = DEFAULT_TIMEOUT,
 	readback_delays: tuple = READBACK_DELAYS,
 ) -> Any:
@@ -366,6 +412,7 @@ async def _generate_task_once(
 
 	# 偏好 222 + UVb0T 条款同意都是幂等的，复用问答链路的同一个初始化
 	await ensure_task_ready(client)
+	uploaded_files = await _upload_pa_files(client, files)
 	api_key, server_token = await page_credentials(session)
 	boot = _PAGE_BOOTSTRAP.get(_session_cache_key(session), {})
 	lang = getattr(client, "language", None) or boot.get("language") or language or "zh-CN"
@@ -395,13 +442,18 @@ async def _generate_task_once(
 	text = thoughts = cid = rid = rcid = ""
 	completed = False
 	try:
-		inner = pa.build_task_inner(lang, mode, think, request_id, context_id, gem, metadata)
-		await channel.send(
-			[
-				pa.build_session_message(model_hash, lang, request_id, inner),
-				pa.build_prompt_message(prompt),
-			]
+		inner = pa.build_task_inner(lang, mode, think, request_id, context_id, gem, metadata, files=uploaded_files)
+		await asyncio.wait_for(
+			channel.send(
+				[
+					pa.build_session_message(model_hash, lang, request_id, inner),
+					pa.build_prompt_message(prompt),
+				]
+			),
+			timeout=30.0,
 		)
+		if on_sent is not None:
+			on_sent()
 
 		while not completed:
 			remaining = deadline - time.monotonic()

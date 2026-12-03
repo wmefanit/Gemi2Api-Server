@@ -69,6 +69,10 @@ class Nested(tuple):
 	"""显式标记一个数组要编成 protobuf 嵌套子消息（而不是 packed repeated）。"""
 
 
+class Repeated(tuple):
+	"""显式标记一个槽位对应 protobuf repeated 字段，每个元素各自按同一字段号编码。"""
+
+
 def local_timezone() -> str:
 	"""取本机 IANA 时区名（优先环境变量 TZ），取不到时退回 Asia/Shanghai。"""
 	tz_env = (os.environ.get("TZ") or "").strip()
@@ -169,6 +173,32 @@ def _varint(value: int) -> bytes:
 	return bytes(out)
 
 
+def _encode_field(number: int, value: Any) -> bytes:
+	if value is None:
+		return b""
+	if isinstance(value, bool):
+		value = int(value)
+	if isinstance(value, int):
+		return _varint(number << 3) + _varint(value)
+	if isinstance(value, str):
+		data = value.encode()
+		return _varint(number << 3 | 2) + _varint(len(data)) + data
+	if isinstance(value, Nested):
+		nested = encode_jspb(list(value))
+		return _varint(number << 3 | 2) + _varint(len(nested)) + nested
+	if isinstance(value, (list, tuple)):
+		items = list(value)
+		# JSPB 的数组默认是嵌套消息：单元素整数数组要编成 {1: n}，凭抓包 08_req 的
+		# 结束消息 `count=1&ofs=2&req0___data__=IgIIAQ==`（proto 22 02 08 01）核对。
+		# 只有多元素整数数组才是 packed（repeated int32，如 inner[30] 的 [4,27,...]）。
+		if not items or (len(items) > 1 and all(isinstance(item, int) and not isinstance(item, bool) for item in items)):
+			packed = b"".join(_varint(int(item)) for item in items)
+			return _varint(number << 3 | 2) + _varint(len(packed)) + packed
+		nested = encode_jspb(items)
+		return _varint(number << 3 | 2) + _varint(len(nested)) + nested
+	raise PaError(f"encode_jspb 不支持字段 {number} 的类型 {type(value).__name__}")
+
+
 def encode_jspb(values: list) -> bytes:
 	"""JSPB 数组转 protobuf：下标 n 对应字段 n+1，null 省略，整数 varint，整数数组 packed，其余数组嵌套。"""
 	out = bytearray()
@@ -176,38 +206,11 @@ def encode_jspb(values: list) -> bytes:
 		number = index + 1
 		if value is None:
 			continue
-		if isinstance(value, bool):
-			value = int(value)
-		if isinstance(value, int):
-			out += _varint(number << 3)
-			out += _varint(value)
-		elif isinstance(value, str):
-			data = value.encode()
-			out += _varint(number << 3 | 2)
-			out += _varint(len(data))
-			out += data
-		elif isinstance(value, Nested):
-			nested = encode_jspb(list(value))
-			out += _varint(number << 3 | 2)
-			out += _varint(len(nested))
-			out += nested
-		elif isinstance(value, (list, tuple)):
-			items = list(value)
-			# JSPB 的数组默认是嵌套消息：单元素整数数组要编成 {1: n}，凭抓包 08_req 的
-			# 结束消息 `count=1&ofs=2&req0___data__=IgIIAQ==`（proto 22 02 08 01）核对。
-			# 只有多元素整数数组才是 packed（repeated int32，如 inner[30] 的 [4,27,...]）。
-			if not items or (len(items) > 1 and all(isinstance(item, int) and not isinstance(item, bool) for item in items)):
-				packed = b"".join(_varint(int(item)) for item in items)
-				out += _varint(number << 3 | 2)
-				out += _varint(len(packed))
-				out += packed
-			else:
-				nested = encode_jspb(items)
-				out += _varint(number << 3 | 2)
-				out += _varint(len(nested))
-				out += nested
+		if isinstance(value, Repeated):
+			for item in value:
+				out += _encode_field(number, item)
 		else:
-			raise PaError(f"encode_jspb 不支持字段 {number} 的类型 {type(value).__name__}")
+			out += _encode_field(number, value)
 	return bytes(out)
 
 
@@ -350,10 +353,12 @@ def build_task_inner(
 	context_id: str,
 	gem: str = "",
 	metadata: tuple = (),
+	files: Any = (),
 ) -> list:
 	"""会话配置消息里的生成请求（99 槽），正文留空，提示词由输入消息单独发送。"""
 	inner: List[Any] = [None] * 99
-	inner[0] = ["", 0, None, None, None, None, 0]
+	file_refs = Repeated([[[url], name] for url, name in files]) if files else None
+	inner[0] = ["", 0, None, file_refs, None, None, 0]
 	inner[1] = [language]
 	# inner[2] = [cid, rid, rcid]：带上上一轮的三个 id 就是续聊，留空就是新会话。
 	# 这是官网「同一会话继续追问」的真实字段，和 inner[4]（客户端上下文标签）不是一回事。
