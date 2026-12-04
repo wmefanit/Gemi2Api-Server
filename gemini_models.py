@@ -16,6 +16,7 @@ gemini-webapi 的 ``Model`` 枚举是历史遗留：里面写死的 hex 一旦 G
 from __future__ import annotations
 
 import json
+import os
 import re
 from dataclasses import dataclass, field
 from typing import Dict, Iterable, List, Optional
@@ -430,3 +431,19 @@ def tier_names(spec: ModelSpec) -> Iterable[str]:
 	yield spec.name
 	yield spec.name + "-thinking"
 	yield spec.name + "-thinking-medium"
+
+
+def model_requires_paid(spec: Optional[ModelSpec]) -> bool:
+	"""这个模型是否必须付费账号：Neon/Carbon 仍需付费档；4 Hydrogen Task 免费号与付费号均可使用。"""
+	if spec is None:
+		return False
+	return getattr(spec, "mode", None) in (3, 8)
+
+
+def model_requires_free(spec: Optional[ModelSpec], *, hydrogen_free_only: Optional[bool] = None) -> bool:
+	"""4 Hydrogen 普通问答是否限制只发免费号（默认开启，由 HYDROGEN_FREE_ONLY 控制）。"""
+	if hydrogen_free_only is None:
+		hydrogen_free_only = os.environ.get("HYDROGEN_FREE_ONLY", "true").lower() == "true"
+	if not hydrogen_free_only or spec is None or model_requires_paid(spec) or getattr(spec, "feature", 0):
+		return False
+	return getattr(spec, "hex_id", None) == HEX_HYDROGEN_4 or str(getattr(spec, "name", "")).startswith("gemini-4-hydrogen")

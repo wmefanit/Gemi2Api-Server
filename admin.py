@@ -292,12 +292,80 @@ async def refresh_quota(token: str = Depends(verify_admin_token)):
 	if pool is None:
 		return {"success": False, "message": "账号池尚未初始化（先发一次请求）", "cookie_accounts": []}
 
-	view = await main.fetch_live_quota()
+	updated = await main.fetch_all_slot_quotas(pool)
 	rows = pool.snapshot()
-	if view:
-		for row in rows:
-			row["quota"] = view
-	return {"success": bool(view), "cookie_accounts": rows, "message": "" if view else "额度获取失败（账号可能未登录或网络异常）"}
+	return {"success": updated > 0, "cookie_accounts": rows, "message": "" if updated > 0 else "额度获取失败（账号可能未登录或网络异常）"}
+
+
+class AccountStandbyRequest(BaseModel):
+	standby: bool
+
+
+@router.post("/api/accounts/{account_index}/standby")
+async def set_account_standby(account_index: int, body: AccountStandbyRequest, token: str = Depends(verify_admin_token)):
+	"""在管理控制台一键切换账号的仅挂机（standby）状态，并立即同步回网关池。"""
+	import main
+
+	pool = getattr(main, "gemini_pool", None)
+	if pool is None:
+		return {"success": False, "message": "账号池尚未初始化", "cookie_accounts": []}
+	keeper = getattr(pool, "keeper_client", None)
+	if keeper is None:
+		return {"success": False, "message": "未启用 Cookie Keeper（COOKIE_SERVICE_URL）", "cookie_accounts": pool.snapshot()}
+	slots = getattr(pool, "slots", [])
+	if account_index < 0 or account_index >= len(slots):
+		raise HTTPException(status_code=404, detail="account not found")
+	slot = slots[account_index]
+	ok = await keeper.set_standby(slot.entry.psid, body.standby)
+	if not ok:
+		return {"success": False, "message": getattr(keeper, "last_error", "") or "切换仅挂机失败", "cookie_accounts": pool.snapshot()}
+	await pool.sync_from_keeper()
+	if not body.standby:
+		slot.keeper_excluded = False
+	return {"success": True, "standby": bool(body.standby), "cookie_accounts": pool.snapshot()}
+
+
+class AccountLabelRequest(BaseModel):
+	label: str = ""
+
+
+@router.post("/api/accounts/{account_index}/label")
+async def set_account_label(account_index: int, body: AccountLabelRequest, token: str = Depends(verify_admin_token)):
+	"""在管理控制台修改账号备注名，并同步回 Cookie Keeper。"""
+	import main
+	from cookie_pool import CookieEntry
+
+	pool = getattr(main, "gemini_pool", None)
+	if pool is None:
+		return {"success": False, "message": "账号池尚未初始化", "cookie_accounts": []}
+	slots = getattr(pool, "slots", [])
+	if account_index < 0 or account_index >= len(slots):
+		raise HTTPException(status_code=404, detail="account not found")
+	slot = slots[account_index]
+	new_label = (body.label or "").strip()
+	keeper = getattr(pool, "keeper_client", None)
+	if keeper is not None:
+		ok = await keeper.set_label(slot.entry.psid, new_label)
+		if not ok:
+			return {"success": False, "message": getattr(keeper, "last_error", "") or "修改备注失败", "cookie_accounts": pool.snapshot()}
+	slot.entry = CookieEntry(slot.entry.psid, slot.entry.psidts, new_label)
+	return {"success": True, "cookie_accounts": pool.snapshot()}
+
+
+@router.get("/api/tasks")
+async def get_tasks(limit: int = 60, token: str = Depends(verify_admin_token)):
+	"""任务会话看板：正在生成的任务 + 已落库的会话断点，都标出承接账号。"""
+	import main
+
+	running = main.catchup_runtime_snapshot()
+	sessions = main.catchup_sessions_snapshot(limit)
+	return {
+		"success": True,
+		"running": running,
+		"running_count": len(running),
+		"sessions": sessions,
+		"session_total": len(sessions),
+	}
 
 
 @router.get("/api/logs")
@@ -506,7 +574,7 @@ async def save_cookies_and_reinit(cookies: CookieUpdate, token: str = Depends(ve
 	main.SECURE_1PSIDTS = psidts
 	# 同上：环境变量也要跟着改，否则重置后的池子还会读到旧 Cookie
 
-	keeper_ok = await main.push_cookie_to_keeper(psid=psid, psidts=psidts, extras=extras)
+	keeper_ok = await main.push_cookie_to_keeper(psid=psid, psidts=psidts, extras=extras, validate_login=True)
 
 	# 重新初始化：关掉池里全部客户端，再按新配置重建
 	await main.reset_gemini_pool()

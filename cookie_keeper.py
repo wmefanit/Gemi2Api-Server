@@ -40,8 +40,10 @@ from pydantic import BaseModel, Field
 
 from cookie_pool import (
 	CookieEntry,
+	extract_email_from_html,
 	load_cookie_entries,
 	load_extra_cookies,
+	mask_email,
 	mask_secret,
 	split_cookie_bundle,
 )
@@ -131,6 +133,7 @@ class AccountRecord:
 	seed_psidts: str = ""
 	extras: Dict[str, str] = field(default_factory=dict)
 	label: str = ""
+	email: str = ""
 	tier: str = "unknown"  # free | paid | unknown，只记事实，不做取号策略
 	tier_label: str = ""
 	standby: bool = False  # True 时仅后台保鲜，不向网关出号
@@ -153,6 +156,7 @@ class AccountRecord:
 	def to_public_dict(self, include_secrets: bool = True) -> Dict[str, Any]:
 		data: Dict[str, Any] = {
 			"label": self.name,
+			"email_masked": mask_email(self.email) if self.email else "",
 			"psid_masked": mask_secret(self.psid),
 			"psidts_masked": mask_secret(self.psidts),
 			"has_osid": bool(self.extras.get("OSID") or self.extras.get("__Secure-OSID")),
@@ -174,6 +178,7 @@ class AccountRecord:
 			"last_error": self.last_error,
 		}
 		if include_secrets:
+			data["email"] = self.email
 			data["psid"] = self.psid
 			data["psidts"] = self.psidts
 			data["extras"] = dict(self.extras)
@@ -195,6 +200,7 @@ class ProbeResult:
 	has_snlm0e: bool = False
 	redirected_login: bool = False
 	detail: str = ""
+	email: str = ""
 	error: Optional[BaseException] = None
 
 
@@ -276,6 +282,7 @@ class CurlCffiKeeperTransport:
 				redirected_login = "accounts.google.com" in final_url
 				has_snlm0e = bool(_SNLM0E_RE.search(text))
 				authenticated = response.status_code == 200 and not redirected_login and has_snlm0e
+				email = extract_email_from_html(text) if authenticated or not redirected_login else ""
 				detail = ""
 				if redirected_login:
 					detail = "被重定向到 accounts.google.com 登录页"
@@ -286,6 +293,7 @@ class CurlCffiKeeperTransport:
 					authenticated=authenticated,
 					has_snlm0e=has_snlm0e,
 					redirected_login=redirected_login,
+					email=email,
 					detail=detail,
 				)
 		except Exception as exc:
@@ -347,6 +355,7 @@ class CookieKeeperStore:
 					seed_psidts=str(raw.get("seed_psidts") or ""),
 					extras=extras,
 					label=str(raw.get("label") or ""),
+					email=str(raw.get("email") or ""),
 					tier=normalize_tier(raw.get("tier") or raw.get("tier_label")),
 					tier_label=str(raw.get("tier_label") or ""),
 					standby=bool(raw.get("standby") or False),
@@ -693,6 +702,32 @@ class CookieKeeperStore:
 				self._save_locked()
 			return AccountRecord(**{**asdict(rec), "extras": dict(rec.extras)})
 
+	def set_email(self, psid: str, email: str) -> Optional[AccountRecord]:
+		cleaned = (email or "").strip()
+		if not cleaned or "@" not in cleaned:
+			return self.get(psid)
+		with self._lock:
+			rec = self._accounts.get(psid)
+			if rec is None:
+				return None
+			if cleaned != rec.email:
+				rec.email = cleaned
+				rec.updated_at = time.time()
+				self._save_locked()
+			return AccountRecord(**{**asdict(rec), "extras": dict(rec.extras)})
+
+	def set_label(self, psid: str, label: str) -> Optional[AccountRecord]:
+		cleaned = (label or "").strip()
+		with self._lock:
+			rec = self._accounts.get(psid)
+			if rec is None:
+				return None
+			if cleaned != rec.label:
+				rec.label = cleaned
+				rec.updated_at = time.time()
+				self._save_locked()
+			return AccountRecord(**{**asdict(rec), "extras": dict(rec.extras)})
+
 	def set_standby(self, psid: str, standby: bool) -> Optional[AccountRecord]:
 		"""切换账号的仅保鲜不出号（standby）标记。"""
 		with self._lock:
@@ -847,6 +882,8 @@ class CookieKeeperService:
 				# 200 但没下发新值：会话可能已经死了（上游对失效会话也照回 200）。
 				# 必须探活复核，不能当成"轮换正常"，否则面板一直显示正常、网关却全是 401。
 				probe = await self._confirm_auth_failed_probe(rec, res.new_psidts or rec.psidts)
+				if probe.email:
+					self.store.set_email(psid, probe.email)
 				if probe.authenticated:
 					note = "RotateCookies 返回 200，1PSIDTS 未变化（会话仍有效）"
 					if rec.unchanged_streak >= 1:
@@ -894,6 +931,8 @@ class CookieKeeperService:
 
 			if res.status_code in (401, 403):
 				probe = await self._confirm_auth_failed_probe(rec, rec.psidts)
+				if probe.email:
+					self.store.set_email(psid, probe.email)
 				if probe.error is not None or (probe.status_code >= 500 or probe.status_code == 429):
 					delay = self._error_backoff(rec.consecutive_errors)
 					reason = f"RotateCookies 返回 {res.status_code}，/app 复核异常：{probe.error or probe.status_code}"
@@ -957,6 +996,8 @@ class CookieKeeperService:
 			if rec is None:
 				raise KeyError(f"账号不存在：{mask_secret(psid)}")
 			probe = await self.transport.probe_app(rec.psid, rec.psidts, rec.extras)
+			if probe.email:
+				self.store.set_email(psid, probe.email)
 			now = self._time_fn()
 			if probe.authenticated:
 				updated = self.store.record_recovered(psid, "定期复核已恢复登录态", now=now)
@@ -1040,6 +1081,14 @@ class CookieTierRequest(BaseModel):
 
 class CookieStandbyRequest(BaseModel):
 	standby: bool
+
+
+class CookieEmailRequest(BaseModel):
+	email: str = ""
+
+
+class CookieLabelRequest(BaseModel):
+	label: str = ""
 
 
 class CookieUpsertItem(BaseModel):
@@ -1164,7 +1213,7 @@ def create_app(
 		data["next_rotate_at"] = service._next_rotate_at.get(a.psid, 0.0)
 		return data
 
-	_KEEPER_DASHBOARD_HTML = """<!doctype html>
+	_KEEPER_DASHBOARD_HTML = r"""<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
@@ -1198,7 +1247,7 @@ th{color:var(--muted);font-weight:600;font-size:12px}
   <div class="top">
     <h1 class="h1">Cookie Keeper 账号状态面板</h1>
     <div class="bar">
-      <input id="tok" type="password" placeholder="管理 Token（有配置再填）" style="width:210px">
+      <input id="tok" type="password" placeholder="管理 Token（填 API_KEY / COOKIE_SERVICE_TOKEN）" style="width:270px">
       <button onclick="saveToken()">保存 Token</button>
       <button class="primary" onclick="refreshAll()">刷新</button>
     </div>
@@ -1218,7 +1267,7 @@ th{color:var(--muted);font-weight:600;font-size:12px}
   </div>
   <div class="card">
     <strong>导入 / 更新 Cookie</strong>
-    <textarea id="rawCookie" rows="3" placeholder="整段粘贴 Cookie（需包含 __Secure-1PSID 和 __Secure-1PSIDTS）" style="width:100%;margin-top:8px;font-family:monospace;font-size:12px"></textarea>
+    <textarea id="rawCookie" rows="3" placeholder="整段粘贴 Cookie（支持 k=v; ...、Netscape cookies.txt、JSON，需含 __Secure-1PSID 与 __Secure-1PSIDTS）" style="width:100%;margin-top:8px;font-family:monospace;font-size:12px"></textarea>
     <div class="form-grid">
       <input id="impLabel" placeholder="备注名（可选）">
       <input id="impTier" placeholder="档位（如 Google AI Pro / Free）">
@@ -1273,22 +1322,30 @@ async function refreshAll(){
     const stBadge = '<span class="badge b-'+esc(st)+'">'+esc(st)+'</span>';
     const sbBadge = a.standby ? ' <span class="badge b-standby">纯挂机</span>' : '';
     const cd = a.cooldown_remaining>0 ? '<div class="muted">冷却剩余 '+a.cooldown_remaining+'s</div>' : '';
+    const emailText = a.email || a.email_masked || '';
+    const showSubEmail = emailText && emailText !== a.label;
     const btns = ps ? (
       '<div class="actions">'
       +'<button onclick="act(\''+esc(ps)+'\',\'/rotate?force=true\')">立即轮换</button>'
       +'<button onclick="act(\''+esc(ps)+'\',\'/recheck\')">重新探活</button>'
       +'<button onclick="act(\''+esc(ps)+'\',\'/standby\',{standby:'+(a.standby?'false':'true')+'})">'+(a.standby?'恢复出号':'设纯挂机')+'</button>'
+      +'<button onclick="renameLabel(\''+esc(ps)+'\',\''+esc(a.label)+'\')">改备注</button>'
       +'<button class="danger" onclick="if(confirm(\'确定删除？\'))act(\''+esc(ps)+'\',\'\')">删除</button>'
       +'</div>'
     ) : '<span class="muted">需 Token 操作</span>';
     return '<tr>'
-      +'<td><strong>'+esc(a.label)+'</strong><div class="muted">'+esc(a.psid_masked)+'</div></td>'
+      +'<td><strong>'+esc(a.label)+'</strong>'+(showSubEmail?'<div class="muted">'+esc(emailText)+'</div>':'')+'<div class="muted">'+esc(a.psid_masked)+'</div></td>'
       +'<td>'+stBadge+sbBadge+'<div class="muted">'+esc(a.tier_label||a.tier)+'</div>'+cd+'</td>'
       +'<td>'+esc(fmtTs(a.last_rotated_at))+'<div class="muted">v'+esc(a.version)+'</div></td>'
       +'<td>'+esc(fmtLeft(a.next_rotate_at))+'<div class="muted">'+esc(fmtTs(a.next_rotate_at))+'</div></td>'
       +'<td class="muted" style="max-width:260px;word-break:break-word">'+esc(a.last_error||'--')+'</td>'
       +'<td>'+btns+'</td></tr>';
   }).join('');
+}
+function renameLabel(psid, cur){
+  const v = prompt('输入新的账号备注名（如邮箱或别名）：', cur || '');
+  if(v === null) return;
+  act(psid, '/label', {label: v.trim()});
 }
 refreshAll(); setInterval(refreshAll, 15000);
 </script>
@@ -1344,6 +1401,20 @@ refreshAll(); setInterval(refreshAll, 15000);
 			raise HTTPException(status_code=404, detail="account not found")
 		return rec.to_public_dict(include_secrets=False)
 
+	@app.post("/v1/cookies/{psid}/email", dependencies=[Depends(_verify_token)])
+	async def set_cookie_email(psid: str, body: CookieEmailRequest):
+		rec = service.store.set_email(psid, body.email)
+		if rec is None:
+			raise HTTPException(status_code=404, detail="account not found")
+		return rec.to_public_dict(include_secrets=False)
+
+	@app.post("/v1/cookies/{psid}/label", dependencies=[Depends(_verify_token)])
+	async def set_cookie_label(psid: str, body: CookieLabelRequest):
+		rec = service.store.set_label(psid, body.label)
+		if rec is None:
+			raise HTTPException(status_code=404, detail="account not found")
+		return rec.to_public_dict(include_secrets=False)
+
 	@app.post("/v1/cookies", dependencies=[Depends(_verify_token)])
 	async def upsert_cookies(body: CookieUpsertRequest):
 		items = body.accounts or [
@@ -1378,6 +1449,8 @@ refreshAll(); setInterval(refreshAll, 15000);
 			)
 			if body.validate_login:
 				probe = await service.probe_account(psid)
+				if probe.email:
+					rec = service.store.set_email(psid, probe.email) or rec
 				# 与自动判定同一套标准：只有明确登录跳转/401/403 才算导入失败，
 				# 否则网络抖动或风控页会把刚导入的好 Cookie 直接判死。
 				if probe.error is None and (probe.redirected_login or probe.status_code in (401, 403)):

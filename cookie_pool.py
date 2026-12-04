@@ -51,37 +51,145 @@ logger = logging.getLogger(__name__)
 
 _PSID_SAFE = re.compile(r"^[\w\-.]+$")
 _DELIMITERS = re.compile(r"[,;\t|]")
-_COOKIE_PAIR = re.compile(r"([^=;\s]+)=([^;]*)")
+_COOKIE_PAIR = re.compile(r"([^=;\s]+)=([^;\r\n]*)")
+_NETSCAPE_COOKIE_LINE = re.compile(
+	r"^(?:#HttpOnly_)?([^\s#]+)\s+(TRUE|FALSE)\s+(\S+)\s+(TRUE|FALSE)\s+(\d+)\s+([^\s=]+)\s*(.*)$",
+	re.IGNORECASE,
+)
+_TSV_NAME_RE = re.compile(r"^[\w.\-]+$")
+_ALLOWED_COOKIE_DOMAINS = ("google.com", "gemini.google.com", "accounts.google.com")
 _PSID_KEYS = ("__Secure-1PSID", "__Secure-3PSID")
 _PSIDTS_KEYS = ("__Secure-1PSIDTS", "__Secure-3PSIDTS")
+
+
+def _is_allowed_cookie_domain(domain: str) -> bool:
+	cleaned = (domain or "").strip().lstrip(".").lower()
+	if not cleaned:
+		return True
+	return any(cleaned == d or cleaned.endswith("." + d) for d in _ALLOWED_COOKIE_DOMAINS)
+
+
+def _iter_structured_cookie_pairs(text: str) -> Optional[List[tuple[str, str]]]:
+	"""识别 JSON / Netscape cookies.txt / DevTools 制表符复制格式；不命中则返回 None。"""
+	stripped = text.strip()
+	if stripped.startswith("[") or stripped.startswith("{"):
+		try:
+			payload = json.loads(stripped)
+			items = None
+			if isinstance(payload, list):
+				items = payload
+			elif isinstance(payload, dict):
+				if isinstance(payload.get("cookies"), list):
+					items = payload["cookies"]
+				elif all(isinstance(k, str) and isinstance(v, (str, int, float)) for k, v in payload.items()):
+					return [(k.strip(), str(v).strip()) for k, v in payload.items() if k.strip() and str(v).strip()]
+			if isinstance(items, list):
+				pairs: List[tuple[str, str]] = []
+				for item in items:
+					if not isinstance(item, dict):
+						continue
+					if not _is_allowed_cookie_domain(str(item.get("domain") or "")):
+						continue
+					name = str(item.get("name") or "").strip()
+					value = str(item.get("value") or "").strip()
+					if name and value:
+						pairs.append((name, value))
+				return pairs
+		except Exception:
+			pass
+
+	lines = [line.strip("\r") for line in text.splitlines() if line.strip()]
+	if not lines:
+		return None
+
+	has_netscape_header = any(line.lstrip().startswith("# Netscape HTTP Cookie File") for line in lines)
+	pairs = []
+	structured_hits = 0
+	for raw_line in lines:
+		line = raw_line.strip()
+		if not line:
+			continue
+		m = _NETSCAPE_COOKIE_LINE.match(line)
+		if m:
+			structured_hits += 1
+			domain, _flag, _path, _secure, _exp, name, value = m.groups()
+			value = value.strip()
+			if name and value and _is_allowed_cookie_domain(domain):
+				pairs.append((name.strip(), value))
+			continue
+		if line.startswith("#"):
+			continue
+		if "\t" in raw_line:
+			cols = raw_line.split("\t")
+			name = cols[0].strip()
+			value = cols[1].strip() if len(cols) >= 2 else ""
+			if name and _TSV_NAME_RE.match(name):
+				structured_hits += 1
+				domain = cols[2].strip() if len(cols) >= 3 else ""
+				if domain and "." in domain and not _is_allowed_cookie_domain(domain):
+					continue
+				if value:
+					pairs.append((name, value))
+
+	if structured_hits > 0 or has_netscape_header:
+		return pairs
+	return None
 
 
 def split_cookie_bundle(*values: str) -> tuple:
 	"""把「浏览器里复制的一整段 Cookie」或分开的 1PSID/1PSIDTS 归一成 (psid, psidts, extras)。
 
+	支持 HTTP 请求头 ``k=v; k2=v2``、Netscape ``cookies.txt``、Cookie-Editor JSON 数组
+	以及 DevTools Cookies 表格制表符文本。
 	Google 多账号会话除了 1PSID/1PSIDTS，还要 OSID / __Secure-OSID / SID / SAPISID 这些
 	cookie 才能选中正确的登录态；只发前两个会被重定向到 accounts.google.com 登录页，
 	表现为「Cookie 保存成功但请求一直挂」。这里把整段都收下来，额外的放进 extras。
 	"""
-	psid = psidts = ""
+	psid_1 = psid_3 = ""
+	psidts_1 = psidts_3 = ""
 	extras: dict = {}
+
+	def _record(name: str, value: str) -> None:
+		nonlocal psid_1, psid_3, psidts_1, psidts_3
+		if not name or not value:
+			return
+		if name == "__Secure-1PSID":
+			psid_1 = psid_1 or value
+		elif name == "__Secure-3PSID":
+			psid_3 = psid_3 or value
+			extras[name] = value
+		elif name == "__Secure-1PSIDTS":
+			psidts_1 = psidts_1 or value
+		elif name == "__Secure-3PSIDTS":
+			psidts_3 = psidts_3 or value
+			extras[name] = value
+		else:
+			extras[name] = value
+
 	for raw in values:
 		text = (raw or "").strip()
 		if not text:
 			continue
-		if "=" in text:
-			for name, value in _COOKIE_PAIR.findall(text):
-				name, value = name.strip(), value.strip()
-				if name in _PSID_KEYS:
-					psid = psid or value
-				elif name in _PSIDTS_KEYS:
-					psidts = psidts or value
-				elif name:
-					extras[name] = value
-		elif not psid:
-			psid = text
-		elif not psidts:
-			psidts = text
+		structured = _iter_structured_cookie_pairs(text)
+		if structured is not None:
+			for name, value in structured:
+				_record(name, value)
+			continue
+		header_text = re.sub(r"^cookie\s*:\s*", "", text, flags=re.IGNORECASE)
+		if "=" in header_text:
+			for name, value in _COOKIE_PAIR.findall(header_text):
+				_record(name.strip(), value.strip())
+		elif not psid_1:
+			psid_1 = text
+		elif not psidts_1:
+			psidts_1 = text
+
+	psid = psid_1 or psid_3
+	psidts = psidts_1 or psidts_3
+	if not psid_1 and psid_3:
+		extras.pop("__Secure-3PSID", None)
+	if not psidts_1 and psidts_3:
+		extras.pop("__Secure-3PSIDTS", None)
 	return psid, psidts, extras
 
 
@@ -213,6 +321,29 @@ def mask_email(value: str) -> str:
 		return ""
 	head = local[0]
 	return f"{head}***@{domain}"
+
+
+_HTML_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_IGNORED_EMAIL_DOMAINS = ("google.com", "accounts.google.com", "gstatic.com", "googleapis.com", "googleusercontent.com")
+_ASSET_TLDS = {
+	"png", "jpg", "jpeg", "gif", "webp", "svg", "ico",
+	"css", "js", "mjs", "map", "woff", "woff2", "ttf", "eot",
+	"json", "xml", "wasm", "html",
+}
+
+
+def extract_email_from_html(text: str) -> str:
+	"""从 Gemini 网页 HTML 里提取真实登录邮箱，跳过静态资源名（如 icon@2x.png）与内部域名。"""
+	for candidate in _HTML_EMAIL_RE.findall(text or ""):
+		lowered = candidate.lower()
+		_, _, domain = lowered.partition("@")
+		tld = domain.rsplit(".", 1)[-1]
+		if tld in _ASSET_TLDS:
+			continue
+		if any(domain == d or domain.endswith("." + d) for d in _IGNORED_EMAIL_DOMAINS):
+			continue
+		return candidate
+	return ""
 
 
 @dataclass(frozen=True)
@@ -589,6 +720,9 @@ class ClientSlot:
 		self.keeper_status = "active"
 		self.keeper_excluded = False
 		self.tier = "unknown"  # free | paid | unknown，由 Cookie Keeper 或探测得知
+		self.tier_label = ""
+		self.email = ""
+		self.quota_cache: Optional[Dict[str, Any]] = None
 
 	def quota_cooldown_for(self, quota_bucket: Optional[str] = None, now: Optional[float] = None) -> float:
 		ts = time.time() if now is None else float(now)
@@ -808,6 +942,10 @@ class CookiePool:
 			slot.keeper_status = acc.status
 			if acc.tier and acc.tier != slot.tier:
 				slot.tier = acc.tier
+			if acc.tier_label and acc.tier_label != slot.tier_label:
+				slot.tier_label = acc.tier_label
+			if acc.email and acc.email != slot.email:
+				slot.email = acc.email
 			if acc.status == "auth_failed":
 				slot.auth_failed = True
 				slot.last_error = acc.last_error or "Cookie Keeper 报告登录已失效"
@@ -1120,6 +1258,8 @@ class CookiePool:
 					slot.last_error = ""
 					slot.last_activity_at = time.time()
 					self._learn_tier(slot, client)
+					if not slot.email:
+						self._schedule_learn_email(slot, client)
 					mode_note = "由 Cookie Keeper 托管" if not use_auto_refresh else (
 						f"自动轮换{'进行中' if self._refresh_alive(client) else '未启动'}"
 					)
@@ -1192,6 +1332,8 @@ class CookiePool:
 		"""
 		view = quota_view(client) or {}
 		label = str(view.get("tier") or "").strip()
+		if view:
+			slot.quota_cache = view
 		normalized = "unknown"
 		low = label.lower()
 		if low:
@@ -1201,6 +1343,8 @@ class CookiePool:
 		if normalized != slot.tier:
 			logger.info("账号 %s 档位识别为 %s（%s）", slot.entry.name, normalized, label or "?")
 			slot.tier = normalized
+		if label and label != slot.tier_label:
+			slot.tier_label = label
 		if self.keeper_client is not None and label:
 			asyncio.create_task(self._push_tier(slot.entry.psid, label))
 
@@ -1209,6 +1353,35 @@ class CookiePool:
 			await self.keeper_client.set_tier(psid, label)
 		except Exception as e:
 			logger.debug("回写账号档位失败：%s", e)
+
+	def _schedule_learn_email(self, slot: ClientSlot, client: GeminiClient) -> None:
+		try:
+			loop = asyncio.get_running_loop()
+		except RuntimeError:
+			return
+		loop.create_task(self._learn_email(slot, client))
+
+	async def _learn_email(self, slot: ClientSlot, client: GeminiClient) -> None:
+		if slot.email:
+			return
+		http_client = getattr(client, "client", None)
+		if http_client is None or not hasattr(http_client, "get"):
+			return
+		try:
+			response = await http_client.get("https://gemini.google.com/app")
+			email = extract_email_from_html(getattr(response, "text", "") or "")
+		except Exception as e:
+			logger.debug("读取账号 %s 邮箱失败：%s", slot.entry.name, e)
+			return
+		if not email:
+			return
+		slot.email = email
+		logger.info("账号 %s 邮箱识别为 %s", slot.entry.name, mask_email(email))
+		if self.keeper_client is not None:
+			try:
+				await self.keeper_client.set_email(slot.entry.psid, email)
+			except Exception as e:
+				logger.debug("回写账号邮箱失败：%s", e)
 
 	def _next_cooldown_gap(
 		self,
@@ -1340,10 +1513,13 @@ class CookiePool:
 				{
 					"index": slot.index,
 					"label": slot.entry.name,
+					"email": slot.email,
+					"email_masked": mask_email(slot.email) if slot.email else "",
 					"psid_masked": mask_secret(slot.entry.psid),
 					"initialized": slot.client is not None,
 					"auth_failed": slot.auth_failed,
 					"tier": slot.tier,
+					"tier_label": slot.tier_label,
 					"keeper_status": slot.keeper_status if self.keeper_client is not None else None,
 					"keeper_version": slot.keeper_version if self.keeper_client is not None else None,
 					"keeper_excluded": slot.keeper_excluded if self.keeper_client is not None else False,
@@ -1357,7 +1533,7 @@ class CookiePool:
 						if until > now
 					},
 					"last_error": slot.last_error,
-					"quota": quota_view(slot.client),
+					"quota": quota_view(slot.client) or slot.quota_cache,
 				}
 			)
 		return rows

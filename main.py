@@ -10,6 +10,7 @@ import os
 import re
 import secrets
 import shutil
+import sqlite3
 import tempfile
 import time
 import uuid
@@ -44,10 +45,12 @@ from cookie_pool import (
 	CookiePoolUnavailable,
 	QuotaExhaustedError,
 	drop_sdk_cookie_cache,
+	extract_email_from_html,
 	is_quota_exhausted_error,
 	is_transient_network_failure,
 	load_cookie_entries,
 	load_extra_cookies,
+	mask_secret,
 	quota_bucket_for_spec,
 )
 from gemini_markdown import LinkLabelStream, repair_link_labels
@@ -1162,14 +1165,27 @@ def build_keeper_client():
 	)
 
 
-async def push_cookie_to_keeper(*, psid: str, psidts: str, extras: Optional[Dict[str, str]] = None, label: str = "") -> Optional[bool]:
+async def push_cookie_to_keeper(
+	*,
+	psid: str,
+	psidts: str,
+	extras: Optional[Dict[str, str]] = None,
+	label: str = "",
+	validate_login: bool = False,
+) -> Optional[bool]:
 	pool = gemini_pool
 	client = getattr(pool, "keeper_client", None) if pool is not None else None
 	if client is None:
 		client = build_keeper_client()
 	if client is None:
 		return None
-	return await client.push_cookie(psid=psid, psidts=psidts, extras=extras, label=label)
+	return await client.push_cookie(
+		psid=psid,
+		psidts=psidts,
+		extras=extras,
+		label=label,
+		validate_login=validate_login,
+	)
 
 
 async def get_gemini_pool() -> CookiePool:
@@ -1184,8 +1200,9 @@ async def get_gemini_pool() -> CookiePool:
 
 		keeper_client = build_keeper_client()
 		entries: List[CookieEntry] = []
+		keeper_accounts: List[Any] = []
 		if keeper_client is not None:
-			keeper_accounts = await keeper_client.fetch_accounts()
+			keeper_accounts = await keeper_client.fetch_accounts(include_standby=True)
 			if keeper_accounts:
 				entries = [CookieEntry(acc.psid, acc.psidts, acc.label) for acc in keeper_accounts]
 
@@ -1217,6 +1234,19 @@ async def get_gemini_pool() -> CookiePool:
 			cooldown_wait=COOKIE_COOLDOWN_WAIT,
 		)
 		if keeper_client is not None:
+			by_psid = {acc.psid: acc for acc in keeper_accounts}
+			for slot in pool.slots:
+				acc = by_psid.get(slot.entry.psid)
+				if acc is None:
+					continue
+				slot.tier = acc.tier or slot.tier
+				slot.tier_label = acc.tier_label or slot.tier_label
+				slot.email = acc.email or slot.email
+				slot.keeper_version = acc.version
+				slot.keeper_status = acc.status
+				if acc.standby:
+					slot.keeper_excluded = True
+					slot.last_error = "账号在 Cookie Keeper 中已设为 standby 或已移除"
 			await pool.sync_from_keeper()
 		gemini_pool = pool
 		logger.info(
@@ -1230,16 +1260,14 @@ async def get_gemini_pool() -> CookiePool:
 
 def model_requires_paid(spec: Optional[ModelSpec]) -> bool:
 	"""这个模型是否必须付费账号：Neon/Carbon 仍需付费档；4 Hydrogen Task 免费号也已支持。"""
-	if spec is None:
-		return False
-	return spec.mode in (3, 8)
+	from gemini_models import model_requires_paid as _model_requires_paid
+	return _model_requires_paid(spec)
 
 
 def model_requires_free(spec: Optional[ModelSpec]) -> bool:
 	"""4 Hydrogen 普通问答是否限制只发免费号（默认开启，由 HYDROGEN_FREE_ONLY 控制）。"""
-	if not HYDROGEN_FREE_ONLY or spec is None or model_requires_paid(spec) or spec.feature:
-		return False
-	return spec.hex_id == HEX_HYDROGEN_4 or spec.name.startswith("gemini-4-hydrogen")
+	from gemini_models import model_requires_free as _model_requires_free
+	return _model_requires_free(spec, hydrogen_free_only=HYDROGEN_FREE_ONLY)
 
 
 async def acquire_lease(
@@ -1337,27 +1365,10 @@ async def fetch_account_email(client) -> str:
 	except Exception:
 		return ""
 
-	for candidate in re.findall(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", text):
-		lowered = candidate.lower()
-		if lowered.endswith("@google.com"):
-			continue
-		return candidate
-	return ""
+	return extract_email_from_html(text)
 
 
-async def fetch_live_quota() -> Optional[Dict[str, Any]]:
-	"""用临时客户端拉一次账号额度/套餐（池里的客户端状态可能不干净，单独建一个最稳）。"""
-	global LAST_QUOTA
-
-	psid, psidts = SECURE_1PSID, SECURE_1PSIDTS
-	slot_extras: Dict[str, str] = {}
-	pool = gemini_pool
-	if pool is not None and pool.slots:
-		slot = next((s for s in pool.slots if s.keeper_status != "auth_failed"), pool.slots[0])
-		psid = slot.entry.psid or psid
-		psidts = slot.entry.psidts or psidts
-		slot_extras = dict(slot.extras or {})
-
+async def _fetch_quota_for_credentials(psid: str, psidts: str, slot_extras: Optional[Dict[str, str]] = None) -> Optional[Dict[str, Any]]:
 	if not psid or not psidts:
 		return None
 
@@ -1367,7 +1378,8 @@ async def fetch_live_quota() -> Optional[Dict[str, Any]]:
 	client = GeminiClient(psid, psidts, proxy=GEMINI_PROXY)
 	try:
 		extras = load_extra_cookies()
-		extras.update(slot_extras)
+		if slot_extras:
+			extras.update(slot_extras)
 		if extras:
 			client.cookies = extras
 		await client.init(timeout=30, auto_close=False, auto_refresh=False)
@@ -1384,10 +1396,7 @@ async def fetch_live_quota() -> Optional[Dict[str, Any]]:
 		if email:
 			view["email"] = email
 			view["email_masked"] = mask_email(email)
-		if view:
-			LAST_QUOTA = view
-			return view
-		return None
+		return view or None
 	except Exception as e:
 		logger.warning("拉取账号额度失败：%s", e)
 		return None
@@ -1396,6 +1405,57 @@ async def fetch_live_quota() -> Optional[Dict[str, Any]]:
 			await client.close()
 		except Exception:
 			pass
+
+
+async def fetch_all_slot_quotas(pool: Optional[CookiePool]) -> int:
+	"""并发拉取各账号额度、套餐档位与真实邮箱，更新槽位快照并回写 Cookie Keeper。"""
+	global LAST_QUOTA
+	if pool is None or not getattr(pool, "slots", None):
+		return 0
+	ok_count = 0
+	keeper = getattr(pool, "keeper_client", None)
+	active_slots = [s for s in list(pool.slots) if s.keeper_status != "auth_failed"]
+	if not active_slots:
+		return 0
+	views = await asyncio.gather(
+		*[_fetch_quota_for_credentials(s.entry.psid, s.entry.psidts, dict(s.extras or {})) for s in active_slots],
+		return_exceptions=True,
+	)
+	for slot, view in zip(active_slots, views):
+		if isinstance(view, BaseException) or not view:
+			continue
+		ok_count += 1
+		slot.quota_cache = view
+		LAST_QUOTA = view
+		tier_label = str(view.get("tier") or "").strip()
+		if tier_label:
+			slot.tier_label = tier_label
+			low = tier_label.lower()
+			if "ultra" in low or "pro" in low:
+				slot.tier = "paid"
+			elif "free" in low:
+				slot.tier = "free"
+			if keeper is not None:
+				await keeper.set_tier(slot.entry.psid, tier_label)
+		email = str(view.get("email") or "").strip()
+		if email:
+			slot.email = email
+			if keeper is not None:
+				await keeper.set_email(slot.entry.psid, email)
+	return ok_count
+
+
+async def fetch_live_quota() -> Optional[Dict[str, Any]]:
+	"""用临时客户端拉一次账号额度/套餐；多账号池逐个更新各槽位缓存。"""
+	global LAST_QUOTA
+	pool = gemini_pool
+	if pool is not None and pool.slots:
+		await fetch_all_slot_quotas(pool)
+		return LAST_QUOTA
+	view = await _fetch_quota_for_credentials(SECURE_1PSID, SECURE_1PSIDTS)
+	if view:
+		LAST_QUOTA = view
+	return view
 
 
 async def reset_gemini_pool() -> None:
@@ -1800,6 +1860,96 @@ _CATCHUP_ERROR_MESSAGES = {
 }
 
 
+def _account_view_for_psid(psid: str) -> Dict[str, str]:
+	"""把 psid 映射成面板可读的账号标识（名字 + 邮箱 + 脱敏 psid）。"""
+	pool = gemini_pool
+	slot = None
+	if psid and pool is not None:
+		slot = next((s for s in getattr(pool, "slots", []) if s.entry.psid == psid), None)
+	return {
+		"account": slot.entry.name if slot is not None else "",
+		"account_email": (slot.email if slot is not None else ""),
+		"account_psid_masked": mask_secret(psid) if psid else "",
+	}
+
+
+def catchup_runtime_snapshot() -> List[Dict[str, Any]]:
+	"""列出正在跑的 catchup 任务，并标出各自当前承接的账号。
+
+	``_INFLIGHT_CATCHUP`` 是唯一能反映"此刻真的在生成"的地方：会话断点要等整轮
+	确认后才落库，光看数据库分不清"正在跑"和"跑完了没再动"。
+	"""
+	now = time.time()
+	rows: List[Dict[str, Any]] = []
+	for _key, task in list(_INFLIGHT_CATCHUP.items()):
+		if task.done():
+			continue
+		meta = getattr(task, "_catchup_meta", None) or {}
+		worker = getattr(task, "_catchup_worker", None)
+		lease = getattr(worker, "lease", None) if worker is not None else None
+		psid = getattr(lease, "psid", None) if lease is not None else None
+		stats = dict(getattr(worker, "stats", {}) or {}) if worker is not None else {}
+		started_at = float(meta.get("started_at") or 0.0)
+		rows.append({
+			"request_id": meta.get("request_id") or "-",
+			"model": meta.get("model") or "-",
+			"stream": bool(meta.get("stream")),
+			"started_at": started_at,
+			"elapsed": round(max(0.0, now - (started_at or now)), 1),
+			"session_cid": stats.get("session_cid") or "",
+			"session_event": stats.get("session_event") or "",
+			**_account_view_for_psid(psid or ""),
+			"account_bound": bool(psid),
+		})
+	rows.sort(key=lambda item: item["started_at"])
+	return rows
+
+
+def catchup_sessions_snapshot(limit: int = 60) -> List[Dict[str, Any]]:
+	"""列出会话断点库里的任务，标出归属账号与是否悬空待续。"""
+	db_path = str(TASK_CATCHUP_DB or "")
+	if not db_path or not os.path.isfile(db_path):
+		return []
+	pool = gemini_pool
+	fingerprints = {}
+	if pool is not None:
+		for slot in getattr(pool, "slots", []):
+			fingerprints[transcript_digest(slot.entry.psid)] = slot.entry.psid
+
+	conn = sqlite3.connect(db_path, timeout=10)
+	conn.row_factory = sqlite3.Row
+	now = time.time()
+	rows: List[Dict[str, Any]] = []
+	try:
+		cursor = conn.execute(
+			"SELECT session_key,pool_scope,account_fingerprint,metadata_json,updated_at,"
+			"pending_json,receipt_json FROM task_checkpoints ORDER BY updated_at DESC LIMIT ?",
+			(int(limit),),
+		)
+		for row in cursor.fetchall():
+			fingerprint = row["account_fingerprint"] or ""
+			psid = fingerprints.get(fingerprint, "")
+			view = _account_view_for_psid(psid)
+			metadata = json.loads(row["metadata_json"]) if row["metadata_json"] else None
+			pending = json.loads(row["pending_json"]) if row["pending_json"] else None
+			rows.append({
+				"session_key": row["session_key"],
+				"session_cid": (metadata[0] if metadata else ""),
+				"scope": (row["pool_scope"] or "")[:12],
+				"pending": bool(pending),
+				"pending_age": round(max(0.0, now - float((pending or {}).get("created_at") or 0)), 1) if pending else 0.0,
+				"updated_at": float(row["updated_at"] or 0.0),
+				"age": round(max(0.0, now - float(row["updated_at"] or now)), 1),
+				"account": view["account"],
+				"account_email": view["account_email"],
+				"account_psid_masked": view["account_psid_masked"],
+				"account_bound": bool(psid),
+			})
+	finally:
+		conn.close()
+	return rows
+
+
 async def create_catchup_completion(request, spec, api_key, completion_id, created_time, base_url):
 	# 一个 API key 对应一个信任域。请求体内的 user 与会话 id 不参与授权。
 	scope = hmac.new(api_key.encode(), b"gemi2api/task-catchup/v1", hashlib.sha256).hexdigest()
@@ -1856,6 +2006,15 @@ async def create_catchup_completion(request, spec, api_key, completion_id, creat
 
 		new_task = asyncio.create_task(_run_catchup())
 		new_task._catchup_worker = worker
+		new_task._catchup_meta = {
+			"request_id": req_id,
+			"model": request.model,
+			"feature": spec.feature,
+			"started_at": time.time(),
+			"scope": scope,
+			"request_hash": request_hash,
+			"stream": bool(request.stream),
+		}
 		_INFLIGHT_CATCHUP[inflight_key] = new_task
 		return new_task, worker
 

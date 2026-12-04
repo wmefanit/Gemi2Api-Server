@@ -478,18 +478,44 @@ def _strip_json_comments(text: str) -> str:
 	return "".join(out)
 
 
+_NEXT_JSON_KEY_RE = re.compile(r'"(?:\\.|[^"\\])*"\s*:')
+
+
 def _repair_unescaped_quotes(text: str) -> str:
-	"""兜底修复：字符串内部未转义的双引号（后面不跟 , } ] : 或结尾时转义为 \\"）。"""
+	"""兜底修复：字符串内部未转义的双引号（结合括号栈与后继语法判断是否为真闭合）。"""
 	out: List[str] = []
 	in_string = False
+	string_is_key = False
+	stack: List[str] = []
+	expect_key: List[bool] = []
 	i = 0
 	n = len(text)
+
+	def _skip_ws(pos: int) -> int:
+		while pos < n and text[pos] in " \t\r\n":
+			pos += 1
+		return pos
+
 	while i < n:
 		ch = text[i]
 		if not in_string:
 			out.append(ch)
-			if ch == '"':
+			if ch == "{":
+				stack.append("{")
+				expect_key.append(True)
+			elif ch == "[":
+				stack.append("[")
+				expect_key.append(False)
+			elif ch in "}]" and stack:
+				stack.pop()
+				expect_key.pop()
+			elif ch == ":" and stack and stack[-1] == "{":
+				expect_key[-1] = False
+			elif ch == "," and stack and stack[-1] == "{":
+				expect_key[-1] = True
+			elif ch == '"':
 				in_string = True
+				string_is_key = bool(stack and stack[-1] == "{" and expect_key[-1])
 			i += 1
 			continue
 		if ch == "\\" and i + 1 < n:
@@ -498,12 +524,32 @@ def _repair_unescaped_quotes(text: str) -> str:
 			i += 2
 			continue
 		if ch == '"':
-			j = i + 1
-			while j < n and text[j] in " \t\r\n":
-				j += 1
-			if j >= n or text[j] in ",}]:":
+			j = _skip_ws(i + 1)
+			is_real_close = False
+			if j >= n:
+				is_real_close = True
+			elif string_is_key:
+				is_real_close = text[j] == ":"
+			else:
+				next_ch = text[j]
+				if next_ch == ",":
+					k = _skip_ws(j + 1)
+					if k >= n:
+						is_real_close = True
+					elif stack and stack[-1] == "{":
+						is_real_close = text[k] == "}" or bool(_NEXT_JSON_KEY_RE.match(text, k))
+					elif stack and stack[-1] == "[":
+						is_real_close = text[k] in '"]{[tfn0123456789-'
+				elif next_ch == "}" and stack and stack[-1] == "{":
+					k = _skip_ws(j + 1)
+					is_real_close = k >= n or text[k] in ",}]"
+				elif next_ch == "]" and stack and stack[-1] == "[":
+					k = _skip_ws(j + 1)
+					is_real_close = k >= n or text[k] in ",}]"
+			if is_real_close:
 				out.append(ch)
 				in_string = False
+				string_is_key = False
 			else:
 				out.append('\\"')
 			i += 1

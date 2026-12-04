@@ -518,7 +518,75 @@ def test_confirm_probe_retries_before_auth_failed_and_stepped_recheck(tmp_path, 
 		page = client.get("/")
 		assert page.status_code == 200
 		assert "Cookie Keeper 账号状态面板" in page.text
-		transport.probe_results = [ProbeResult(status_code=200, authenticated=True, has_snlm0e=True)]
+		assert "act(''" not in page.text
+		assert "confirm('确定删除？')" not in page.text or "confirm(\\'确定删除？\\')" in page.text
+		transport.probe_results = [ProbeResult(status_code=200, authenticated=True, has_snlm0e=True, email="alice@gmail.com")]
 		recheck = client.post("/v1/cookies/psid-1/recheck", headers={"Authorization": "Bearer t"})
 		assert recheck.status_code == 200
 		assert recheck.json()["action"] == "recovered"
+		assert recheck.json()["account"]["email_masked"] == "a***@gmail.com"
+		lbl = client.post("/v1/cookies/psid-1/label", headers={"Authorization": "Bearer t"}, json={"label": "alice-pro"})
+		assert lbl.status_code == 200
+		assert lbl.json()["label"] == "alice-pro"
+		sb = client.post("/v1/cookies/psid-1/standby", headers={"Authorization": "Bearer t"}, json={"standby": True})
+		assert sb.status_code == 200
+		assert sb.json()["standby"] is True
+		h = client.get("/health").json()
+		assert h["standby"] == 1
+		assert h["accounts"][0]["email_masked"] == "a***@gmail.com"
+
+
+def test_split_cookie_bundle_supports_netscape_json_tsv_and_header():
+	from cookie_pool import split_cookie_bundle
+
+	netscape = "\n".join([
+		"# Netscape HTTP Cookie File",
+		"# This is a generated file!",
+		"",
+		".google.com\tTRUE\t/\tFALSE\t1829163226\tSID\tsid-val",
+		"#HttpOnly_.google.com\tTRUE\t/\tTRUE\t1829163226\t__Secure-1PSID\tpsid-1",
+		".google.com\tTRUE\t/\tTRUE\t1829163226\t__Secure-3PSID\tpsid-3",
+		"gemini.google.com\tFALSE\t/\tTRUE\t1830957222\tOSID\tosid-val",
+		"gemini.google.com\tFALSE\t/\tTRUE\t1830957222\t__Secure-OSID\tsec-osid-val",
+		"gemini.google.com\tFALSE\t/\tTRUE\t1797261224\tCOMPASS\tgwus-pd=CjYACWuJV6",
+		".example.com\tTRUE\t/\tFALSE\t1829163226\tEVIL\tignore-me",
+		".google.com\tTRUE\t/\tTRUE\t1827933869\t__Secure-1PSIDTS\tts-1",
+		".google.com\tTRUE\t/\tTRUE\t1827933869\t__Secure-3PSIDTS\tts-3",
+	])
+	psid, psidts, extras = split_cookie_bundle(netscape)
+	assert psid == "psid-1"
+	assert psidts == "ts-1"
+	assert extras["SID"] == "sid-val"
+	assert extras["OSID"] == "osid-val"
+	assert extras["__Secure-OSID"] == "sec-osid-val"
+	assert extras["COMPASS"] == "gwus-pd=CjYACWuJV6"
+	assert extras["__Secure-3PSID"] == "psid-3"
+	assert extras["__Secure-3PSIDTS"] == "ts-3"
+	assert "EVIL" not in extras
+
+	json_export = json.dumps([
+		{"name": "__Secure-3PSID", "value": "psid-3", "domain": ".google.com"},
+		{"name": "__Secure-1PSID", "value": "psid-1", "domain": ".google.com"},
+		{"name": "__Secure-1PSIDTS", "value": "ts-1", "domain": ".google.com"},
+		{"name": "OSID", "value": "osid-json", "domain": "gemini.google.com"},
+		{"name": "OTHER", "value": "x", "domain": "evil.com"},
+	])
+	psid, psidts, extras = split_cookie_bundle(json_export)
+	assert psid == "psid-1"
+	assert psidts == "ts-1"
+	assert extras["OSID"] == "osid-json"
+	assert "OTHER" not in extras
+
+	tsv = "\n".join([
+		"__Secure-1PSID\tpsid-tsv\t.google.com\t/",
+		"__Secure-1PSIDTS\tts-tsv\t.google.com\t/",
+		"SAPISID\tsapi-tsv\t.google.com\t/",
+	])
+	psid, psidts, extras = split_cookie_bundle(tsv)
+	assert (psid, psidts, extras) == ("psid-tsv", "ts-tsv", {"SAPISID": "sapi-tsv"})
+
+	header = "Cookie: __Secure-1PSID=psid-hdr; COMPASS=gwus-pd=abc; __Secure-1PSIDTS=ts-hdr; OSID=osid-hdr"
+	psid, psidts, extras = split_cookie_bundle(header)
+	assert psid == "psid-hdr"
+	assert psidts == "ts-hdr"
+	assert extras == {"COMPASS": "gwus-pd=abc", "OSID": "osid-hdr"}

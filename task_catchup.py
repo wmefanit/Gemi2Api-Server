@@ -13,7 +13,7 @@ from cookie_pool import (
     QuotaExhaustedError,
     quota_bucket_for_spec,
 )
-from gemini_models import BUILTIN_MODELS, FEATURE_TASK, HEX_HYDROGEN_4, build_model_arg
+from gemini_models import BUILTIN_MODELS, FEATURE_TASK, build_model_arg, model_requires_free, model_requires_paid
 from gemini_tools import parse_tool_calls
 from pa_task_session import PaTaskSession
 from task_readback import ABSENT, completed_turn
@@ -106,15 +106,7 @@ class CatchupRequest:
 
     def _tier_requirements(self):
         raw_spec = getattr(self, 'spec', None)
-        requires_paid = getattr(raw_spec, 'mode', None) in (3, 8)
-        if requires_paid or raw_spec is None or getattr(raw_spec, 'feature', 0):
-            return requires_paid, False
-        free_only = os.environ.get('HYDROGEN_FREE_ONLY', 'true').lower() == 'true'
-        is_hydrogen = (
-            getattr(raw_spec, 'hex_id', None) == HEX_HYDROGEN_4
-            or str(getattr(raw_spec, 'name', '')).startswith('gemini-4-hydrogen')
-        )
-        return False, bool(free_only and is_hydrogen)
+        return model_requires_paid(raw_spec), model_requires_free(raw_spec)
 
     async def _acquire(self, owner=None, extra_exclude=None):
         pool = await self._pool()
@@ -134,7 +126,7 @@ class CatchupRequest:
                     if callable(quota_fn) and quota_fn(quota_bucket, now) > now:
                         reason = 'original_account_quota_exhausted'
                     break
-        # 免费号没有 Task 能力；4 Hydrogen 在 HYDROGEN_FREE_ONLY 时仅发免费号
+        # Neon/Carbon 仍需付费档；4 Hydrogen Task 免费号与付费号均可，普通问答在 HYDROGEN_FREE_ONLY 时仅发免费号
         requires_paid, requires_free = self._tier_requirements()
         while configured - excluded:
             try:

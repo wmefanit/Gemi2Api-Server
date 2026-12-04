@@ -23,8 +23,10 @@ class KeeperAccount:
 	psidts: str
 	extras: Dict[str, str] = field(default_factory=dict)
 	label: str = ""
+	email: str = ""
 	tier: str = "unknown"
 	tier_label: str = ""
+	standby: bool = False
 	status: str = "active"
 	version: int = 1
 	last_rotated_at: float = 0.0
@@ -48,8 +50,10 @@ class KeeperAccount:
 			psidts=psidts,
 			extras=extras,
 			label=str(raw.get("label") or ""),
+			email=str(raw.get("email") or ""),
 			tier=str(raw.get("tier") or "unknown"),
 			tier_label=str(raw.get("tier_label") or ""),
+			standby=bool(raw.get("standby") or False),
 			status=str(raw.get("status") or "active"),
 			version=int(raw.get("version") or 1),
 			last_rotated_at=float(raw.get("last_rotated_at") or 0.0),
@@ -144,12 +148,15 @@ class CookieKeeperClient:
 			self._last_snapshot = loaded
 		return loaded
 
-	async def fetch_accounts(self) -> List[KeeperAccount]:
+	async def fetch_accounts(self, *, include_standby: bool = False) -> List[KeeperAccount]:
 		try:
+			params = {"include_unhealthy": "true"}
+			if include_standby:
+				params["include_standby"] = "true"
 			async with self._make_http_client() as client:
 				resp = await client.get(
 					f"{self.base_url}/v1/cookies",
-					params={"include_unhealthy": "true"},
+					params=params,
 					headers=self._headers(),
 				)
 				resp.raise_for_status()
@@ -237,6 +244,56 @@ class CookieKeeperClient:
 					f"{self.base_url}/v1/cookies/{quote(psid, safe='')}/tier",
 					headers=self._headers(),
 					json={"tier_label": tier_label},
+				)
+				resp.raise_for_status()
+			self.reachable = True
+			return True
+		except Exception as exc:
+			self.last_error = str(exc)[:300]
+			return False
+
+	async def set_standby(self, psid: str, standby: bool) -> bool:
+		"""切换账号在 Cookie Keeper 中的仅挂机（standby）状态。"""
+		try:
+			async with self._make_http_client() as client:
+				resp = await client.post(
+					f"{self.base_url}/v1/cookies/{quote(psid, safe='')}/standby",
+					headers=self._headers(),
+					json={"standby": bool(standby)},
+				)
+				resp.raise_for_status()
+			self.reachable = True
+			return True
+		except Exception as exc:
+			self.last_error = str(exc)[:300]
+			return False
+
+	async def set_email(self, psid: str, email: str) -> bool:
+		"""回写账号真实邮箱给 Cookie Keeper 持久化。"""
+		if not email or "@" not in email:
+			return False
+		try:
+			async with self._make_http_client() as client:
+				resp = await client.post(
+					f"{self.base_url}/v1/cookies/{quote(psid, safe='')}/email",
+					headers=self._headers(),
+					json={"email": email},
+				)
+				resp.raise_for_status()
+			self.reachable = True
+			return True
+		except Exception as exc:
+			self.last_error = str(exc)[:300]
+			return False
+
+	async def set_label(self, psid: str, label: str) -> bool:
+		"""更新账号在 Cookie Keeper 中的备注名。"""
+		try:
+			async with self._make_http_client() as client:
+				resp = await client.post(
+					f"{self.base_url}/v1/cookies/{quote(psid, safe='')}/label",
+					headers=self._headers(),
+					json={"label": label},
 				)
 				resp.raise_for_status()
 			self.reachable = True

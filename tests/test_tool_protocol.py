@@ -88,6 +88,27 @@ def test_content_without_fence_untouched():
 	assert calls == []
 
 
+def test_unescaped_quotes_followed_by_comma_or_colon_inside_code():
+	"""复盘 2026-12-04 真实失败样本：代码片段里 \"ARG\", expr 或 \"k\": 1 不得误判为 JSON 字符串结束。"""
+	text = (
+		'```tool_call\n'
+		'{"name": "apply_patch", "arguments": {"input": "*** Begin Patch\\n'
+		' def f():\n'
+		' \tmonkeypatch.setattr(main, "TASK_CATCHUP_DB", str(tmp_path / "missing.sqlite"))\n'
+		' \tcfg = {"tier": "PRO"}'
+		'\\n*** End Patch"}}\n'
+		'```'
+	)
+	clean, calls, failures = gt.parse_tool_calls_with_diagnostics(text)
+	assert failures == []
+	assert clean == ""
+	assert len(calls) == 1
+	assert calls[0]["function"]["name"] == "apply_patch"
+	args = json.loads(calls[0]["function"]["arguments"])
+	assert '"TASK_CATCHUP_DB"' in args["input"]
+	assert '*** End Patch' in args["input"]
+
+
 # ---------------------------------------------------------------------------
 # tool_choice 与指令拼装
 # ---------------------------------------------------------------------------
