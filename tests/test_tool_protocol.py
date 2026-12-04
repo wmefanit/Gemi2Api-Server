@@ -150,3 +150,81 @@ def test_partial_prefix_len():
 	# 三个反引号本身就是标记的前缀，必须扣住等下一帧，不能先发出去
 	assert gt.partial_prefix_len("abc```", "```tool_call") == 3
 	assert gt.partial_prefix_len("abc", "```tool_call") == 0
+
+
+# ---------------------------------------------------------------------------
+# 宽松解析与未解析落盘
+# ---------------------------------------------------------------------------
+
+
+def test_relaxed_parse_literal_newline_and_nested_backticks():
+	"""字符串里夹真实换行（含嵌套 markdown ```）也能正常拆出 tool_calls。"""
+	text = (
+		'```tool_call\n'
+		'{"name": "write", "arguments": {"content": "@dataclass(frozen=True)\n'
+		'class StaticSection:\n'
+		'```python\nprint(1)\n```", "file_path": "a.py"}}\n'
+		'```'
+	)
+	clean, calls = gt.parse_tool_calls(text)
+	assert clean == ""
+	assert len(calls) == 1
+	assert calls[0]["function"]["name"] == "write"
+	args = json.loads(calls[0]["function"]["arguments"])
+	assert args["file_path"] == "a.py"
+	assert "class StaticSection:" in args["content"]
+	assert "```python" in args["content"]
+
+
+def test_relaxed_parse_invalid_escapes_trailing_commas_and_comments():
+	text = (
+		'``` tool_calls\n'
+		'// leading comment\n'
+		'{"name": "run_command", "arguments": {"command": "rg \\d+ C:\\work",},}\n'
+		'```'
+	)
+	clean, calls = gt.parse_tool_calls(text)
+	assert clean == ""
+	assert len(calls) == 1
+	args = json.loads(calls[0]["function"]["arguments"])
+	assert args["command"] == r"rg \d+ C:\work"
+
+
+def test_relaxed_parse_python_dict_multi_object_and_unescaped_quotes():
+	py_text = "```tool_call\n{'name': 'read_file', 'arguments': {'path': 'a.txt'}}\n```"
+	_, py_calls = gt.parse_tool_calls(py_text)
+	assert len(py_calls) == 1 and json.loads(py_calls[0]["function"]["arguments"]) == {"path": "a.txt"}
+
+	multi = (
+		'```tool_call\n'
+		'{"name": "read_file", "arguments": {"path": "1.txt"}}\n'
+		'{"name": "read_file", "arguments": {"path": "2.txt"}}\n'
+		'```'
+	)
+	_, multi_calls = gt.parse_tool_calls(multi)
+	assert [json.loads(c["function"]["arguments"])["path"] for c in multi_calls] == ["1.txt", "2.txt"]
+
+	inner_q = '```tool_call\n{"name": "run_command", "arguments": {"command": "echo "hello""}}\n```'
+	_, q_calls = gt.parse_tool_calls(inner_q)
+	assert len(q_calls) == 1 and json.loads(q_calls[0]["function"]["arguments"]) == {"command": 'echo "hello"'}
+
+
+def test_record_unparsed_tool_call_writes_jsonl(tmp_path, monkeypatch):
+	log_file = tmp_path / "unparsed.jsonl"
+	monkeypatch.setenv("GEMINI_UNPARSED_TOOL_CALL_LOG", str(log_file))
+	raw = "```tool_call\n{not json at all}\n```"
+	clean, calls, failures = gt.parse_tool_calls_with_diagnostics(raw)
+	assert clean == "" and calls == [] and len(failures) == 1
+	gt.record_unparsed_tool_call(
+		source="unit_test",
+		request_id="req-1",
+		model="gemini-4-hydrogen-task",
+		cid="c_abc",
+		failures=failures,
+		raw_text=raw,
+	)
+	rows = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
+	assert len(rows) == 1
+	assert rows[0]["source"] == "unit_test"
+	assert rows[0]["raw_text"] == raw
+	assert rows[0]["failures"][0]["kind"] == "decode_failed"

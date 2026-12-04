@@ -31,6 +31,10 @@ class UpstreamSoftError(ConnectionError):
     """上游返回 HTTP 200 通用兜底拒答，不能写入断点以免毒化会话。"""
 
 
+class EmptyResponseError(RuntimeError):
+    """上游最终返回物理空文本且无工具调用，无法推进会话断点。"""
+
+
 MODEL = 'gemini-4-hydrogen-task'
 MODELS = {name: BUILTIN_MODELS[name] for name in (
     MODEL, 'gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-carbon', 'gemini-4-carbon-task',
@@ -221,7 +225,7 @@ class CatchupRequest:
         if calls:
             reply['tool_calls'] = calls
         elif not text:
-            raise RuntimeError('Empty response cannot advance checkpoint')
+            raise EmptyResponseError('Empty response cannot advance checkpoint')
         response = {'model': pending['model'], 'choices': [{'message': reply,
                                                             'finish_reason': 'tool_calls' if calls else 'stop'}]}
         checkpoint = self._fields(head)
@@ -257,7 +261,11 @@ class CatchupRequest:
                 saw_clean_none = True
                 continue
             metadata, text = result
-            reply = self._commit(head, head['pending'], metadata, text)
+            try:
+                reply = self._commit(head, head['pending'], metadata, text)
+            except EmptyResponseError:
+                self.stats.update(session_event='blocked', session_reason='empty_upstream_response')
+                raise
             self.stats.update(session_event='resumed', session_reason='reconciled',
                               metadata_after=[fp(value) for value in metadata])
             return reply
@@ -289,7 +297,8 @@ class CatchupRequest:
         reply_options = self._reply_options(tools, choice)
         request_hash = digest([self.model, self.spec.hex_id, self.spec.mode, self.spec.feature, self.spec.think_wire,
                                messages, tools, choice, reply_options])
-        input_hash = digest([stamp.to_json() for stamp in transcript.stamps])
+        # 临时挂账仍按旧版输入指纹识别。链接别名仅用于确认续接位置。
+        input_hash = digest([stamp.to_json(include_link_label=False) for stamp in transcript.stamps])
         heads = self.store.list_scope(scope)
         head, offset, count, reason = locate_tail(transcript, heads)
         if (head['session_key'] if head else f'scope:{scope}') != locked_key:
@@ -342,8 +351,14 @@ class CatchupRequest:
                         if self.readback_delays == _DEFAULT_READBACK_DELAYS
                         else self.readback_delays
                     )
-                    recovered = await self._recover(pending_head, delays=retry_delays)
-                elif owner_failure == 'original_account_missing':
+                    try:
+                        recovered = await self._recover(pending_head, delays=retry_delays)
+                    except EmptyResponseError:
+                        # 上游这轮已完结但物理为空：清掉挂账并直接返回 502，避免死循环卡在 prior_request_unconfirmed。
+                        self.store.discard_pending(pending_head)
+                        self.stats['pending_discarded'] = True
+                        raise
+                elif owner_failure in ('original_account_missing', 'upstream_unauthenticated'):
                     recovered = ABSENT
                 elif exact:
                     # 原号只是临时不可用：保留 pending 让客户端 503 重试，等原号恢复后捞回，不重复发。
@@ -516,6 +531,10 @@ class CatchupRequest:
                 self.stats['anchor_messages'] = 0
                 continue
             except (Exception, asyncio.CancelledError) as error:
+                if isinstance(error, EmptyResponseError):
+                    self.store.discard_pending(head)
+                    self.stats.update(session_event='blocked', session_reason='empty_upstream_response', pending_discarded=True)
+                    raise
                 if isinstance(error, UpstreamSoftError):
                     self.store.discard_pending(head)
                     self.stats.update(session_event='blocked', session_reason='upstream_soft_error', pending_discarded=True)
@@ -528,7 +547,12 @@ class CatchupRequest:
                     if previous and observed_cid and observed_cid != previous:
                         self.stats.update(session_reason='upstream_changed_cid', observed_cid=fp(observed_cid))
                     if not isinstance(error, asyncio.CancelledError):
-                        recovered = await self._recover({**head, 'pending': pending})
+                        try:
+                            recovered = await self._recover({**head, 'pending': pending})
+                        except EmptyResponseError:
+                            self.store.discard_pending(head)
+                            self.stats['pending_discarded'] = True
+                            raise
                         if recovered is ABSENT:
                             self.store.discard_pending(head)
                             self.stats['pending_discarded'] = True

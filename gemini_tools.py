@@ -22,13 +22,26 @@ Gemini 网页端没有协议层的工具调用（StreamGenerate 里没有 functi
 
 from __future__ import annotations
 
+import ast
+from datetime import datetime
 import json
+import logging
+import os
+from pathlib import Path
 import re
 import secrets
+import threading
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+from zoneinfo import ZoneInfo
+
+logger = logging.getLogger(__name__)
 
 TOOL_FENCE_OPEN = "```tool_call"
 TOOL_FENCE_CLOSE = "```"
+_FENCE_OPEN_RE = re.compile(r"```[ \t]*tool_calls?(?![a-zA-Z0-9_])", re.IGNORECASE)
+_SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
+_UNPARSED_LOG_LOCK = threading.Lock()
+_DEFAULT_UNPARSED_LOG = Path("secrets/unparsed_tool_calls.jsonl")
 
 #: 模型写工具名时用过的键
 TOOL_CALL_NAME_KEYS = ("name", "tool", "tool_name", "function_name")
@@ -337,6 +350,249 @@ def partial_prefix_len(text: str, marker: str) -> int:
 	return 0
 
 
+def _find_fence_open(text: str) -> Tuple[int, int]:
+	"""定位下一个 tool_call 开围栏，兼容 ``` 与 tool_call 间多余空白及大小写。"""
+	idx = text.find(TOOL_FENCE_OPEN)
+	match = _FENCE_OPEN_RE.search(text)
+	if match is None:
+		return -1, -1
+	if idx >= 0 and idx <= match.start():
+		end = idx + len(TOOL_FENCE_OPEN)
+		# 若模型写了 ```tool_calls，一并吃掉尾部的 s
+		if text[end:end + 1].lower() == "s" and (end + 1 == len(text) or not text[end + 1].isalnum()):
+			end += 1
+		return idx, end
+	return match.start(), match.end()
+
+
+def _escape_invalid_json_backslashes(text: str) -> str:
+	"""在 JSON 字符串内部把非法反斜杠转义（如 \\d、\\s、C:\\foo）补成 \\\\，不碰字符串外和合法转义。"""
+	out: List[str] = []
+	in_string = False
+	i = 0
+	n = len(text)
+	hex_digits = set("0123456789abcdefABCDEF")
+	while i < n:
+		ch = text[i]
+		if not in_string:
+			out.append(ch)
+			if ch == '"':
+				in_string = True
+			i += 1
+			continue
+		if ch == '"':
+			out.append(ch)
+			in_string = False
+			i += 1
+		elif ch == "\\":
+			if i + 1 >= n:
+				out.append("\\\\")
+				i += 1
+				break
+			nxt = text[i + 1]
+			if nxt in '"\\/bfnrt':
+				out.append(ch)
+				out.append(nxt)
+				i += 2
+			elif nxt == "u" and i + 6 <= n and all(c in hex_digits for c in text[i + 2 : i + 6]):
+				out.append(text[i : i + 6])
+				i += 6
+			else:
+				out.append("\\\\")
+				i += 1
+		else:
+			out.append(ch)
+			i += 1
+	return "".join(out)
+
+
+def _strip_trailing_commas(text: str) -> str:
+	"""去掉字符串外部、紧贴 } 或 ] 前的多余逗号。"""
+	out: List[str] = []
+	in_string = False
+	i = 0
+	n = len(text)
+	while i < n:
+		ch = text[i]
+		if not in_string:
+			if ch == '"':
+				in_string = True
+				out.append(ch)
+				i += 1
+			elif ch == ",":
+				j = i + 1
+				while j < n and text[j] in " \t\r\n":
+					j += 1
+				if j < n and text[j] in "}]":
+					i += 1
+					continue
+				out.append(ch)
+				i += 1
+			else:
+				out.append(ch)
+				i += 1
+		else:
+			out.append(ch)
+			if ch == "\\" and i + 1 < n:
+				out.append(text[i + 1])
+				i += 2
+				continue
+			if ch == '"':
+				in_string = False
+			i += 1
+	return "".join(out)
+
+
+def _strip_json_comments(text: str) -> str:
+	"""去掉字符串外部的 // 与 /* ... */ 注释。"""
+	out: List[str] = []
+	in_string = False
+	i = 0
+	n = len(text)
+	while i < n:
+		ch = text[i]
+		if in_string:
+			out.append(ch)
+			if ch == "\\" and i + 1 < n:
+				out.append(text[i + 1])
+				i += 2
+				continue
+			if ch == '"':
+				in_string = False
+			i += 1
+			continue
+		if ch == '"':
+			in_string = True
+			out.append(ch)
+			i += 1
+		elif ch == "/" and i + 1 < n and text[i + 1] == "/":
+			i += 2
+			while i < n and text[i] not in "\r\n":
+				i += 1
+		elif ch == "/" and i + 1 < n and text[i + 1] == "*":
+			end = text.find("*/", i + 2)
+			i = n if end < 0 else end + 2
+		else:
+			out.append(ch)
+			i += 1
+	return "".join(out)
+
+
+def _repair_unescaped_quotes(text: str) -> str:
+	"""兜底修复：字符串内部未转义的双引号（后面不跟 , } ] : 或结尾时转义为 \\"）。"""
+	out: List[str] = []
+	in_string = False
+	i = 0
+	n = len(text)
+	while i < n:
+		ch = text[i]
+		if not in_string:
+			out.append(ch)
+			if ch == '"':
+				in_string = True
+			i += 1
+			continue
+		if ch == "\\" and i + 1 < n:
+			out.append(ch)
+			out.append(text[i + 1])
+			i += 2
+			continue
+		if ch == '"':
+			j = i + 1
+			while j < n and text[j] in " \t\r\n":
+				j += 1
+			if j >= n or text[j] in ",}]:":
+				out.append(ch)
+				in_string = False
+			else:
+				out.append('\\"')
+			i += 1
+			continue
+		out.append(ch)
+		i += 1
+	return "".join(out)
+
+
+def _collect_dict_objects(value: Any) -> List[Dict[str, Any]]:
+	if isinstance(value, dict):
+		return [value]
+	if isinstance(value, list):
+		return [item for item in value if isinstance(item, dict)]
+	return []
+
+
+def _decode_json_stream(text: str) -> Tuple[List[Dict[str, Any]], str]:
+	decoder = json.JSONDecoder(strict=False)
+	objs: List[Dict[str, Any]] = []
+	s = text.strip()
+	pos = 0
+	n = len(s)
+	last_err = ""
+	while pos < n:
+		while pos < n and s[pos] in " \t\r\n,;":
+			pos += 1
+		if pos >= n:
+			break
+		try:
+			value, next_pos = decoder.raw_decode(s, pos)
+		except (json.JSONDecodeError, ValueError) as exc:
+			last_err = f"{type(exc).__name__}: {exc}"
+			break
+		objs.extend(_collect_dict_objects(value))
+		pos = next_pos
+	return objs, last_err
+
+
+def _decode_tool_objects(raw_body: str) -> Tuple[Optional[List[Dict[str, Any]]], str]:
+	"""尽可能宽松地从围栏文本解出工具调用对象列表，失败时返回 (None, 诊断信息)。"""
+	body = (raw_body or "").strip()
+	if not body:
+		return None, "empty fence body"
+
+	errors: List[str] = []
+	candidates = [
+		("relaxed_json", body),
+		("escaped_trailing", _strip_trailing_commas(_escape_invalid_json_backslashes(body))),
+		(
+			"comments_stripped",
+			_strip_trailing_commas(_escape_invalid_json_backslashes(_strip_json_comments(body))),
+		),
+	]
+	for label, candidate in candidates:
+		objs, err = _decode_json_stream(candidate)
+		named = [obj for obj in objs if tool_call_name(obj)]
+		if named:
+			return named, ""
+		if err:
+			errors.append(f"{label}: {err}")
+		elif objs:
+			errors.append(f"{label}: missing tool name")
+
+	# Python 字典字面量兜底（单引号 / True / False / None / 尾逗号）
+	try:
+		py_val = ast.literal_eval(body)
+		normalized = json.loads(json.dumps(py_val, ensure_ascii=False))
+		named = [obj for obj in _collect_dict_objects(normalized) if tool_call_name(obj)]
+		if named:
+			return named, ""
+		errors.append("ast_literal: dict without tool name")
+	except Exception as exc:
+		errors.append(f"ast_literal: {type(exc).__name__}: {exc}")
+
+	# 最后兜底：尝试修复字符串内部未转义双引号
+	repaired = _repair_unescaped_quotes(
+		_strip_trailing_commas(_escape_invalid_json_backslashes(_strip_json_comments(body)))
+	)
+	objs, err = _decode_json_stream(repaired)
+	named = [obj for obj in objs if tool_call_name(obj)]
+	if named:
+		return named, ""
+	if err:
+		errors.append(f"quote_repaired: {err}")
+
+	return None, "; ".join(errors)
+
+
 def tool_fence_end(text: str, final: bool) -> Tuple[int, int, bool]:
 	"""在开围栏之后的文本里找闭合围栏。
 
@@ -346,12 +602,12 @@ def tool_fence_end(text: str, final: bool) -> Tuple[int, int, bool]:
 	闭合判据：先按 JSON 解析出围栏体里的一个完整值，它后面的第一个 ``` 才是闭合围栏。
 	不能直接找第一个 ```：写代码类工具的参数里常带 markdown 代码块，JSON 字符串里的
 	``` 是原样出现的，按第一个算会把调用截成半截 JSON。
-	JSON 写坏（语法错）退回「第一个 ```」；JSON 没写完时流式等下一帧、final 同样退回。
+	JSON 带轻微瑕疵时仍先尝试宽松解析，仅在彻底无法识别时才退回「第一个 ```」。
 	"""
 	lead = len(text) - len(text.lstrip(" \t\r\n"))
 	start = 0
 	try:
-		_value, end = json.JSONDecoder().raw_decode(text[lead:])
+		_value, end = json.JSONDecoder(strict=False).raw_decode(text[lead:])
 	except json.JSONDecodeError as exc:
 		# 错误落在末尾 = 输入还没写完（Expecting ',' delimiter / Unterminated string 等）
 		if not final and lead + exc.pos >= len(text) - 1:
@@ -368,6 +624,21 @@ def tool_fence_end(text: str, final: bool) -> Tuple[int, int, bool]:
 			return 0, 0, False
 		start = end
 
+	if final:
+		# 若文本里有嵌套 ```（例如 write 写 markdown）且 JSON 含非标准换行/转义，
+		# 在遇到下一个开围栏之前，依次试探后面的 ``` 是否能拼出合法工具调用。
+		next_open, _ = _find_fence_open(text)
+		search_limit = next_open if next_open >= 0 else len(text)
+		scan = start
+		while True:
+			cand = text.find(TOOL_FENCE_CLOSE, scan, search_limit)
+			if cand < 0:
+				break
+			objs, _ = _decode_tool_objects(text[:cand])
+			if objs:
+				return cand, cand + len(TOOL_FENCE_CLOSE), True
+			scan = cand + len(TOOL_FENCE_CLOSE)
+
 	idx = text.find(TOOL_FENCE_CLOSE, start)
 	if idx < 0:
 		return 0, 0, False
@@ -382,12 +653,26 @@ def _args_object(value: Any) -> Optional[str]:
 	if isinstance(value, dict):
 		return json.dumps(value, ensure_ascii=False)
 	if isinstance(value, str):
+		stripped = value.strip()
+		for candidate in (
+			stripped,
+			_strip_trailing_commas(_escape_invalid_json_backslashes(stripped)),
+		):
+			try:
+				parsed = json.loads(candidate, strict=False)
+			except (json.JSONDecodeError, ValueError):
+				continue
+			if isinstance(parsed, dict):
+				return json.dumps(parsed, ensure_ascii=False)
 		try:
-			parsed = json.loads(value.strip())
-		except (json.JSONDecodeError, ValueError):
+			py_val = ast.literal_eval(stripped)
+		except Exception:
 			return None
-		if isinstance(parsed, dict):
-			return json.dumps(parsed, ensure_ascii=False)
+		if isinstance(py_val, dict):
+			try:
+				return json.dumps(py_val, ensure_ascii=False)
+			except (TypeError, ValueError):
+				return None
 	return None
 
 
@@ -431,43 +716,98 @@ def new_tool_call_id() -> str:
 	return "call_" + secrets.token_hex(4)
 
 
+def _unparsed_log_path() -> Path:
+	configured = (os.getenv("GEMINI_UNPARSED_TOOL_CALL_LOG") or "").strip()
+	return Path(configured) if configured else _DEFAULT_UNPARSED_LOG
+
+
+def record_unparsed_tool_call(
+	*,
+	source: str,
+	raw_text: str,
+	failures: List[Dict[str, Any]],
+	request_id: str = "",
+	model: str = "",
+	cid: str = "",
+	reason: str = "unparseable_tool_call_fence",
+) -> None:
+	"""把未能解析成 tool_calls 的原始响应落盘，便于后续分析复现与优化解析器。"""
+	if not failures and not (raw_text or "").strip():
+		return
+	path = _unparsed_log_path()
+	entry = {
+		"ts": datetime.now(_SHANGHAI_TZ).isoformat(),
+		"source": source,
+		"request_id": request_id,
+		"model": model,
+		"cid": cid,
+		"reason": reason,
+		"failures": failures,
+		"raw_text": (raw_text or "")[:524288],
+	}
+	try:
+		path.parent.mkdir(parents=True, exist_ok=True)
+		line = json.dumps(entry, ensure_ascii=False) + "\n"
+		with _UNPARSED_LOG_LOCK:
+			with path.open("a", encoding="utf-8") as fh:
+				fh.write(line)
+		logger.warning(
+			"已记录未解析成功的 tool_call 原文至 %s（source=%s request_id=%s model=%s failures=%d）",
+			path,
+			source,
+			request_id,
+			model,
+			len(failures),
+		)
+	except Exception as exc:
+		logger.warning("写入未解析 tool_call 记录失败（%s）：%s", path, exc)
+
+
+def parse_tool_calls_with_diagnostics(text: str) -> Tuple[str, List[Dict[str, Any]], List[Dict[str, Any]]]:
+	"""抽出所有 ```tool_call``` 围栏，返回 (剥掉围栏的正文, tool_calls, 失败诊断列表)。"""
+	tool_calls: List[Dict[str, Any]] = []
+	failures: List[Dict[str, Any]] = []
+	clean: List[str] = []
+	rest = text or ""
+	while True:
+		start, open_end = _find_fence_open(rest)
+		if start < 0:
+			break
+		after = rest[open_end:]
+		body, nxt, ok = tool_fence_end(after, True)
+		if not ok:
+			failures.append({"kind": "unclosed_fence", "error": "missing closing ```", "snippet": rest[start : start + 500]})
+			break
+		clean.append(rest[:start])
+		fence_body = after[:body]
+		rest = after[nxt:]
+		decoded, err = _decode_tool_objects(fence_body)
+		if not decoded:
+			failures.append({"kind": "decode_failed", "error": err, "snippet": fence_body[:2000]})
+			continue
+		for raw in decoded:
+			name = tool_call_name(raw)
+			if not name:
+				continue
+			tool_calls.append(
+				{
+					"id": new_tool_call_id(),
+					"type": "function",
+					"function": {"name": name, "arguments": tool_call_args(raw)},
+				}
+			)
+	clean.append(rest)
+	return "".join(clean).strip(), tool_calls, failures
+
+
 def parse_tool_calls(text: str) -> Tuple[str, List[Dict[str, Any]]]:
 	"""抽出所有 ```tool_call``` 围栏，返回 (剥掉围栏的正文, tool_calls)。
 
 	围栏内不强求前后换行——模型有时吐 ```tool_call\\n{...}\\n```、有时一行内；
 	内容交给 JSON 解析。解析不出的围栏也从正文里去掉，未闭合的原样留下。
 	"""
-	tool_calls: List[Dict[str, Any]] = []
-	clean: List[str] = []
-	rest = text or ""
-	while True:
-		start = rest.find(TOOL_FENCE_OPEN)
-		if start < 0:
-			break
-		after = rest[start + len(TOOL_FENCE_OPEN) :]
-		body, nxt, ok = tool_fence_end(after, True)
-		if not ok:
-			break
-		clean.append(rest[:start])
-		rest = after[nxt:]
-		try:
-			raw = json.loads(after[:body].strip())
-		except (json.JSONDecodeError, ValueError):
-			continue
-		if not isinstance(raw, dict):
-			continue
-		name = tool_call_name(raw)
-		if not name:
-			continue
-		tool_calls.append(
-			{
-				"id": new_tool_call_id(),
-				"type": "function",
-				"function": {"name": name, "arguments": tool_call_args(raw)},
-			}
-		)
-	clean.append(rest)
-	return "".join(clean).strip(), tool_calls
+	clean_text, tool_calls, _failures = parse_tool_calls_with_diagnostics(text)
+	return clean_text, tool_calls
 
 
 def tool_calls_for_stream(tool_calls: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -529,14 +869,19 @@ class ToolFenceGate:
 				self._in_fence = False
 				continue
 
-			start = self._buffer.find(TOOL_FENCE_OPEN)
-			if start >= 0:
-				self._send(self._buffer[:start])
-				self._buffer = self._buffer[start + len(TOOL_FENCE_OPEN) :]
+			match_start, match_end = _find_fence_open(self._buffer)
+			if match_start >= 0:
+				self._send(self._buffer[:match_start])
+				self._buffer = self._buffer[match_end:]
 				self._in_fence = True
 				continue
 
 			keep = partial_prefix_len(self._buffer, TOOL_FENCE_OPEN)
+			if not keep:
+				# 兼容 ``` 后先跟空白再写 tool_call 的半个开围栏
+				tail_m = re.search(r"```[ \t]*[tT]?[oO]?[oO]?[lL]?_?[cC]?[aA]?[lL]?[lL]?[sS]?\Z", self._buffer)
+				if tail_m and _FENCE_OPEN_RE.match(tail_m.group(0) + "tool_call"[len(tail_m.group(0).lstrip("` \t")) :]):
+					keep = len(tail_m.group(0))
 			cut = len(self._buffer) - keep
 			self._send(self._buffer[:cut])
 			self._buffer = self._buffer[cut:]

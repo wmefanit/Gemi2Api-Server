@@ -909,6 +909,7 @@ def test_not_sent_timeout_drops_wedged_client_without_cooling_slot(monkeypatch, 
 			pass
 
 	asyncio.run(run())
+
 	assert pool.slots[0].client is None
 	assert pool.slots[0].failures == 0
 	assert pool.slots[0].cooldown_until == 0.0
@@ -1275,3 +1276,126 @@ def test_hydrogen_task_pa_429_switches_from_free_to_paid(tmp_path, monkeypatch):
 		assert out2["choices"][0]["message"]["content"] == "task ok on paid"
 
 	asyncio.run(run())
+
+
+def test_unparseable_tool_call_returns_raw_records_log_and_resumes(relay, monkeypatch, tmp_path):
+	log_file = tmp_path / "unparsed.jsonl"
+	monkeypatch.setenv("GEMINI_UNPARSED_TOOL_CALL_LOG", str(log_file))
+	client, upstream = relay
+	bad_raw = "我试试：\n```tool_call\n{completely broken not json\n```"
+	upstream.replies[:] = [{"text": bad_raw}, {"text": "收到，我重写。"}]
+
+	first = [message("写个文件")]
+	res1 = complete(client, first, tools=TOOLS)
+	assert res1.status_code == 200, res1.text
+	msg1 = res1.json()["choices"][0]["message"]
+	assert "completely broken not json" in msg1["content"]
+	assert "tool_calls" not in msg1
+	assert log_file.exists()
+	records = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
+	assert len(records) == 1 and records[0]["raw_text"] == bad_raw
+
+	# 客户端对退回的原文做了首尾去空/换行折叠微调后继续追问，依然命中同一条原会话 cid-1
+	tweaked_msg1 = {"role": "assistant", "content": "  " + msg1["content"].replace("\n", "  \n ") + "  "}
+	res2 = complete(client, [*first, tweaked_msg1, message("格式不对，重发")], tools=TOOLS)
+	assert res2.status_code == 200, res2.text
+	assert res2.json()["choices"][0]["message"]["content"] == "收到，我重写。"
+	assert upstream.calls[-1][1][0] == "cid-1"
+
+
+def test_empty_readback_discards_pending_and_reports_502_not_prior_unconfirmed(relay, monkeypatch):
+	import hashlib, hmac
+	client, upstream = relay
+	first = [message("第一轮")]
+	r1 = complete(client, first, model="gemini-4-hydrogen").json()["choices"][0]["message"]
+
+	async def drop_generate(prompt, files=None, model=None, gem=None, chat=None,
+							temporary=False, deep_research=False, extended_thinking=False, **kwargs):
+		inner = [None] * 81
+		inner[0], inner[2] = [prompt], list(chat.metadata)
+		upstream.client.stream(
+			"POST", "https://gemini.google.com/StreamGenerate",
+			data={"f.req": json.dumps([None, json.dumps(inner)])},
+			headers={main.MODEL_HEADER_KEY: model["model_header"][MODEL_HEADER_KEY]},
+		)
+		raise RuntimeError("dropped")
+
+	async def empty_completed_turn(client_obj, metadata, prompt_digest):
+		return [metadata[0], "rid-empty", "rcid-empty"], ""
+
+	monkeypatch.setattr(upstream, "generate_content", drop_generate)
+	monkeypatch.setattr("task_catchup.completed_turn", empty_completed_turn)
+	turn2 = [*first, r1, message("第二轮")]
+	resp = complete(client, turn2, model="gemini-4-hydrogen")
+	assert resp.status_code == 502
+	assert resp.json()["detail"]["code"] == "empty_upstream_response"
+
+	# 挂账已清理：后续不会永久卡死在 prior_request_unconfirmed
+	scope = hmac.new(b"fake-test-key", b"gemi2api/task-catchup/v1", hashlib.sha256).hexdigest()
+	store = main.get_task_session_store(str(main.TASK_CATCHUP_DB))
+	heads = store.list_scope(scope)
+	assert all(h["pending"] is None for h in heads)
+
+
+@pytest.mark.parametrize('receipt_version', ['placeholder', 'domain', 'path'])
+@pytest.mark.parametrize('history_version', ['placeholder', 'domain', 'path'])
+def test_link_label_receipt_and_followup_keep_original_cid(relay, monkeypatch, receipt_version, history_version):
+	import task_transcript
+
+	client, upstream = relay
+	url = 'https://docs.example.org/guide?q=1#top'
+	versions = {kind: f'查阅 [{label}]({url})。' for kind, label in (
+		('placeholder', 'invalid URL'), ('domain', 'docs.example.org'), ('path', 'guide'),
+	)}
+	upstream.replies[:] = [{'text': '你好'}, {'text': versions['placeholder']}, {'text': '接着讲'}]
+	first = [message('你好')]
+	intro = complete(client, first).json()['choices'][0]['message']
+	second = [*first, intro, message('给我资料链接')]
+
+	with monkeypatch.context() as previous:
+		if receipt_version != 'path':
+			previous.setattr(main, 'postprocess_text', lambda text: versions[receipt_version])
+			previous.setattr(main, 'repair_link_labels', lambda text: text)
+			previous.setattr(task_transcript, 'link_label_variants', lambda text: ())
+		response = complete(client, second)
+		assert response.status_code == 200, response.text
+		assert response.json()['choices'][0]['message']['content'] == versions[receipt_version]
+
+	replayed = read_stream(complete(client, second, stream=True))
+	assert replayed['content'] == versions['domain' if receipt_version == 'domain' else 'path']
+	assert len(upstream.calls) == 2
+
+	history = {**replayed, 'content': versions[history_version]}
+	reply = read_stream(complete(client, [*second, history, message('请接着讲')], stream=True))
+	assert reply['content'] == '接着讲'
+	assert len(upstream.calls) == 3
+	assert upstream.calls[-1][1][0] == 'cid-1'
+	assert '给我资料链接' not in upstream.calls[-1][0]
+
+
+def test_local_path_link_label_and_catchup(relay):
+	client, upstream = relay
+	path = '/mnt/data/code/namehere/aiway/2api-kit/gateway/config.py'
+	old = f'[invalid URL]({path})'
+	upstream.replies[:] = [{'text': old}, {'text': '配置说明'}]
+	first = [message('配置文件在哪？')]
+	reply = read_stream(complete(client, first, stream=True))
+	assert reply['content'] == f'[config.py]({path})'
+	assert read_stream(complete(client, [*first, {**reply, 'content': old}, message('解释一下')], stream=True))['content'] == '配置说明'
+	assert [call[1][0] for call in upstream.calls] == ['', 'cid-1']
+
+
+@pytest.mark.parametrize('tools', [None, TOOLS])
+@pytest.mark.parametrize('url, label', [('https://docs.example.org/guide?q=%2F&v=2', 'guide'), ('gateway/app.py', 'app.py')])
+def test_direct_stream_repairs_link_label_split_across_chunks(relay, monkeypatch, tools, url, label):
+	client, upstream = relay
+	monkeypatch.setattr(main, 'TASK_CATCHUP_DB', '')
+	prefix = '前文 ' * 200
+
+	async def generate_stream(*args, **kwargs):
+		for piece in (f'{prefix}[inval', f'id URL]({url[:10]}', f'{url[10:]})。'):
+			yield SimpleNamespace(text_delta=piece, metadata=['cid-1', 'rid-1', 'rcid-1'])
+
+	monkeypatch.setattr(upstream, 'generate_content_stream', generate_stream)
+	response = complete(client, [message('帮我找资料')], model='gemini-4-hydrogen', stream=True, tools=tools)
+	assert read_stream(response)['content'] == f'{prefix}[{label}]({url})。'

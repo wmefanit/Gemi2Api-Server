@@ -6,6 +6,8 @@ from collections import defaultdict
 from dataclasses import dataclass
 from itertools import product
 
+from gemini_markdown import link_label_variants
+
 
 MIN_ANCHOR_MESSAGES = 2
 # 客户端改写过的历史只能靠最近几轮确认；匹配太短时不做续接，改由上层另开会话。
@@ -39,6 +41,11 @@ TAIL_MARKER = re.compile(r'^\s*(?:\[[^\[\]]*\]|§)\s*$', re.MULTILINE)
 
 def _visible(text):
     return THOUGHT_PREFIX.sub('', text, count=1).strip()
+
+
+def _normalized_text(text):
+    """折叠空白符，容忍客户端对普通文本响应做换行/空格微调。"""
+    return ' '.join(_visible(text).split())
 
 
 def _stable_head(text):
@@ -78,26 +85,42 @@ class Stamp:
     head: str = ''
     #: assistant 带了工具调用：客户端若没回工具结果，就不能接到这段之后。
     tool_turn: bool = False
+    #: 只允许占位链接标题变化，URL、其余正文和工具参数仍参与匹配。
+    link_aliases: tuple[str, ...] = ()
 
-    def agrees(self, other):
+    def agrees(self, other, *, allow_link_label=True):
         if self.semantic and other.semantic:
             if (self.semantic == other.semantic or self.legacy == other.semantic
                     or other.legacy == self.semantic):
                 return True
-            return bool(self.head and self.head == other.head)
+            if self.head and self.head == other.head:
+                return True
+            if (not self.tool_turn and not other.tool_turn
+                    and self.fallback and self.fallback == other.fallback):
+                return True
+            return bool(allow_link_label and self.tool_turn == other.tool_turn and (
+                self.semantic in other.link_aliases or other.semantic in self.link_aliases
+                or any(alias in other.link_aliases for alias in self.link_aliases)
+            ))
         return bool(self.fallback and self.fallback == other.fallback)
 
     def keys(self):
-        return tuple(key for key in (self.semantic, self.fallback, self.legacy, self.head) if key)
+        return tuple(key for key in (self.semantic, self.fallback, self.legacy, self.head, *self.link_aliases) if key)
 
-    def to_json(self):
-        return {'semantic': self.semantic, 'fallback': self.fallback, 'head': self.head,
-                'tool_turn': self.tool_turn}
+    def to_json(self, *, include_link_label=True):
+        value = {'semantic': self.semantic, 'fallback': self.fallback, 'head': self.head,
+                 'tool_turn': self.tool_turn}
+        if include_link_label and self.link_aliases:
+            value['link_aliases'] = self.link_aliases
+        return value
 
     @classmethod
     def from_json(cls, value):
+        aliases = tuple(value.get('link_aliases', ()))
+        if value.get('link_label'):
+            aliases += (value['link_label'],)
         return cls(value['semantic'], value['fallback'], '', value.get('head', ''),
-                   bool(value.get('tool_turn')))
+                   bool(value.get('tool_turn')), aliases)
 
 
 def _tool_calls(message):
@@ -139,6 +162,7 @@ class Transcript:
             fallback = ''
             legacy = ''
             head = ''
+            link_aliases = ()
             if role == 'user':
                 calls_by_id.clear()
                 semantic = speaker
@@ -154,6 +178,10 @@ class Transcript:
                 semantic = [role, message.get('name'), visible, arguments]
                 if visible != text:
                     legacy = digest([*speaker, arguments])
+                link_aliases = tuple(digest([role, message.get('name'), variant, arguments])
+                                     for variant in link_label_variants(visible))
+                if not calls and visible:
+                    fallback = digest([role, message.get('name'), _normalized_text(text)])
                 block = f'Assistant: {text}'
                 for call_id, (_, name, arguments) in calls:
                     block += '\n```tool_call\n' + _canonical({
@@ -176,7 +204,7 @@ class Transcript:
             else:
                 raise ValueError(f'Unsupported cross-gateway message role: {role}')
             self.stamps.append(Stamp(digest(semantic) if semantic is not None else '', fallback, legacy,
-                                     head if role == 'user' else '', bool(role == 'assistant' and calls)))
+                                     head, bool(role == 'assistant' and calls), link_aliases))
             self.message_indices.append(index)
             self.blocks.append(block)
 
@@ -220,35 +248,37 @@ def locate_tail(transcript, sessions):
             nearby.update(index.get(keys, {}))
         for session in nearby.values():
             size = 0
+            label_matches = 0
             for i, b in zip(range(end - 1, -1, -1), reversed(session['tail'])):
-                if not incoming[i].agrees(b):
-                    break
+                if not incoming[i].agrees(b, allow_link_label=False):
+                    if not incoming[i].agrees(b):
+                        break
+                    label_matches += 1
                 size += 1
             if size >= MIN_ANCHOR_MESSAGES:
                 conflict = size < min(end, len(session['tail']))
-                candidates.append((session, transcript.message_indices[end - 1] + 1, size, conflict))
+                candidates.append((session, transcript.message_indices[end - 1] + 1, size, conflict, label_matches))
 
     if not candidates:
         return None, 0, 0, 'anchor_miss'
     compatible = [item for item in candidates if not item[3]]
+    match_reason = 'tail_match' if compatible else 'history_conflict'
+    # 尾部匹配长度相同时，优先用没有替换过链接名的候选。
+    contenders = compatible or candidates
+    score = max((item[2], -item[4]) for item in contenders)
+    longest = score[0]
+    best = [item for item in contenders if (item[2], -item[4]) == score]
     if not compatible:
         # 客户端会压缩/改写较早的消息（例如丢掉旧的 system-reminder），
         # 于是前面几轮对不上、最近的几轮却完全一致。只要最近的匹配够长且唯一，
         # 仍然只补锚点之后的消息：上游保留自己的完整历史，客户端改写的部分不会被发送。
-        longest = max(item[2] for item in candidates)
-        best = [item for item in candidates if item[2] == longest]
         sessions = {item[0]['session_key'] for item in best}
         if longest < CONFLICT_MIN_ANCHOR or len(sessions) > 1:
             return None, 0, longest, 'ambiguous_anchor' if len(sessions) > 1 else 'history_conflict'
-        session, offset, size, _ = best[0]
-        if any(other['session_key'] == session['session_key'] and boundary != offset and length >= size
-               for other, boundary, length, _ in candidates):
-            return None, 0, size, 'ambiguous_anchor'
-        return session, offset, size, 'history_conflict'
-    # A repeated short tail near the end must not beat a longer unique match above it.
-    longest = max(item[2] for item in compatible)
-    best = [item for item in compatible if item[2] == longest]
-    if len(best) != 1:
+    elif len(best) != 1:
+        # 仅靠改名后出现相同的候选时，不能按更新时间猜是哪段会话。
+        if best[0][4]:
+            return None, 0, longest, 'ambiguous_anchor'
         # 客户端重写掉装饰后，被放弃的旧断点和新断点可能看起来一模一样。
         # 只有「最近一次真正推进过的断点」严格更新时才敢选它，否则保持不猜。
         newest = max(item[0].get('updated_at') or 0 for item in best)
@@ -256,7 +286,7 @@ def locate_tail(transcript, sessions):
         if not newest or len(fresh) != 1:
             return None, 0, longest, 'ambiguous_anchor'
         best = fresh
-    session, offset, size, _ = best[0]
+    session, offset, size, _, _ = best[0]
     # 上一轮是工具调用：只有客户端在锚点之后紧接着补上了工具结果才能接。
     # 看锚点后面那一条，不看整段请求的最后一条——客户端继续对话时最后一条是新的用户消息，
     # 按它判断会把每轮正常的工具结果都当成丢失，每次都另开会话。
@@ -266,6 +296,6 @@ def locate_tail(transcript, sessions):
             return None, 0, size, 'anchor_miss'
     # 同一断点的重复片段不能仅因第一次出现在裁剪边界就优先命中。
     if any(other['session_key'] == session['session_key'] and boundary != offset and length >= size
-           for other, boundary, length, _ in candidates):
+           for other, boundary, length, _, _ in candidates):
         return None, 0, size, 'ambiguous_anchor'
-    return session, offset, size, 'tail_match'
+    return session, offset, size, match_reason

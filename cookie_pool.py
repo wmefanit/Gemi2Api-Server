@@ -587,6 +587,7 @@ class ClientSlot:
 		self.last_error = ""
 		self.keeper_version = 0
 		self.keeper_status = "active"
+		self.keeper_excluded = False
 		self.tier = "unknown"  # free | paid | unknown，由 Cookie Keeper 或探测得知
 
 	def quota_cooldown_for(self, quota_bucket: Optional[str] = None, now: Optional[float] = None) -> float:
@@ -600,7 +601,7 @@ class ClientSlot:
 
 	def available(self, now: Optional[float] = None, quota_bucket: Optional[str] = None) -> bool:
 		ts = time.time() if now is None else float(now)
-		return ts >= self.cooldown_until and not self.quota_cooldown_for(quota_bucket, ts)
+		return (not self.keeper_excluded) and ts >= self.cooldown_until and not self.quota_cooldown_for(quota_bucket, ts)
 
 	def can_serve(self, requires_paid: bool = False, requires_free: bool = False) -> bool:
 		"""该账号能否承接这次请求。免费号不支持 Neon/Carbon（4 Hydrogen Task 免费号可用）；
@@ -759,17 +760,34 @@ class CookiePool:
 		if self.keeper_client is None:
 			return 0
 		accounts = await self.keeper_client.fetch_accounts()
-		if not accounts:
+		reachable = bool(getattr(self.keeper_client, "reachable", False))
+		if not accounts and not reachable:
 			return 0
 
 		slot_by_psid = {slot.entry.psid: slot for slot in self.slots}
 		updated = 0
+		returned_psids = {acc.psid for acc in accounts}
+		if reachable:
+			for slot in self.slots:
+				if slot.entry.psid not in returned_psids and not slot.keeper_excluded:
+					slot.keeper_excluded = True
+					slot.last_error = "账号在 Cookie Keeper 中已设为 standby 或已移除"
+					stale = slot.client
+					if stale is not None:
+						slot.client = None
+						_schedule_close(stale)
+					updated += 1
 		for acc in accounts:
 			slot = slot_by_psid.get(acc.psid)
 			if slot is None:
 				slot = ClientSlot(CookieEntry(acc.psid, acc.psidts, acc.label), len(self.slots))
 				self.slots.append(slot)
 				slot_by_psid[acc.psid] = slot
+				updated += 1
+			if slot.keeper_excluded:
+				slot.keeper_excluded = False
+				if slot.last_error == "账号在 Cookie Keeper 中已设为 standby 或已移除":
+					slot.last_error = ""
 				updated += 1
 
 			new_label = acc.label or slot.entry.label
@@ -928,7 +946,7 @@ class CookiePool:
 			raise CookiePoolUnavailable("没有配置任何 Gemini 账号（SECURE_1PSID 或 GEMINI_COOKIES）")
 
 		skipped: Set[str] = set(exclude or set())
-		eligible = [slot for slot in self.slots if slot.entry.psid not in skipped]
+		eligible = [slot for slot in self.slots if slot.entry.psid not in skipped and not slot.keeper_excluded]
 		if requires_paid and eligible and all(slot.tier == "free" for slot in eligible):
 			raise CookiePoolUnavailable(
 				"该模型需要付费账号（Neon / Carbon），当前池里只有免费账号"
@@ -946,7 +964,7 @@ class CookiePool:
 				if self.keeper_client is not None and not synced_keeper:
 					synced_keeper = True
 					if await self.sync_from_keeper():
-						eligible = [s for s in self.slots if s.entry.psid not in skipped]
+						eligible = [s for s in self.slots if s.entry.psid not in skipped and not s.keeper_excluded]
 						continue
 				# 全在冷却：等最近的一个解冻再借（只等一次），别把冷却期变成 503 风暴
 				if not waited and self.cooldown_wait > 0:
@@ -1328,6 +1346,7 @@ class CookiePool:
 					"tier": slot.tier,
 					"keeper_status": slot.keeper_status if self.keeper_client is not None else None,
 					"keeper_version": slot.keeper_version if self.keeper_client is not None else None,
+					"keeper_excluded": slot.keeper_excluded if self.keeper_client is not None else False,
 					"inflight": slot.inflight,
 					"successes": slot.successes,
 					"failures": slot.failures,

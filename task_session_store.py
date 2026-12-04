@@ -8,9 +8,10 @@ import sqlite3
 import time
 import asyncio
 from contextlib import asynccontextmanager, closing
+from dataclasses import replace
 from pathlib import Path
 
-from task_transcript import MAX_STORED_MESSAGES, Stamp
+from task_transcript import MAX_STORED_MESSAGES, Stamp, Transcript
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +26,24 @@ STORE_WAIT = float(os.environ.get('TASK_CATCHUP_STORE_WAIT', '240') or 240)
 
 # 同一进程内按会话排队；跨进程靠每个会话一个 flock 文件。
 _LOCKS = {}
+
+
+def _read_tail(raw_tail, receipt):
+    saved = json.loads(raw_tail)
+    tail = [Stamp.from_json(item) for item in saved]
+    if not tail or 'link_aliases' in saved[-1] or not receipt:
+        return tail
+    choices = (receipt.get('response') or {}).get('choices') or []
+    if choices:
+        reply = choices[0]['message']
+        text = reply.get('content') or ''
+        if isinstance(text, str) and '](' in text:
+            stamp = Transcript([reply]).stamps[0]
+            # 确认回执是尾轮后，从旧回执补出新旧显示名对应的指纹。
+            if stamp.link_aliases and stamp.semantic == tail[-1].semantic:
+                aliases = tuple(dict.fromkeys((*tail[-1].link_aliases, *stamp.link_aliases)))
+                tail[-1] = replace(tail[-1], link_aliases=aliases)
+    return tail
 
 
 class TaskSessionStore:
@@ -108,15 +127,16 @@ class TaskSessionStore:
             rows = db.execute('SELECT * FROM task_checkpoints WHERE pool_scope=?', (pool_scope,)).fetchall()
         result = []
         for row in rows:
+            receipt = json.loads(row['receipt_json']) if row['receipt_json'] else None
             result.append({
                 'session_key': row['session_key'],
                 'pool_scope': row['pool_scope'],
                 'account_fingerprint': row['account_fingerprint'],
                 'metadata': json.loads(row['metadata_json']),
-                'tail': [Stamp.from_json(item) for item in json.loads(row['tail_json'])],
+                'tail': _read_tail(row['tail_json'], receipt),
                 'configuration': json.loads(row['configuration_json']),
                 'pending': json.loads(row['pending_json']) if row['pending_json'] else None,
-                'receipt': json.loads(row['receipt_json']) if row['receipt_json'] else None,
+                'receipt': receipt,
                 'updated_at': row['updated_at'],
             })
         return result

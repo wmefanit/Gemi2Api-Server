@@ -50,6 +50,7 @@ from cookie_pool import (
 	load_extra_cookies,
 	quota_bucket_for_spec,
 )
+from gemini_markdown import LinkLabelStream, repair_link_labels
 from gemini_models import (
 	BUILTIN_MODELS,
 	FEATURE_TASK,
@@ -71,6 +72,8 @@ from gemini_tools import (
 	build_tools_instruction,
 	format_tool_result,
 	parse_tool_calls,
+	parse_tool_calls_with_diagnostics,
+	record_unparsed_tool_call,
 	tool_calls_for_stream,
 )
 from gemini_wire import active_spec as active_model_spec
@@ -681,6 +684,8 @@ def correct_markdown(md_text: str) -> str:
 	def replacer(match: re.Match) -> str:
 		outer_open_paren = match.group(1)
 		display_text = match.group(2)
+		if display_text.lower() == "invalid url":
+			return match[0]
 
 		new_target_url = simplify_link_target(display_text)
 		new_link_segment = f"[`{display_text}`]({new_target_url})"
@@ -695,7 +700,7 @@ def correct_markdown(md_text: str) -> str:
 	fixed_google_links = re.sub(pattern, replacer, md_text)
 	# fix wrapped markdownlink
 	pattern = r"`(\[[^\]]+\]\([^\)]+\))`"
-	return re.sub(pattern, r"\1", fixed_google_links)
+	return re.sub(pattern, lambda match: match[0] if "invalid url" in match[0].lower() else match[1], fixed_google_links)
 
 
 # Pydantic models for API requests and responses
@@ -1435,10 +1440,26 @@ def get_image_signature(url: str) -> str:
 	return hmac.new(secret, url.encode(), hashlib.sha256).hexdigest()
 
 
-def postprocess_text(text: str) -> str:
+def _cleanup_reply_markdown(text: str) -> str:
 	"""Apply text cleanup and markdown corrections to response text."""
 	text = text.replace("&lt;", "<").replace("\\<", "<").replace("\\_", "_").replace("\\>", ">")
 	return correct_markdown(text)
+
+
+def postprocess_text(text: str) -> str:
+	if "invalid url" not in text.lower():
+		return _cleanup_reply_markdown(text)
+	# 链接地址直接从原文取值，避免被旧的 Markdown 清理改写。
+	return LinkLabelStream().feed(text, final=True, clean_plain=_cleanup_reply_markdown)
+
+
+def _render_catchup_choice(choice):
+	message = choice['message']
+	text = message.get('content')
+	if text and (repaired := repair_link_labels(text)) != text:
+		# 旧回执按新版显示，原有内容和断点不变。
+		return {**choice, 'message': {**message, 'content': repaired}}
+	return choice
 
 
 def extract_image_markdown(response, base_url: str) -> str:
@@ -1601,7 +1622,23 @@ class ChatCatchupRequest(CatchupRequest):
 		options = pending['reply_options']
 		if options['task'] and text:
 			text = render_task_file_links(text, metadata[0])
-		text, calls = parse_tool_calls(text) if options['tool_calls'] else (text, [])
+		if options['tool_calls']:
+			raw_before_parse = text
+			clean_text, calls, failures = parse_tool_calls_with_diagnostics(text)
+			if failures:
+				record_unparsed_tool_call(
+					source="catchup",
+					request_id=REQUEST_ID.get() or "",
+					model=pending.get("model", ""),
+					cid=metadata[0] if metadata else "",
+					reason="unparseable_tool_call_fence",
+					failures=failures,
+					raw_text=raw_before_parse,
+				)
+			# 没能解出任何工具调用但原文有内容：保留原文返回客户端，同时把这一轮写入断点，保证后续能继续续接
+			text = raw_before_parse if (not calls and failures and raw_before_parse.strip()) else clean_text
+		else:
+			calls = []
 		thoughts = ''
 		if self.output is not None and list(self.output.metadata[:3]) == metadata:
 			# 思考走 reasoning_content，不拼进正文：_commit 会把它单独挂到 reply 上
@@ -1758,6 +1795,7 @@ _CATCHUP_ERROR_MESSAGES = {
 	"original_account_missing": "原会话所属账号已不在当前账号池内，且重开会话失败。",
 	"quota_exhausted": "当前可用账号额度已满，且池中暂无其他可切换账号，请补充账号或等待额度重置后再试。",
 	"upstream_soft_error": "上游返回了通用兜底拒答且重试后仍未恢复，已丢弃该轮以防污染会话，请重试。",
+	"empty_upstream_response": "上游返回了物理空内容，已清理该轮挂账，请重试。",
 	"request_rejected": "请求在路由或上游响应阶段被拒绝，请查看 cause 与日志定位。",
 }
 
@@ -1859,7 +1897,7 @@ async def create_catchup_completion(request, spec, api_key, completion_id, creat
 			status, headers, detail = _build_error_detail(reason, outcome)
 			raise HTTPException(status_code=status, detail=detail, headers=headers) from outcome
 		result = outcome
-		choice = result['choices'][0]
+		choice = _render_catchup_choice(result['choices'][0])
 		message = choice['message']
 		reply_tokens = len((message.get('content') or '').split())
 		prompt_tokens = stats.get('prompt_tokens', 0)
@@ -1926,7 +1964,7 @@ async def create_catchup_completion(request, spec, api_key, completion_id, creat
 			return
 
 		result = outcome
-		choice = result['choices'][0]
+		choice = _render_catchup_choice(result['choices'][0])
 		message = choice['message']
 		# 思考单独下发；客户端（Open WebUI 等）读的是这个字段
 		if message.get('reasoning_content'):
@@ -2113,6 +2151,7 @@ async def create_chat_completion(
 					yielded_images = 0
 					text_buffer = ""
 					full_text = ""
+					link_labels = LinkLabelStream()
 					# 带 tools 时用围栏闸门：围栏内容全部扣住，收尾统一转成 tool_calls
 					gate_output: List[str] = []
 					gate = ToolFenceGate(gate_output.append) if tools_active else None
@@ -2158,7 +2197,8 @@ async def create_chat_completion(
 								# 只放行确定不在围栏里的部分，围栏等收尾统一解析
 								gate.push(chunk.text_delta)
 								for piece in gate_output:
-									yield make_chunk({"content": postprocess_text(piece)})
+									if rendered := link_labels.feed(piece, clean_plain=_cleanup_reply_markdown):
+										yield make_chunk({"content": rendered})
 								gate_output.clear()
 							else:
 								text_buffer += chunk.text_delta
@@ -2175,7 +2215,8 @@ async def create_chat_completion(
 									safe_to_yield = True
 
 								if safe_to_yield:
-									yield make_chunk({"content": postprocess_text(text_buffer)})
+									if rendered := link_labels.feed(text_buffer, clean_plain=_cleanup_reply_markdown):
+										yield make_chunk({"content": rendered})
 									text_buffer = ""
 
 						# Handle inline images as they arrive
@@ -2197,18 +2238,32 @@ async def create_chat_completion(
 
 					# Flush any remaining text
 					stream_tool_calls: List[Dict[str, Any]] = []
+					final_text = text_buffer
+					missing_tool_text = False
 					if gate is not None:
 						# 围栏剥掉后的正文才是最终文本；尾巴按「已发内容」对齐补发
-						clean_text, stream_tool_calls = parse_tool_calls(full_text)
-						tail = gate.remaining(clean_text)
-						if tail:
-							yield make_chunk({"content": postprocess_text(tail)})
-						if not clean_text.strip() and not stream_tool_calls:
-							# 只有一个解析不了的围栏：不能静默回空，客户端会看不出失败
-							logger.warning("Streaming reply had only an unparseable tool_call block")
-							yield make_chunk({"content": "\n\n[上游只返回了一个解析不了的 tool_call 块，请重试]"})
-					elif text_buffer:
-						yield make_chunk({"content": postprocess_text(text_buffer)})
+						clean_text, stream_tool_calls, failures = parse_tool_calls_with_diagnostics(full_text)
+						if failures:
+							record_unparsed_tool_call(
+								source="stream",
+								request_id=REQUEST_ID.get() or "",
+								model=request.model,
+								cid=captured_cid or "",
+								reason="unparseable_tool_call_fence",
+								failures=failures,
+								raw_text=full_text,
+							)
+						if not stream_tool_calls and failures and full_text.strip():
+							# 没解析成 tool_calls：把扣住的原始文本（或未发出部分）原样补发给客户端，不吞掉也不报错
+							final_text = gate.remaining(full_text) or (full_text if not gate.sent else "")
+						else:
+							final_text = gate.remaining(clean_text)
+							missing_tool_text = not clean_text.strip() and not stream_tool_calls
+					if rendered := link_labels.feed(final_text, final=True, clean_plain=_cleanup_reply_markdown):
+						yield make_chunk({"content": rendered})
+					if missing_tool_text:
+						logger.warning("Streaming reply had only an unparseable tool_call block")
+						yield make_chunk({"content": "\n\n[上游只返回了一个解析不了的 tool_call 块，请重试]"})
 
 					# Close thinking tag if it was never closed
 					if thinking_started and not thinking_ended:
@@ -2315,16 +2370,28 @@ async def create_chat_completion(
 			# tools：把 ```tool_call``` 围栏解析成 OpenAI 的 tool_calls
 			tool_calls: List[Dict[str, Any]] = []
 			if tools_active:
-				clean_text, tool_calls = parse_tool_calls(raw_text)
-				if not clean_text.strip() and not tool_calls:
-					# 只有一个解析不了的围栏（JSON 写坏 / 没有工具名）：必须报错，
-					# 不能回 200 + content:null 且不带 tool_calls，客户端看不出失败
+				clean_text, tool_calls, failures = parse_tool_calls_with_diagnostics(raw_text)
+				if failures:
+					record_unparsed_tool_call(
+						source="non_stream",
+						request_id=REQUEST_ID.get() or "",
+						model=request.model,
+						cid=response.metadata[0] if getattr(response, "metadata", None) else "",
+						reason="unparseable_tool_call_fence",
+						failures=failures,
+						raw_text=raw_text,
+					)
+				if not tool_calls and failures and raw_text.strip():
+					# 无法解析成工具调用时把原始输出返回给客户端，不截断不报 502
+					raw_text = raw_text
+				elif not clean_text.strip() and not tool_calls:
 					logger.warning("Non-stream reply had only an unparseable tool_call block")
 					raise HTTPException(
 						status_code=502,
 						detail="upstream reply had only an unparseable tool_call block; please retry",
 					)
-				raw_text = clean_text
+				else:
+					raw_text = clean_text
 
 			reply_text = thoughts_text + raw_text
 			# 提取并追加图片响应

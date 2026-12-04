@@ -513,3 +513,39 @@ def test_quota_exhausted_cools_until_cached_reset_and_switches_bucket():
 		assert "quota_cooldowns" in pool.snapshot()[0]
 
 	asyncio.run(run())
+
+
+def test_pool_sync_respects_standby_removal_and_restore():
+	accounts = [
+		{"psid": "psid-1", "psidts": "ts-1", "label": "a1", "status": "active", "version": 1},
+		{"psid": "psid-2", "psidts": "ts-2", "label": "a2", "status": "active", "version": 1},
+	]
+	keeper = CookieKeeperClient(
+		"http://127.0.0.1:18089",
+		http_client_factory=lambda: _FakeAsyncHttp(lambda m, u, k: _MockResponse(200, {"accounts": list(accounts)})),
+	)
+	pool = CookiePool(
+		[CookieEntry("psid-1", "ts-1", "a1"), CookieEntry("psid-2", "ts-2", "a2")],
+		keeper_client=keeper,
+		cooldown_wait=0.0,
+	)
+
+	async def run():
+		await pool.sync_from_keeper()
+		# 把 psid-1 设为 standby 后，Keeper 不再返回 psid-1
+		accounts[:] = [{"psid": "psid-2", "psidts": "ts-2", "label": "a2", "status": "active", "version": 1}]
+		await pool.sync_from_keeper()
+		lease = await pool.acquire()
+		assert lease.psid == "psid-2"
+		lease.release()
+		assert pool.slots[0].keeper_excluded is True
+
+		# 恢复出号后，sync_from_keeper 自动放回可调度槽位
+		accounts[:] = [
+			{"psid": "psid-1", "psidts": "ts-1", "label": "a1", "status": "active", "version": 2},
+			{"psid": "psid-2", "psidts": "ts-2", "label": "a2", "status": "active", "version": 1},
+		]
+		await pool.sync_from_keeper()
+		assert pool.slots[0].keeper_excluded is False
+
+	asyncio.run(run())

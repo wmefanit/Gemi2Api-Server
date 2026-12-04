@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -34,6 +35,7 @@ import httpx
 import uvicorn
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
 from cookie_pool import (
@@ -131,6 +133,7 @@ class AccountRecord:
 	label: str = ""
 	tier: str = "unknown"  # free | paid | unknown，只记事实，不做取号策略
 	tier_label: str = ""
+	standby: bool = False  # True 时仅后台保鲜，不向网关出号
 	status: str = "active"  # active | cooldown | auth_failed
 	version: int = 1
 	consecutive_429: int = 0
@@ -156,6 +159,7 @@ class AccountRecord:
 			"extra_cookie_names": sorted(self.extras.keys()),
 			"tier": self.tier,
 			"tier_label": self.tier_label,
+			"standby": bool(self.standby),
 			"status": self.status,
 			"version": self.version,
 			"consecutive_429": self.consecutive_429,
@@ -345,6 +349,7 @@ class CookieKeeperStore:
 					label=str(raw.get("label") or ""),
 					tier=normalize_tier(raw.get("tier") or raw.get("tier_label")),
 					tier_label=str(raw.get("tier_label") or ""),
+					standby=bool(raw.get("standby") or False),
 					status=str(raw.get("status") or "active"),
 					version=int(raw.get("version") or 1),
 					consecutive_429=int(raw.get("consecutive_429") or 0),
@@ -381,13 +386,13 @@ class CookieKeeperStore:
 				pass
 			raise
 
-	def list_accounts(self, include_unhealthy: bool = True) -> List[AccountRecord]:
+	def list_accounts(self, include_unhealthy: bool = True, include_standby: bool = True) -> List[AccountRecord]:
 		with self._lock:
 			# 用 asdict 复制：手写字段列表漏掉过 tier，导致 /health 显示档位永远是 unknown
 			records = [
 				AccountRecord(**{**asdict(rec), "extras": dict(rec.extras)})
 				for rec in self._accounts.values()
-				if include_unhealthy or rec.status != "auth_failed"
+				if (include_unhealthy or rec.status != "auth_failed") and (include_standby or not rec.standby)
 			]
 		return records
 
@@ -481,6 +486,7 @@ class CookieKeeperStore:
 		replace_extras: bool = False,
 		tier: str = "",
 		tier_label: str = "",
+		standby: Optional[bool] = None,
 	) -> AccountRecord:
 		"""人工/扩展/面板提交新 Cookie：立即激活并持久化。"""
 		now = time.time()
@@ -500,6 +506,7 @@ class CookieKeeperStore:
 					label=label,
 					tier=normalize_tier(tier or tier_label),
 					tier_label=tier_label,
+					standby=bool(standby) if standby is not None else False,
 					status="active",
 					version=1,
 					updated_at=now,
@@ -524,6 +531,8 @@ class CookieKeeperStore:
 				existing.tier = new_tier
 			if tier_label:
 				existing.tier_label = tier_label
+			if standby is not None:
+				existing.standby = bool(standby)
 			existing.status = "active"
 			existing.consecutive_429 = 0
 			existing.consecutive_errors = 0
@@ -658,6 +667,16 @@ class CookieKeeperStore:
 			self._save_locked()
 			return AccountRecord(**{**asdict(rec), "extras": dict(rec.extras)})
 
+	def record_recheck_inconclusive(self, psid: str, now: Optional[float] = None) -> Optional[AccountRecord]:
+		ts = time.time() if now is None else now
+		with self._lock:
+			rec = self._accounts.get(psid)
+			if rec is None:
+				return None
+			rec.last_checked_at = ts
+			self._save_locked()
+			return AccountRecord(**{**asdict(rec), "extras": dict(rec.extras)})
+
 	def set_tier(self, psid: str, tier_label: str) -> Optional[AccountRecord]:
 		"""记录探测到的账号档位事实（不改变可用状态）。"""
 		normalized = normalize_tier(tier_label)
@@ -672,6 +691,16 @@ class CookieKeeperStore:
 				rec.tier_label = tier_label or rec.tier_label
 				rec.updated_at = time.time()
 				self._save_locked()
+			return AccountRecord(**{**asdict(rec), "extras": dict(rec.extras)})
+
+	def set_standby(self, psid: str, standby: bool) -> Optional[AccountRecord]:
+		"""切换账号的仅保鲜不出号（standby）标记。"""
+		with self._lock:
+			rec = self._accounts.get(psid)
+			if rec is None:
+				return None
+			rec.standby = bool(standby)
+			self._save_locked()
 			return AccountRecord(**{**asdict(rec), "extras": dict(rec.extras)})
 
 	def delete(self, psid: str) -> bool:
@@ -691,11 +720,14 @@ class CookieKeeperService:
 		store: CookieKeeperStore,
 		transport: KeeperTransport,
 		*,
-		rotate_interval: float = 600.0,
+		rotate_interval: float = 570.0,
 		min_rotate_interval: float = 60.0,
-		jitter_seconds: float = 15.0,
+		jitter_seconds: float = 90.0,
 		recheck_interval: float = 1800.0,
+		confirm_probe_attempts: int = 3,
+		confirm_probe_delay: float = 3.0,
 		time_fn=time.time,
+		sleep_fn=asyncio.sleep,
 	):
 		self.store = store
 		self.transport = transport
@@ -703,10 +735,59 @@ class CookieKeeperService:
 		self.rotate_interval = max(60.0, float(rotate_interval))
 		self.min_rotate_interval = max(1.0, float(min_rotate_interval))
 		self.jitter_seconds = max(0.0, float(jitter_seconds))
+		self.confirm_probe_attempts = max(1, int(confirm_probe_attempts))
+		self.confirm_probe_delay = max(0.0, float(confirm_probe_delay))
 		self._time_fn = time_fn
+		self._sleep_fn = sleep_fn
 		self._account_locks: Dict[str, asyncio.Lock] = {}
+		self._next_rotate_at: Dict[str, float] = {}
+		self._recheck_failures: Dict[str, int] = {}
 		self._bg_task: Optional[asyncio.Task] = None
 		self._stop_event = asyncio.Event()
+
+	def _recheck_interval_for(self, psid: str) -> float:
+		steps = (120.0, 300.0, 900.0, self.recheck_interval)
+		idx = min(self._recheck_failures.get(psid, 0), len(steps) - 1)
+		return min(self.recheck_interval, steps[idx])
+
+	async def _confirm_auth_failed_probe(self, rec: AccountRecord, psidts: str) -> ProbeResult:
+		"""判死前连续探活确认，避免单次网络/页面抖动误杀账号。"""
+		probe = ProbeResult()
+		for attempt in range(self.confirm_probe_attempts):
+			probe = await self.transport.probe_app(rec.psid, psidts, rec.extras)
+			if probe.authenticated:
+				return probe
+			if probe.error is not None or probe.status_code >= 500 or probe.status_code == 429:
+				return probe
+			if attempt + 1 < self.confirm_probe_attempts and self.confirm_probe_delay > 0:
+				await self._sleep_fn(self.confirm_probe_delay)
+		return probe
+
+	def _sample_interval(self) -> float:
+		jitter = random.uniform(-self.jitter_seconds, self.jitter_seconds) if self.jitter_seconds else 0.0
+		return max(self.min_rotate_interval, self.rotate_interval + jitter)
+
+	def _phase_stagger(self, psid: str, window: float) -> float:
+		if self.jitter_seconds <= 0 or window <= 0:
+			return 0.0
+		digest = hashlib.sha256(psid.encode("utf-8")).digest()
+		ratio = int.from_bytes(digest[:4], "big") / 0xFFFFFFFF
+		return ratio * window
+
+	def _ensure_due_at(self, rec: AccountRecord, now: float) -> float:
+		due_at = self._next_rotate_at.get(rec.psid)
+		if due_at is not None:
+			return due_at
+		if rec.last_rotated_at > 0:
+			due_at = rec.last_rotated_at + self._sample_interval()
+			if due_at <= now:
+				# 重启时多个账号同时到期，按账号哈希错峰打散，避免同秒齐发
+				due_at = now + self._phase_stagger(rec.psid, min(90.0, self.rotate_interval * 0.15))
+		else:
+			# 首次加入巡检的账号按独立相位错开，避免批量导入后同秒打上游
+			due_at = now + self._phase_stagger(rec.psid, min(300.0, self.rotate_interval * 0.5))
+		self._next_rotate_at[rec.psid] = due_at
+		return due_at
 
 	def _lock_for(self, psid: str) -> asyncio.Lock:
 		lock = self._account_locks.get(psid)
@@ -744,6 +825,7 @@ class CookieKeeperService:
 				if rec.last_rotated_at > 0 and (now - rec.last_rotated_at) < self.min_rotate_interval:
 					return {"psid_masked": mask_secret(psid), "action": "skipped", "reason": "too_frequent", "account": rec}
 
+			self._next_rotate_at[psid] = now + self._sample_interval()
 			res = await self.transport.post_rotate(rec.psid, rec.psidts)
 			if res.error is not None:
 				delay = self._error_backoff(rec.consecutive_errors)
@@ -764,7 +846,7 @@ class CookieKeeperService:
 					return {"psid_masked": mask_secret(psid), "action": "rotated", "changed": True, "account": updated}
 				# 200 但没下发新值：会话可能已经死了（上游对失效会话也照回 200）。
 				# 必须探活复核，不能当成"轮换正常"，否则面板一直显示正常、网关却全是 401。
-				probe = await self.transport.probe_app(rec.psid, res.new_psidts or rec.psidts, rec.extras)
+				probe = await self._confirm_auth_failed_probe(rec, res.new_psidts or rec.psidts)
 				if probe.authenticated:
 					note = "RotateCookies 返回 200，1PSIDTS 未变化（会话仍有效）"
 					if rec.unchanged_streak >= 1:
@@ -793,6 +875,7 @@ class CookieKeeperService:
 					return {"psid_masked": mask_secret(psid), "action": "unchanged", "reason": reason, "account": updated}
 				reason = f"1PSIDTS 未变化且 /app 确认未登录：{probe.detail}{osid_hint}"
 				updated = self.store.record_auth_failed(psid, reason, now=now)
+				self._recheck_failures[psid] = 0
 				await self._alert(f"账号 {rec.name} 已停用", reason)
 				logger.error("账号 %s 登录已失效：%s", rec.name, reason)
 				return {"psid_masked": mask_secret(psid), "action": "auth_failed", "reason": reason, "account": updated}
@@ -810,7 +893,7 @@ class CookieKeeperService:
 				return {"psid_masked": mask_secret(psid), "action": "rate_limited", "delay": delay, "account": updated}
 
 			if res.status_code in (401, 403):
-				probe = await self.transport.probe_app(rec.psid, rec.psidts, rec.extras)
+				probe = await self._confirm_auth_failed_probe(rec, rec.psidts)
 				if probe.error is not None or (probe.status_code >= 500 or probe.status_code == 429):
 					delay = self._error_backoff(rec.consecutive_errors)
 					reason = f"RotateCookies 返回 {res.status_code}，/app 复核异常：{probe.error or probe.status_code}"
@@ -829,6 +912,7 @@ class CookieKeeperService:
 				osid_hint = "" if has_osid else "（缺少 OSID，请导出完整 Cookie）"
 				reason = f"RotateCookies {res.status_code} 且 /app 确认未登录：{probe.detail}{osid_hint}"
 				updated = self.store.record_auth_failed(psid, reason, now=now)
+				self._recheck_failures[psid] = 0
 				await self._alert(f"账号 {rec.name} 已停用", reason)
 				return {"psid_masked": mask_secret(psid), "action": "auth_failed", "reason": reason, "account": updated}
 
@@ -851,17 +935,15 @@ class CookieKeeperService:
 		for rec in self.store.list_accounts(include_unhealthy=True):
 			if rec.status == "auth_failed":
 				# 单向状态会让一次误判永久废掉账号，所以失效号也要按间隔复查
-				if now - max(rec.last_checked_at, rec.last_alert_at) < self.recheck_interval:
+				if now - max(rec.last_checked_at, rec.last_alert_at) < self._recheck_interval_for(rec.psid):
 					continue
 				results.append(await self.recheck_account(rec.psid))
 				continue
 			if rec.cooldown_until > now:
 				continue
-			if rec.last_rotated_at > 0:
-				jitter = random.uniform(-self.jitter_seconds, self.jitter_seconds) if self.jitter_seconds else 0.0
-				due_at = rec.last_rotated_at + max(self.min_rotate_interval, self.rotate_interval + jitter)
-				if now < due_at:
-					continue
+			due_at = self._ensure_due_at(rec, now)
+			if now < due_at:
+				continue
 			try:
 				results.append(await self.rotate_account(rec.psid))
 			except Exception as exc:
@@ -878,12 +960,16 @@ class CookieKeeperService:
 			now = self._time_fn()
 			if probe.authenticated:
 				updated = self.store.record_recovered(psid, "定期复核已恢复登录态", now=now)
+				self._recheck_failures.pop(psid, None)
 				await self._alert(f"账号 {rec.name} 已恢复", "定期复核通过，重新参与轮换")
 				return {"psid_masked": mask_secret(psid), "action": "recovered", "account": updated}
 			if probe.error is None and (probe.redirected_login or probe.status_code in (401, 403)):
 				self.store.record_auth_failed(psid, f"复核仍未登录：{probe.detail}", now=now)
+				self._recheck_failures[psid] = self._recheck_failures.get(psid, 0) + 1
 				return {"psid_masked": mask_secret(psid), "action": "auth_failed", "reason": probe.detail}
 			# 探活本身不可靠（网络/风控页）：保留原状态，等下一轮
+			self.store.record_recheck_inconclusive(psid, now=now)
+			self._recheck_failures[psid] = self._recheck_failures.get(psid, 0) + 1
 			logger.info("账号 %s 复核未能确认状态（%s），保持现状", rec.name, probe.detail)
 			return {"psid_masked": mask_secret(psid), "action": "unknown", "reason": probe.detail}
 
@@ -952,6 +1038,10 @@ class CookieTierRequest(BaseModel):
 	tier_label: str = ""
 
 
+class CookieStandbyRequest(BaseModel):
+	standby: bool
+
+
 class CookieUpsertItem(BaseModel):
 	psid: str = ""
 	psidts: str = ""
@@ -961,6 +1051,7 @@ class CookieUpsertItem(BaseModel):
 	replace_extras: bool = False
 	tier: str = ""
 	tier_label: str = ""
+	standby: Optional[bool] = None
 
 
 class CookieUpsertRequest(BaseModel):
@@ -972,6 +1063,7 @@ class CookieUpsertRequest(BaseModel):
 	replace_extras: bool = False
 	tier: str = ""
 	tier_label: str = ""
+	standby: Optional[bool] = None
 	validate_login: bool = False
 	accounts: List[CookieUpsertItem] = Field(default_factory=list)
 
@@ -1021,8 +1113,9 @@ def create_app(
 	should_seed = (service is None) if seed_on_startup is None else seed_on_startup
 	if service is None:
 		proxy = (os.environ.get("COOKIE_PROXY") or os.environ.get("GEMINI_PROXY") or "").strip() or None
-		rotate_interval = _env_float("COOKIE_ROTATE_INTERVAL", 600.0)
+		rotate_interval = _env_float("COOKIE_ROTATE_INTERVAL", 570.0)
 		min_rotate = _env_float("COOKIE_MIN_ROTATE_INTERVAL", 60.0)
+		jitter_seconds = _env_float("COOKIE_ROTATE_JITTER", min(90.0, rotate_interval * 0.16))
 		store = CookieKeeperStore(default_state_file())
 		transport = CurlCffiKeeperTransport(proxy=proxy)
 		service = CookieKeeperService(
@@ -1030,6 +1123,7 @@ def create_app(
 			transport,
 			rotate_interval=rotate_interval,
 			min_rotate_interval=min_rotate,
+			jitter_seconds=jitter_seconds,
 		)
 
 	@asynccontextmanager
@@ -1065,6 +1159,148 @@ def create_app(
 		if token != expected:
 			raise HTTPException(status_code=401, detail="invalid cookie keeper token")
 
+	def _serialize_account(a: AccountRecord, include_secrets: bool) -> Dict[str, Any]:
+		data = a.to_public_dict(include_secrets=include_secrets)
+		data["next_rotate_at"] = service._next_rotate_at.get(a.psid, 0.0)
+		return data
+
+	_KEEPER_DASHBOARD_HTML = """<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Cookie Keeper 账号状态面板</title>
+<style>
+:root{--bg:#0b111b;--card:#131c2b;--line:#223047;--text:#e6edf7;--muted:#8b9bb4;--ok:#3ad29f;--warn:#f5b94c;--err:#ff6b78;--blue:#5aa9ff}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;padding:20px}
+.wrap{max-width:1100px;margin:0 auto;display:grid;gap:16px}
+.top{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px}
+.h1{font-size:20px;font-weight:700;margin:0}
+.bar{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+input,textarea,select,button{font:inherit;border-radius:8px;border:1px solid var(--line);background:#0d1522;color:var(--text);padding:7px 10px}
+button{cursor:pointer;background:#1a2940;border-color:#2a3e5f}button:hover{background:#223654}
+button.primary{background:#1f4e8c;border-color:#2f6fc0}button.danger{background:#471d24;border-color:#742d38;color:#ffb4bc}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px}
+.stat{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px}
+.stat b{display:block;font-size:22px;margin-top:4px}.muted{color:var(--muted);font-size:12px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px}
+table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:10px 8px;border-bottom:1px solid var(--line);vertical-align:top}
+th{color:var(--muted);font-weight:600;font-size:12px}
+.badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:12px;font-weight:600}
+.b-active{background:rgba(58,210,159,.15);color:var(--ok)}.b-cooldown{background:rgba(245,185,76,.15);color:var(--warn)}.b-auth_failed{background:rgba(255,107,120,.15);color:var(--err)}.b-standby{background:rgba(90,169,255,.15);color:var(--blue)}
+.actions{display:flex;gap:6px;flex-wrap:wrap}.actions button{padding:4px 8px;font-size:12px}
+.msg{padding:8px 12px;border-radius:8px;display:none}.msg.show{display:block}.msg.ok{background:rgba(58,210,159,.15);color:var(--ok)}.msg.err{background:rgba(255,107,120,.15);color:var(--err)}
+.form-grid{display:grid;grid-template-columns:1fr 180px 150px;gap:8px;margin-top:8px}@media(max-width:720px){.form-grid{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="top">
+    <h1 class="h1">Cookie Keeper 账号状态面板</h1>
+    <div class="bar">
+      <input id="tok" type="password" placeholder="管理 Token（有配置再填）" style="width:210px">
+      <button onclick="saveToken()">保存 Token</button>
+      <button class="primary" onclick="refreshAll()">刷新</button>
+    </div>
+  </div>
+  <div id="msg" class="msg"></div>
+  <div class="stats" id="stats"></div>
+  <div class="card">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+      <strong>账号列表</strong><span class="muted" id="syncAt">--</span>
+    </div>
+    <div style="overflow-x:auto">
+      <table>
+        <thead><tr><th>账号</th><th>状态 / 档位</th><th>上次轮换</th><th>下次轮换</th><th>错误 / 说明</th><th>操作</th></tr></thead>
+        <tbody id="rows"><tr><td colspan="6" class="muted">加载中...</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+  <div class="card">
+    <strong>导入 / 更新 Cookie</strong>
+    <textarea id="rawCookie" rows="3" placeholder="整段粘贴 Cookie（需包含 __Secure-1PSID 和 __Secure-1PSIDTS）" style="width:100%;margin-top:8px;font-family:monospace;font-size:12px"></textarea>
+    <div class="form-grid">
+      <input id="impLabel" placeholder="备注名（可选）">
+      <input id="impTier" placeholder="档位（如 Google AI Pro / Free）">
+      <label style="display:flex;align-items:center;gap:6px"><input id="impStandby" type="checkbox"> 仅挂机(standby)</label>
+    </div>
+    <div style="margin-top:10px;display:flex;gap:10px;align-items:center">
+      <button class="primary" onclick="importCookie()">导入并激活</button>
+      <label class="muted" style="display:flex;align-items:center;gap:6px"><input id="impValidate" type="checkbox" checked> 导入时顺便探活</label>
+    </div>
+  </div>
+</div>
+<script>
+const tokEl = document.getElementById('tok');
+tokEl.value = localStorage.getItem('ck_token') || '';
+function saveToken(){ localStorage.setItem('ck_token', tokEl.value.trim()); refreshAll(); }
+function hdrs(){ const t = (tokEl.value || '').trim(); return t ? {'Authorization':'Bearer '+t, 'Content-Type':'application/json'} : {'Content-Type':'application/json'}; }
+function showMsg(txt, ok=true){ const m=document.getElementById('msg'); m.textContent=txt; m.className='msg show '+(ok?'ok':'err'); setTimeout(()=>m.classList.remove('show'), 4500); }
+function fmtTs(ts){ if(!ts) return '--'; return new Date(ts*1000).toLocaleString('zh-CN',{hour12:false}); }
+function fmtLeft(ts){ if(!ts) return '--'; const s=Math.round(ts - Date.now()/1000); if(s<=0) return '即将触发'; const m=Math.floor(s/60), r=s%60; return m+'分'+r+'秒'; }
+function esc(s){ return String(s||'').replace(/[&<>"']/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+async function act(psid, path, body=null){
+  if(!psid){ showMsg('请先填写管理 Token 再操作', false); return; }
+  const r = await fetch('/v1/cookies/'+encodeURIComponent(psid)+path, {method: path===''?'DELETE':'POST', headers: hdrs(), body: body?JSON.stringify(body):undefined});
+  const d = await r.json().catch(()=>({}));
+  if(!r.ok){ showMsg(d.detail || ('操作失败 HTTP '+r.status), false); return; }
+  showMsg('操作成功：'+(d.action || (d.standby!==undefined ? ('standby='+d.standby) : '完成'))); refreshAll();
+}
+async function importCookie(){
+  const cookie_raw = document.getElementById('rawCookie').value.trim();
+  if(!cookie_raw){ showMsg('请先粘贴 Cookie', false); return; }
+  const body = {cookie_raw, label: document.getElementById('impLabel').value.trim(), tier_label: document.getElementById('impTier').value.trim(), standby: document.getElementById('impStandby').checked, validate_login: document.getElementById('impValidate').checked};
+  const r = await fetch('/v1/cookies', {method:'POST', headers: hdrs(), body: JSON.stringify(body)});
+  const d = await r.json().catch(()=>({}));
+  if(!r.ok){ showMsg(d.detail || ('导入失败 HTTP '+r.status), false); return; }
+  document.getElementById('rawCookie').value=''; showMsg('已导入 '+((d.accounts||[]).length)+' 个账号'); refreshAll();
+}
+async function refreshAll(){
+  const h = await fetch('/health').then(r=>r.json()).catch(()=>null);
+  if(!h){ showMsg('无法连接 /health', false); return; }
+  document.getElementById('stats').innerHTML = [
+    ['总账号', h.total], ['正常 active', h.active], ['冷却 cooldown', h.cooldown], ['已失效 auth_failed', h.auth_failed], ['纯挂机 standby', h.standby||0]
+  ].map(([k,v])=>'<div class="stat"><span class="muted">'+k+'</span><b>'+v+'</b></div>').join('');
+  let list = h.accounts || [];
+  const full = await fetch('/v1/cookies?include_unhealthy=true&include_standby=true', {headers: hdrs()}).then(r=>r.ok?r.json():null).catch(()=>null);
+  if(full && Array.isArray(full.accounts)) list = full.accounts;
+  document.getElementById('syncAt').textContent = '更新于 '+new Date().toLocaleTimeString('zh-CN',{hour12:false}) + (full?'':'（只读模式，填 Token 可操作）');
+  const tbody = document.getElementById('rows');
+  if(!list.length){ tbody.innerHTML='<tr><td colspan="6" class="muted">暂无账号</td></tr>'; return; }
+  tbody.innerHTML = list.map(a=>{
+    const st = a.status || 'unknown';
+    const ps = a.psid || '';
+    const stBadge = '<span class="badge b-'+esc(st)+'">'+esc(st)+'</span>';
+    const sbBadge = a.standby ? ' <span class="badge b-standby">纯挂机</span>' : '';
+    const cd = a.cooldown_remaining>0 ? '<div class="muted">冷却剩余 '+a.cooldown_remaining+'s</div>' : '';
+    const btns = ps ? (
+      '<div class="actions">'
+      +'<button onclick="act(\''+esc(ps)+'\',\'/rotate?force=true\')">立即轮换</button>'
+      +'<button onclick="act(\''+esc(ps)+'\',\'/recheck\')">重新探活</button>'
+      +'<button onclick="act(\''+esc(ps)+'\',\'/standby\',{standby:'+(a.standby?'false':'true')+'})">'+(a.standby?'恢复出号':'设纯挂机')+'</button>'
+      +'<button class="danger" onclick="if(confirm(\'确定删除？\'))act(\''+esc(ps)+'\',\'\')">删除</button>'
+      +'</div>'
+    ) : '<span class="muted">需 Token 操作</span>';
+    return '<tr>'
+      +'<td><strong>'+esc(a.label)+'</strong><div class="muted">'+esc(a.psid_masked)+'</div></td>'
+      +'<td>'+stBadge+sbBadge+'<div class="muted">'+esc(a.tier_label||a.tier)+'</div>'+cd+'</td>'
+      +'<td>'+esc(fmtTs(a.last_rotated_at))+'<div class="muted">v'+esc(a.version)+'</div></td>'
+      +'<td>'+esc(fmtLeft(a.next_rotate_at))+'<div class="muted">'+esc(fmtTs(a.next_rotate_at))+'</div></td>'
+      +'<td class="muted" style="max-width:260px;word-break:break-word">'+esc(a.last_error||'--')+'</td>'
+      +'<td>'+btns+'</td></tr>';
+  }).join('');
+}
+refreshAll(); setInterval(refreshAll, 15000);
+</script>
+</body>
+</html>
+"""
+
+
+	@app.get("/", response_class=HTMLResponse)
+	async def dashboard():
+		return HTMLResponse(_KEEPER_DASHBOARD_HTML)
+
 	@app.get("/health")
 	async def health():
 		accounts = service.store.list_accounts(include_unhealthy=True)
@@ -1074,15 +1310,16 @@ def create_app(
 			"active": sum(1 for a in accounts if a.status == "active"),
 			"cooldown": sum(1 for a in accounts if a.status == "cooldown"),
 			"auth_failed": sum(1 for a in accounts if a.status == "auth_failed"),
+			"standby": sum(1 for a in accounts if a.standby),
 			"state_file": str(service.store.state_file),
-			"accounts": [a.to_public_dict(include_secrets=False) for a in accounts],
+			"accounts": [_serialize_account(a, include_secrets=False) for a in accounts],
 		}
 
 	@app.get("/v1/cookies", dependencies=[Depends(_verify_token)])
-	async def list_cookies(include_unhealthy: bool = Query(True)):
-		accounts = service.store.list_accounts(include_unhealthy=include_unhealthy)
+	async def list_cookies(include_unhealthy: bool = Query(True), include_standby: bool = Query(False)):
+		accounts = service.store.list_accounts(include_unhealthy=include_unhealthy, include_standby=include_standby)
 		return {
-			"accounts": [a.to_public_dict(include_secrets=True) for a in accounts],
+			"accounts": [_serialize_account(a, include_secrets=True) for a in accounts],
 			"fetched_at": time.time(),
 		}
 
@@ -1100,6 +1337,13 @@ def create_app(
 			raise HTTPException(status_code=404, detail="account not found")
 		return rec.to_public_dict(include_secrets=False)
 
+	@app.post("/v1/cookies/{psid}/standby", dependencies=[Depends(_verify_token)])
+	async def set_cookie_standby(psid: str, body: CookieStandbyRequest):
+		rec = service.store.set_standby(psid, body.standby)
+		if rec is None:
+			raise HTTPException(status_code=404, detail="account not found")
+		return rec.to_public_dict(include_secrets=False)
+
 	@app.post("/v1/cookies", dependencies=[Depends(_verify_token)])
 	async def upsert_cookies(body: CookieUpsertRequest):
 		items = body.accounts or [
@@ -1112,6 +1356,7 @@ def create_app(
 				replace_extras=body.replace_extras,
 				tier=body.tier,
 				tier_label=body.tier_label,
+				standby=body.standby,
 			)
 		]
 		saved: List[Dict[str, Any]] = []
@@ -1129,6 +1374,7 @@ def create_app(
 				replace_extras=item.replace_extras,
 				tier=item.tier,
 				tier_label=item.tier_label,
+				standby=item.standby,
 			)
 			if body.validate_login:
 				probe = await service.probe_account(psid)
@@ -1157,6 +1403,17 @@ def create_app(
 	async def trigger_rotate(psid: str, force: bool = Query(False)):
 		try:
 			result = await service.rotate_account(psid, force=force)
+		except KeyError as exc:
+			raise HTTPException(status_code=404, detail=str(exc)) from exc
+		account = result.pop("account", None)
+		if account is not None:
+			result["account"] = account.to_public_dict(include_secrets=False)
+		return result
+
+	@app.post("/v1/cookies/{psid}/recheck", dependencies=[Depends(_verify_token)])
+	async def trigger_recheck(psid: str):
+		try:
+			result = await service.recheck_account(psid)
 		except KeyError as exc:
 			raise HTTPException(status_code=404, detail=str(exc)) from exc
 		account = result.pop("account", None)

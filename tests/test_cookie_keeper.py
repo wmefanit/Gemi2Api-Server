@@ -109,7 +109,7 @@ def test_rotate_401_probes_app_before_declaring_auth_failed(tmp_path):
 	store = CookieKeeperStore(str(tmp_path / "state.json"))
 	store.upsert(psid="psid-1", psidts="ts-1", extras={"SID": "sid-1"}, label="a")
 	transport = _FakeTransport()
-	svc = CookieKeeperService(store, transport, time_fn=lambda: now[0], rotate_interval=600.0)
+	svc = CookieKeeperService(store, transport, time_fn=lambda: now[0], rotate_interval=600.0, confirm_probe_attempts=1)
 
 	# 情形 1：RotateCookies 401，但 /app 仍有 SNlM0e -> 不判死号
 	transport.rotate_results = [RotateHttpResult(status_code=401)]
@@ -165,7 +165,7 @@ def test_rotate_200_without_new_value_probes_login_state(tmp_path):
 	store = CookieKeeperStore(str(tmp_path / "state.json"))
 	store.upsert(psid="psid-1", psidts="ts-1", extras={"SID": "sid-1"}, label="a")
 	transport = _FakeTransport()
-	svc = CookieKeeperService(store, transport, time_fn=lambda: now[0], rotate_interval=600.0)
+	svc = CookieKeeperService(store, transport, time_fn=lambda: now[0], rotate_interval=600.0, confirm_probe_attempts=1)
 
 	# 200 但没下发新值 + 探活确认已掉线 -> 必须判死号，不能显示"轮换正常"
 	transport.rotate_results = [RotateHttpResult(status_code=200, new_psidts="ts-1")]
@@ -369,6 +369,10 @@ def test_recheck_keeps_status_when_probe_inconclusive(tmp_path, monkeypatch):
 	res = asyncio.run(svc.recheck_account("psid-1"))
 	assert res["action"] == "unknown"
 	assert store.get("psid-1").status == "auth_failed"
+	assert store.get("psid-1").last_checked_at == 1000.0
+	# 下一个 15s tick 不应重复刷 /app，必须等到阶梯间隔之后
+	now[0] = 1015.0
+	assert asyncio.run(svc.tick_once()) == []
 
 
 def test_disable_and_recovery_alert_once(tmp_path, monkeypatch):
@@ -384,3 +388,137 @@ def test_disable_and_recovery_alert_once(tmp_path, monkeypatch):
 	asyncio.run(svc.recheck_account("psid-1"))
 	text = alert_log.read_text(encoding="utf-8")
 	assert "已恢复" in text
+
+
+def test_tick_once_staggers_accounts_and_locks_single_jitter_draw(tmp_path):
+	now = [1000.0]
+	store = CookieKeeperStore(str(tmp_path / "state.json"))
+	store.upsert(psid="psid-alpha", psidts="ts-a", label="a")
+	store.upsert(psid="psid-beta", psidts="ts-b", label="b")
+	transport = _FakeTransport()
+	svc = CookieKeeperService(store, transport, time_fn=lambda: now[0])
+	assert svc.rotate_interval == 570.0
+	assert svc.jitter_seconds == 90.0
+
+	# 首次巡检：两号应有不同相位，不会在 t=1000 同秒齐发
+	first_tick = asyncio.run(svc.tick_once())
+	assert first_tick == []
+	due_a = svc._next_rotate_at["psid-alpha"]
+	due_b = svc._next_rotate_at["psid-beta"]
+	assert due_a != due_b
+	assert 1000.0 <= due_a <= 1300.0
+	assert 1000.0 <= due_b <= 1300.0
+
+	# 推进到较早账号到期前 1 秒：不重抽抖动，不应提前触发
+	earlier_psid, earlier_due = ("psid-alpha", due_a) if due_a < due_b else ("psid-beta", due_b)
+	later_due = max(due_a, due_b)
+	now[0] = earlier_due - 1.0
+	assert asyncio.run(svc.tick_once()) == []
+	assert svc._next_rotate_at[earlier_psid] == earlier_due
+
+	# 到点只触发先到期的那个，并重新抽签下一次 8~11 分钟间隔
+	now[0] = earlier_due
+	r_early = asyncio.run(svc.tick_once())
+	assert len(r_early) == 1
+	assert r_early[0]["action"] == "rotated"
+	next_due = svc._next_rotate_at[earlier_psid]
+	assert earlier_due + 480.0 <= next_due <= earlier_due + 660.0
+
+	# 另一个号在它自己的到期时间才触发
+	now[0] = later_due
+	r_late = asyncio.run(svc.tick_once())
+	assert len(r_late) == 1
+	assert len(transport.rotate_calls) == 2
+
+
+def test_standby_account_rotates_but_is_hidden_from_default_gateway_poll(tmp_path, monkeypatch):
+	monkeypatch.setenv("COOKIE_SERVICE_TOKEN", "t")
+	now = [1000.0]
+	state_file = tmp_path / "state.json"
+	store = CookieKeeperStore(str(state_file))
+	transport = _FakeTransport()
+	svc = CookieKeeperService(store, transport, time_fn=lambda: now[0], jitter_seconds=0.0)
+	app = create_app(svc, enable_background=False, seed_on_startup=False)
+
+	with TestClient(app) as client:
+		headers = {"Authorization": "Bearer t"}
+		assert client.post("/v1/cookies", headers=headers, json={"psid": "p-active", "psidts": "t1"}).status_code == 200
+		assert client.post("/v1/cookies", headers=headers, json={"psid": "p-idle", "psidts": "t2", "standby": True}).status_code == 200
+
+		# 默认 /v1/cookies 只返回非 standby 账号（网关不取走）
+		gateway_list = client.get("/v1/cookies", headers=headers).json()["accounts"]
+		assert [a["psid"] for a in gateway_list] == ["p-active"]
+
+		# include_standby=true 与 /health 能看到全部
+		all_list = client.get("/v1/cookies?include_standby=true", headers=headers).json()["accounts"]
+		assert {a["psid"] for a in all_list} == {"p-active", "p-idle"}
+		health = client.get("/health").json()
+		assert health["total"] == 2
+		assert health["standby"] == 1
+
+		# 后台巡检照样给 standby 账号续期
+		rotated = asyncio.run(svc.tick_once())
+		assert {r["psid_masked"] for r in rotated} == {cookie_keeper.mask_secret("p-active"), cookie_keeper.mask_secret("p-idle")}
+
+		# 运行中可随时切换回正式出号，也持久化到磁盘
+		assert client.post("/v1/cookies/p-idle/standby", headers=headers, json={"standby": False}).json()["standby"] is False
+		assert len(client.get("/v1/cookies", headers=headers).json()["accounts"]) == 2
+		assert client.post("/v1/cookies/p-idle/standby", headers=headers, json={"standby": True}).json()["standby"] is True
+
+	reloaded = CookieKeeperStore(str(state_file))
+	assert reloaded.get("p-idle").standby is True
+	assert reloaded.get("p-active").standby is False
+
+
+def test_confirm_probe_retries_before_auth_failed_and_stepped_recheck(tmp_path, monkeypatch):
+	monkeypatch.setenv("COOKIE_SERVICE_TOKEN", "t")
+	now = [1000.0]
+	store = CookieKeeperStore(str(tmp_path / "state.json"))
+	store.upsert(psid="psid-1", psidts="ts-1", label="acc")
+	transport = _FakeTransport()
+	async def _no_sleep(_sec):
+		return None
+	svc = CookieKeeperService(store, transport, time_fn=lambda: now[0], sleep_fn=_no_sleep, confirm_probe_attempts=3, confirm_probe_delay=1.0)
+
+	# 第 1 次探活失败，第 2 次成功：不应误判 auth_failed
+	transport.rotate_results = [RotateHttpResult(status_code=401)]
+	transport.probe_results = [
+		ProbeResult(status_code=200, authenticated=False, redirected_login=True, detail="闪断"),
+		ProbeResult(status_code=200, authenticated=True, has_snlm0e=True),
+	]
+	r1 = asyncio.run(svc.rotate_account("psid-1"))
+	assert r1["action"] == "rotate_rejected_session_alive"
+	assert store.get("psid-1").status == "active" or store.get("psid-1").status == "cooldown"
+
+	# 连续 3 次探活都失败才标 auth_failed
+	now[0] = 2000.0
+	transport.rotate_results = [RotateHttpResult(status_code=401)]
+	transport.probe_results = [
+		ProbeResult(status_code=200, authenticated=False, redirected_login=True, detail="未登录"),
+		ProbeResult(status_code=200, authenticated=False, redirected_login=True, detail="未登录"),
+		ProbeResult(status_code=200, authenticated=False, redirected_login=True, detail="未登录"),
+	]
+	r2 = asyncio.run(svc.rotate_account("psid-1"))
+	assert r2["action"] == "auth_failed"
+	assert store.get("psid-1").status == "auth_failed"
+
+	# 阶梯复核：120s -> 300s
+	now[0] = 2119.0
+	assert asyncio.run(svc.tick_once()) == []
+	now[0] = 2120.0
+	transport.probe_results = [ProbeResult(status_code=200, authenticated=False, redirected_login=True, detail="仍未登录")]
+	rec_res = asyncio.run(svc.tick_once())
+	assert len(rec_res) == 1 and rec_res[0]["action"] == "auth_failed"
+	now[0] = 2120.0 + 299.0
+	assert asyncio.run(svc.tick_once()) == []
+
+	# 面板首页与手动 /recheck 接口可用
+	app = create_app(svc, enable_background=False, seed_on_startup=False)
+	with TestClient(app) as client:
+		page = client.get("/")
+		assert page.status_code == 200
+		assert "Cookie Keeper 账号状态面板" in page.text
+		transport.probe_results = [ProbeResult(status_code=200, authenticated=True, has_snlm0e=True)]
+		recheck = client.post("/v1/cookies/psid-1/recheck", headers={"Authorization": "Bearer t"})
+		assert recheck.status_code == 200
+		assert recheck.json()["action"] == "recovered"
