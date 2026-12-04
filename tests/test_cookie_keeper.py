@@ -590,3 +590,57 @@ def test_split_cookie_bundle_supports_netscape_json_tsv_and_header():
 	assert psid == "psid-hdr"
 	assert psidts == "ts-hdr"
 	assert extras == {"COMPASS": "gwus-pd=abc", "OSID": "osid-hdr"}
+
+
+def test_upsert_cookie_only_touches_target_slot():
+	from cookie_pool import CookieEntry, CookiePool
+
+	created = []
+
+	class _FakeClient:
+		def __init__(self, psid, psidts, proxy=None):
+			self.psid = psid
+			self.psidts = psidts
+			self.cookies = {}
+			self.closed = False
+			self._running = True
+			self._auto_refresh = False
+			created.append(self)
+
+		async def init(self, timeout=None, auto_refresh=False):
+			return None
+
+		async def close(self):
+			self.closed = True
+
+	pool = CookiePool(
+		[CookieEntry("psid-a", "ts-a", "acc_a"), CookieEntry("psid-b", "ts-b", "acc_b")],
+		client_factory=_FakeClient,
+		activity_interval=0,
+	)
+
+	async def _run():
+		lease = await pool.acquire()
+		client_a_v1 = lease.client
+		lease.release()
+		pool.slots[0].successes = 5
+
+		# 新增第 3 个账号：只初始化它自己，不关闭/重置已在线的 acc_a
+		slot_c = await pool.upsert_cookie("psid-c", "ts-c", extras={"OSID": "osid-c"}, initialize=True)
+		assert len(pool.slots) == 3
+		assert slot_c.entry.psid == "psid-c"
+		assert slot_c.extras == {"OSID": "osid-c"}
+		assert slot_c.client is not None
+		assert client_a_v1.closed is False
+		assert pool.slots[0].client is client_a_v1
+		assert pool.slots[0].successes == 5
+		assert pool.slots[1].client is None
+
+		# 更新 acc_a：只重连 acc_a，不动 acc_c
+		slot_a = await pool.upsert_cookie("psid-a", "ts-a2", extras={"OSID": "osid-a2"}, initialize=True)
+		assert client_a_v1.closed is True
+		assert slot_a.client is not None and slot_a.client is not client_a_v1
+		assert slot_a.entry.psidts == "ts-a2"
+		assert slot_c.client.closed is False
+
+	asyncio.run(_run())

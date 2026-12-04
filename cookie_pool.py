@@ -26,8 +26,10 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime
+import hashlib
 import json
 import logging
+import math
 import os
 import re
 import ssl
@@ -48,6 +50,27 @@ except ImportError:  # pragma: no cover - curl_cffi is a runtime dependency
 	CurlSSLError = ()
 
 logger = logging.getLogger(__name__)
+
+SCHEDULING_EXPIRY_FIRST = "expiry_first"
+SCHEDULING_LRU = "lru"
+
+
+def normalize_scheduling_strategy(value: Optional[str]) -> str:
+	raw = (value or "").strip().lower()
+	if raw in ("lru", "round_robin", "legacy"):
+		return SCHEDULING_LRU
+	return SCHEDULING_EXPIRY_FIRST
+
+
+def _parse_reset_ts(raw: Any) -> Optional[float]:
+	if not raw:
+		return None
+	if isinstance(raw, (int, float)):
+		return float(raw)
+	try:
+		return datetime.fromisoformat(str(raw).strip()).timestamp()
+	except Exception:
+		return None
 
 _PSID_SAFE = re.compile(r"^[\w\-.]+$")
 _DELIMITERS = re.compile(r"[,;\t|]")
@@ -828,6 +851,8 @@ class CookiePool:
 		cooldown_wait: float = 20.0,
 		degrade_after: int = 3,
 		quota_cooldown_default: float = 900.0,
+		scheduling_strategy: str = SCHEDULING_EXPIRY_FIRST,
+		recent_sessions_provider: Optional[Callable[[], Dict[str, int]]] = None,
 	):
 		self.slots: List[ClientSlot] = [ClientSlot(entry, index) for index, entry in enumerate(entries)]
 		self.client_factory = client_factory
@@ -860,6 +885,8 @@ class CookiePool:
 		# 连续失败这么多轮的账号降级为「兜底号」：只有别的号都不可用才轮到它
 		self.degrade_after = max(1, int(degrade_after))
 		self.quota_cooldown_default = max(60.0, float(quota_cooldown_default))
+		self.scheduling_strategy = normalize_scheduling_strategy(scheduling_strategy)
+		self.recent_sessions_provider = recent_sessions_provider
 
 	def __len__(self) -> int:
 		return len(self.slots)
@@ -960,6 +987,53 @@ class CookiePool:
 				slot.last_error = ""
 		return updated
 
+	async def upsert_cookie(
+		self,
+		psid: str,
+		psidts: str,
+		*,
+		extras: Optional[Dict[str, str]] = None,
+		label: str = "",
+		initialize: bool = True,
+	) -> ClientSlot:
+		"""增量新增或更新单个账号槽位，不影响池中其它已初始化的账号。"""
+		clean_psid = str(psid or "").strip()
+		clean_psidts = str(psidts or "").strip()
+		clean_label = str(label or "").strip()
+		clean_extras = dict(extras or {})
+
+		slot = next((item for item in self.slots if item.entry.psid == clean_psid), None)
+		stale_client = None
+		if slot is None:
+			new_label = clean_label or f"acc_{len(self.slots) + 1}"
+			slot = ClientSlot(CookieEntry(clean_psid, clean_psidts, new_label), len(self.slots))
+			slot.extras = clean_extras
+			self.slots.append(slot)
+		else:
+			async with slot.init_lock:
+				new_label = clean_label or slot.entry.label or f"acc_{slot.index + 1}"
+				slot.entry = CookieEntry(clean_psid, clean_psidts, new_label)
+				slot.extras = clean_extras
+				slot.auth_failed = False
+				slot.keeper_excluded = False
+				slot.cooldown_until = 0.0
+				slot.quota_cooldown_until.clear()
+				slot.account_failures = 0
+				slot.last_error = ""
+				slot.quota_cache = None
+				if slot.client is not None:
+					stale_client, slot.client = slot.client, None
+
+		if stale_client is not None:
+			await _safe_close(stale_client)
+
+		if self.keeper_client is not None:
+			await self.sync_from_keeper()
+
+		if initialize:
+			await self._ensure_client(slot)
+		return slot
+
 	async def keepalive_once(self) -> List[str]:
 		"""周期巡检账号池。
 
@@ -1043,7 +1117,81 @@ class CookiePool:
 		"""在途请求数 + 是否正在初始化：初始化可能要几十秒，别让并发请求排在它后面干等。"""
 		return slot.inflight + (1 if slot.init_lock.locked() else 0)
 
-	def _pick(self, exclude: Set[str], quota_bucket: Optional[str] = None) -> Optional[ClientSlot]:
+	def _load_recent_sessions(self, recent_sessions: Optional[Dict[str, int]] = None) -> Dict[str, int]:
+		if recent_sessions is not None:
+			return recent_sessions
+		if self.recent_sessions_provider is not None:
+			try:
+				return dict(self.recent_sessions_provider() or {})
+			except Exception:
+				return {}
+		return {}
+
+	@staticmethod
+	def _recent_session_count(slot: ClientSlot, recent_sessions: Dict[str, int]) -> int:
+		if not recent_sessions:
+			return 0
+		psid = slot.entry.psid
+		if psid in recent_sessions:
+			return max(0, int(recent_sessions[psid]))
+		full_fp = hashlib.sha256(psid.encode("utf-8")).hexdigest()
+		if full_fp[:12] in recent_sessions:
+			return max(0, int(recent_sessions[full_fp[:12]]))
+		if full_fp in recent_sessions:
+			return max(0, int(recent_sessions[full_fp]))
+		return 0
+
+	def slot_priority_score(
+		self,
+		slot: ClientSlot,
+		*,
+		now: Optional[float] = None,
+		recent_sessions: Optional[Dict[str, int]] = None,
+	) -> float:
+		"""统一计算账号优先分：配额紧迫度（按绝对剩余量/距重置时间）经对数平滑，再按并发与近期绑定会话衰减。"""
+		now_ts = time.time() if now is None else float(now)
+		recent_map = self._load_recent_sessions(recent_sessions)
+		s30 = self._recent_session_count(slot, recent_map)
+		busy = self._busy(slot)
+
+		quota = slot.quota_cache or quota_view(slot.client)
+		windows = (quota or {}).get("windows") or []
+		if not windows:
+			base = 1.5
+		else:
+			urgency = 0.0
+			depleted_5h = False
+			for w in windows:
+				if not isinstance(w, dict):
+					continue
+				reset_ts = _parse_reset_ts(w.get("reset_at"))
+				if reset_ts is None:
+					continue
+				t_h = (reset_ts - now_ts) / 3600.0
+				if t_h <= 0:
+					continue
+				pct = float(w.get("usage_percentage") or 0.0)
+				raw_rem = w.get("remaining")
+				if raw_rem is None:
+					default_cap = 12096.0 if w.get("window") == "weekly" else 600.0
+					rem = max(0.0, (100.0 - pct) / 100.0 * default_cap)
+				else:
+					rem = max(0.0, float(raw_rem))
+				urgency += rem / (max(t_h, 0.25) * 600.0)
+				if w.get("window") == "5h" and (rem <= 0 or pct >= 99.0):
+					depleted_5h = True
+			base = 1.0 + math.log1p(max(0.0, urgency))
+			if depleted_5h:
+				base *= 0.05
+
+		return base / (1.0 + 1.5 * busy + 0.5 * s30)
+
+	def _pick(
+		self,
+		exclude: Set[str],
+		quota_bucket: Optional[str] = None,
+		recent_sessions: Optional[Dict[str, int]] = None,
+	) -> Optional[ClientSlot]:
 		now = time.time()
 		candidates = [
 			slot for slot in self.slots
@@ -1058,7 +1206,17 @@ class CookiePool:
 			below_cap = [slot for slot in candidates if self._busy(slot) < self.max_concurrency]
 			if below_cap:
 				candidates = below_cap
-		candidates.sort(key=lambda slot: (self._busy(slot), slot.last_used, slot.index))
+		if self.scheduling_strategy == SCHEDULING_LRU:
+			candidates.sort(key=lambda slot: (self._busy(slot), slot.last_used, slot.index))
+		else:
+			recent_map = self._load_recent_sessions(recent_sessions)
+			candidates.sort(
+				key=lambda slot: (
+					-self.slot_priority_score(slot, now=now, recent_sessions=recent_map),
+					slot.last_used,
+					slot.index,
+				)
+			)
 		return candidates[0]
 
 	def _pick_for(
@@ -1067,10 +1225,15 @@ class CookiePool:
 		requires_paid: bool,
 		requires_free: bool = False,
 		quota_bucket: Optional[str] = None,
+		recent_sessions: Optional[Dict[str, int]] = None,
 	) -> Optional[ClientSlot]:
 		"""按请求要求取号：需要付费档的请求不会落到免费号上；仅限免费号的模型也不会落到付费号上。"""
 		capable = {slot.entry.psid for slot in self.slots if slot.can_serve(requires_paid, requires_free=requires_free)}
-		return self._pick(exclude | (set(slot.entry.psid for slot in self.slots) - capable), quota_bucket=quota_bucket)
+		return self._pick(
+			exclude | (set(slot.entry.psid for slot in self.slots) - capable),
+			quota_bucket=quota_bucket,
+			recent_sessions=recent_sessions,
+		)
 
 	async def acquire(
 		self,
@@ -1078,6 +1241,7 @@ class CookiePool:
 		requires_paid: bool = False,
 		requires_free: bool = False,
 		quota_bucket: Optional[str] = None,
+		recent_sessions: Optional[Dict[str, int]] = None,
 	) -> CookieLease:
 		"""借一个可用账号；一个都借不到就抛 CookiePoolUnavailable。"""
 		if not self.slots:
@@ -1097,7 +1261,13 @@ class CookiePool:
 		waited = False
 		synced_keeper = False
 		for _ in range(len(self.slots) * 2 + 1):
-			slot = self._pick_for(skipped, requires_paid, requires_free=requires_free, quota_bucket=quota_bucket)
+			slot = self._pick_for(
+				skipped,
+				requires_paid,
+				requires_free=requires_free,
+				quota_bucket=quota_bucket,
+				recent_sessions=recent_sessions,
+			)
 			if slot is None:
 				if self.keeper_client is not None and not synced_keeper:
 					synced_keeper = True
@@ -1423,6 +1593,9 @@ class CookiePool:
 		else:
 			slot.quota_cooldown_until.clear()
 		slot.last_error = ""
+		view = quota_view(slot.client)
+		if view:
+			slot.quota_cache = view
 
 	def report_failure(
 		self,
@@ -1502,13 +1675,16 @@ class CookiePool:
 				return slot.client
 		return None
 
-	def snapshot(self) -> List[Dict[str, Any]]:
+	def snapshot(self, recent_sessions: Optional[Dict[str, int]] = None) -> List[Dict[str, Any]]:
 		"""给管理面板用的账号状态快照。"""
 		now = time.time()
+		recent_map = self._load_recent_sessions(recent_sessions)
 		rows: List[Dict[str, Any]] = []
 		for slot in self.slots:
 			quota_until = slot.quota_cooldown_for(None, now)
 			cooling_until = max(slot.cooldown_until, quota_until)
+			s30 = self._recent_session_count(slot, recent_map)
+			score = self.slot_priority_score(slot, now=now, recent_sessions=recent_map)
 			rows.append(
 				{
 					"index": slot.index,
@@ -1533,7 +1709,9 @@ class CookiePool:
 						if until > now
 					},
 					"last_error": slot.last_error,
-					"quota": quota_view(slot.client) or slot.quota_cache,
+					"quota": slot.quota_cache or quota_view(slot.client),
+					"priority_score": round(score, 2),
+					"recent_sessions_30m": s30,
 				}
 			)
 		return rows

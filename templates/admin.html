@@ -1340,6 +1340,28 @@
                             <span class="slider"></span>
                         </label>
                     </div>
+                    <div class="config-item">
+                        <div class="feature-copy" title="自动清理超过设定天数的非在途历史会话断点，0 表示不自动清理"><span class="feature-name">历史会话保留天数</span><span class="feature-description">默认 7 天，0 为不清理</span></div>
+                        <div style="display: flex; align-items: center; gap: 6px;">
+                            <input type="number" id="inputTaskCatchupTtlDays" min="0" step="1" style="width: 78px; padding: 5px 8px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface-alt); color: var(--text); font-size: 13px;">
+                            <button type="button" class="btn btn-ghost" style="padding: 5px 10px; font-size: 12px;" onclick="saveCatchupConfig()">保存</button>
+                        </div>
+                    </div>
+                    <div class="config-item">
+                        <div class="feature-copy" title="单条会话按 tiktoken 估算上下文超过阈值（单位 K，1K = 1000 tokens）后自动断开旧会话并新开会话；0 表示不限制"><span class="feature-name">单会话 Token 上限 (K)</span><span class="feature-description">超限重开新会话，0 为不限（如 120 = 120K）</span></div>
+                        <div style="display: flex; align-items: center; gap: 6px;">
+                            <input type="number" id="inputTaskCatchupMaxTokens" min="0" step="1" style="width: 78px; padding: 5px 8px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface-alt); color: var(--text); font-size: 13px;">
+                            <span style="font-size: 12px; color: var(--text-muted);">K</span>
+                            <button type="button" class="btn btn-ghost" style="padding: 5px 10px; font-size: 12px;" onclick="saveCatchupConfig()">保存</button>
+                        </div>
+                    </div>
+                    <div class="config-item">
+                        <div class="feature-copy" title="配额过期优先会按剩余额度与距重置时间打分，并结合在途数与近30分钟绑定会话数平滑分流"><span class="feature-name">账号池调度策略</span><span class="feature-description">默认按配额过期紧迫度与负载打分选号</span></div>
+                        <select id="selectPoolSchedulingStrategy" onchange="saveSchedulingStrategy()" style="padding: 5px 8px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface-alt); color: var(--text); font-size: 13px;">
+                            <option value="expiry_first">配额过期优先</option>
+                            <option value="lru">传统均衡轮询 (LRU)</option>
+                        </select>
+                    </div>
                 </div>
             </div>
         </section>
@@ -1688,9 +1710,13 @@
                 const tierText = (account.tier_label && String(account.tier_label))
                     || (quota && quota.tier && String(quota.tier))
                     || ((account.tier && account.tier !== 'unknown') ? String(account.tier).toUpperCase() : '');
-                if (quota || tierText) {
+                const hasScore = account.priority_score !== undefined && account.priority_score !== null;
+                const recentS30 = Number(account.recent_sessions_30m || 0);
+                if (quota || tierText || hasScore) {
                     const quotaBox = createElement('div', 'cookie-pool-quota');
                     if (tierText) quotaBox.appendChild(createElement('span', 'cookie-pool-quota-tier', tierText));
+                    if (hasScore) quotaBox.appendChild(createElement('span', 'cookie-pool-quota-chip', `优先分 ${Number(account.priority_score).toFixed(2)}`));
+                    if (recentS30 > 0) quotaBox.appendChild(createElement('span', 'cookie-pool-quota-chip', `30m会话 ${recentS30}`));
                     if (quota) {
                         (Array.isArray(quota.windows) ? quota.windows : []).forEach((windowInfo) => {
                             const pct = Number(windowInfo && windowInfo.usage_percentage);
@@ -1943,6 +1969,18 @@
                 document.getElementById('toggleAutoDelete').checked = data.auto_delete_chat || false;
                 document.getElementById('toggleDisableBuiltin').checked = data.disable_builtin_models || false;
                 document.getElementById('toggleHydrogenFreeOnly').checked = data.hydrogen_free_only !== false;
+                const ttlInput = document.getElementById('inputTaskCatchupTtlDays');
+                if (ttlInput && document.activeElement !== ttlInput) {
+                    ttlInput.value = (data.task_catchup_ttl_days ?? 7);
+                }
+                const maxTokInput = document.getElementById('inputTaskCatchupMaxTokens');
+                if (maxTokInput && document.activeElement !== maxTokInput) {
+                    maxTokInput.value = Math.round((data.task_catchup_max_context_tokens ?? 0) / 1000);
+                }
+                const stratSelect = document.getElementById('selectPoolSchedulingStrategy');
+                if (stratSelect && document.activeElement !== stratSelect) {
+                    stratSelect.value = data.pool_scheduling_strategy || 'expiry_first';
+                }
 
                 // 当前激活的 Gem ID（供配置弹窗和 Gems 卡片高亮使用）
                 currentGemId = data.gem_id || '';
@@ -2027,6 +2065,56 @@
             } catch (e) {
                 console.error('切换功能失败:', e);
                 checkbox.checked = !checkbox.checked;
+            }
+        }
+
+        // 保存会话清理与 Token 上限配置
+        async function saveSchedulingStrategy() {
+            const strat = document.getElementById('selectPoolSchedulingStrategy')?.value || 'expiry_first';
+            try {
+                const res = await fetch('/admin/api/config', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json', 'X-Admin-Token': adminToken },
+                    body: JSON.stringify({ pool_scheduling_strategy: strat })
+                });
+                const data = await res.json();
+                if (!res.ok) throw new Error(data.detail || '保存失败');
+                showToast(data.message || '调度策略已更新', 'success');
+                fetchStatus();
+            } catch (e) {
+                showToast('保存调度策略失败: ' + e.message, 'error');
+                fetchStatus();
+            }
+        }
+
+        async function saveCatchupConfig() {
+            const ttlRaw = document.getElementById('inputTaskCatchupTtlDays')?.value;
+            const maxTokRaw = document.getElementById('inputTaskCatchupMaxTokens')?.value;
+            const ttl = Number.parseInt(ttlRaw, 10);
+            const maxTokensK = Number.parseInt(maxTokRaw, 10);
+            if (!Number.isInteger(ttl) || ttl < 0 || !Number.isInteger(maxTokensK) || maxTokensK < 0) {
+                alert('请输入大于等于 0 的整数');
+                return;
+            }
+            try {
+                const res = await authFetch(`${API_BASE}/config`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        task_catchup_ttl_days: ttl,
+                        task_catchup_max_context_tokens: maxTokensK * 1000,
+                    }),
+                });
+                const data = await res.json();
+                if (res.ok && data.success) {
+                    alert(data.message || '会话策略已保存');
+                    fetchTasks();
+                } else {
+                    alert(data.detail || data.message || '保存失败');
+                }
+            } catch (e) {
+                console.error('保存会话策略失败:', e);
+                alert('保存失败: ' + e.message);
             }
         }
 

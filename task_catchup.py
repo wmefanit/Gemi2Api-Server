@@ -45,6 +45,43 @@ PENDING_STALE_SECONDS = float(os.getenv('GEMINI_PENDING_STALE_SECONDS', '600'))
 _DEFAULT_READBACK_DELAYS = (0.0, 2.0, 4.0)
 
 
+_TOKEN_ENCODER = None
+
+
+def _get_token_encoder():
+    global _TOKEN_ENCODER
+    if _TOKEN_ENCODER is not None:
+        return _TOKEN_ENCODER or None
+    try:
+        import tiktoken
+
+        _TOKEN_ENCODER = tiktoken.get_encoding('o200k_base')
+    except Exception:
+        _TOKEN_ENCODER = False
+    return _TOKEN_ENCODER or None
+
+
+def estimate_context_tokens(text):
+    """优先用 OpenAI tiktoken(o200k_base) 计算 token 数，不可用时回退按字符数粗估。"""
+    if not text:
+        return 0
+    encoder = _get_token_encoder()
+    if encoder is not None:
+        try:
+            return len(encoder.encode(text, disallowed_special=()))
+        except Exception:
+            pass
+    return (len(text) + 2) // 3
+
+
+def max_context_tokens_limit():
+    raw = os.getenv('TASK_CATCHUP_MAX_CONTEXT_TOKENS', '0')
+    try:
+        return max(0, int(str(raw).strip() or '0'))
+    except (TypeError, ValueError):
+        return 0
+
+
 def fp(value):
     return hashlib.sha256(value.encode()).hexdigest()[:12] if isinstance(value, str) and value else None
 
@@ -282,7 +319,7 @@ class CatchupRequest:
         return 'client_rewind'
 
     def _replay_limit(self, reason):
-        return MAX_REWIND_REPLAY_BYTES if reason == 'client_rewind' else self.max_replay_bytes
+        return MAX_REWIND_REPLAY_BYTES if reason in ('client_rewind', 'context_token_limit') else self.max_replay_bytes
 
     async def _route(self, transcript, scope, tools, choice, requires_history, generation_timeout, locked_key):
         messages = transcript.messages
@@ -422,10 +459,22 @@ class CatchupRequest:
             # 早期历史被改写且最近锚点不足以接回：降级新开会话，不抛 409。
             reason = 'history_conflict_new_session'
             self.stats.update(routing_decision=reason, session_reason=reason, anchor_messages=0)
-        head, offset, reason = await self._select_lease(transcript, heads, head, offset, reason)
         full = transcript.render(configuration=self._configuration(transcript, 0, {}, tools, choice)[1],
                                  validate=False)
         full_bytes = self.stats['full_prompt_bytes'] = len(full.encode())
+        estimated_tokens = self.stats['estimated_context_tokens'] = estimate_context_tokens(full)
+        max_context_tokens = max_context_tokens_limit()
+        if head is not None and max_context_tokens > 0 and estimated_tokens > max_context_tokens:
+            logger.info(
+                "gemini_catchup event=context_token_limit previous_cid=%s estimated_tokens=%d limit=%d",
+                fp(head['metadata'][0]) if head.get('metadata') else None,
+                estimated_tokens,
+                max_context_tokens,
+            )
+            head, offset, count = None, 0, 0
+            reason = 'context_token_limit'
+            self.stats.update(routing_decision=reason, session_reason=reason, anchor_messages=0)
+        head, offset, reason = await self._select_lease(transcript, heads, head, offset, reason)
         quota_excluded = set()
         pool = await self._pool()
         max_switches = max(1, len(getattr(pool, 'slots', None) or ()))

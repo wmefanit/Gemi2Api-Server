@@ -66,6 +66,9 @@ class ConfigUpdate(BaseModel):
 	gem_id: Optional[str] = None
 	feature: Optional[str] = None
 	enabled: Optional[bool] = None
+	task_catchup_ttl_days: Optional[int] = None
+	task_catchup_max_context_tokens: Optional[int] = None
+	pool_scheduling_strategy: Optional[str] = None
 
 
 def log_request(method: str, path: str, status: int, response_time: float = 0):
@@ -277,6 +280,9 @@ async def get_status(token: str = Depends(verify_admin_token)):
 		"auto_delete_chat": AUTO_DELETE_CHAT,
 		"disable_builtin_models": DISABLE_BUILTIN_MODELS,
 		"hydrogen_free_only": HYDROGEN_FREE_ONLY,
+		"task_catchup_ttl_days": getattr(main, "TASK_CATCHUP_TTL_DAYS", 7),
+		"task_catchup_max_context_tokens": getattr(main, "TASK_CATCHUP_MAX_CONTEXT_TOKENS", 0),
+		"pool_scheduling_strategy": getattr(main, "POOL_SCHEDULING_STRATEGY", "expiry_first"),
 		"gem_id": GEM_ID,
 		"version": _get_version(),
 		"start_time": datetime.fromtimestamp(_start_time).strftime("%Y-%m-%d %H:%M:%S"),
@@ -430,6 +436,55 @@ async def update_config(config: ConfigUpdate, token: str = Depends(verify_admin_
 		write_env(updates)
 		return {"success": True, "message": "配置已保存，重启服务后生效"}
 
+	# 更新会话清理与上下文阈值配置（即时热生效）
+	if config.task_catchup_ttl_days is not None or config.task_catchup_max_context_tokens is not None:
+		import main
+
+		updates = {}
+		pruned = 0
+		if config.task_catchup_ttl_days is not None:
+			if config.task_catchup_ttl_days < 0:
+				raise HTTPException(status_code=400, detail="历史会话保留天数不能为负数")
+			updates["TASK_CATCHUP_TTL_DAYS"] = str(config.task_catchup_ttl_days)
+			os.environ["TASK_CATCHUP_TTL_DAYS"] = str(config.task_catchup_ttl_days)
+			main.TASK_CATCHUP_TTL_DAYS = config.task_catchup_ttl_days
+		if config.task_catchup_max_context_tokens is not None:
+			if config.task_catchup_max_context_tokens < 0:
+				raise HTTPException(status_code=400, detail="单会话 Token 上限不能为负数")
+			updates["TASK_CATCHUP_MAX_CONTEXT_TOKENS"] = str(config.task_catchup_max_context_tokens)
+			os.environ["TASK_CATCHUP_MAX_CONTEXT_TOKENS"] = str(config.task_catchup_max_context_tokens)
+			main.TASK_CATCHUP_MAX_CONTEXT_TOKENS = config.task_catchup_max_context_tokens
+		write_env(updates)
+		if config.task_catchup_ttl_days is not None and config.task_catchup_ttl_days > 0 and getattr(main, "TASK_CATCHUP_DB", ""):
+			pruned = main.get_task_session_store(main.TASK_CATCHUP_DB).prune_expired(
+				ttl_days=config.task_catchup_ttl_days,
+				force=True,
+			)
+		suffix = f"（已清理 {pruned} 条过期会话）" if pruned else ""
+		return {
+			"success": True,
+			"message": f"会话策略已保存并生效{suffix}",
+			"task_catchup_ttl_days": main.TASK_CATCHUP_TTL_DAYS,
+			"task_catchup_max_context_tokens": main.TASK_CATCHUP_MAX_CONTEXT_TOKENS,
+		}
+
+	# 更新账号池调度策略（即时热生效）
+	if config.pool_scheduling_strategy is not None:
+		import main
+		from cookie_pool import normalize_scheduling_strategy
+		raw_strat = config.pool_scheduling_strategy.strip().lower()
+		if raw_strat not in ("expiry_first", "lru"):
+			raise HTTPException(status_code=400, detail="调度策略只支持 expiry_first 或 lru")
+		strategy = normalize_scheduling_strategy(raw_strat)
+		write_env({"POOL_SCHEDULING_STRATEGY": strategy})
+		os.environ["POOL_SCHEDULING_STRATEGY"] = strategy
+		main.POOL_SCHEDULING_STRATEGY = strategy
+		pool = getattr(main, "gemini_pool", None)
+		if pool is not None:
+			pool.scheduling_strategy = strategy
+		label = "配额过期优先" if strategy == "expiry_first" else "传统均衡轮询 (LRU)"
+		return {"success": True, "message": f"调度策略已切换为：{label}", "pool_scheduling_strategy": strategy}
+
 	# 更新 API_KEY
 	if config.api_key is not None:
 		write_env({"API_KEY": config.api_key})
@@ -538,8 +593,8 @@ async def update_cookies(cookies: CookieUpdate, token: str = Depends(verify_admi
 	# 同步推送到独立 Cookie Keeper（如已启用）
 	keeper_ok = await main.push_cookie_to_keeper(psid=psid, psidts=psidts, extras=extras)
 
-	# 池子里的旧客户端作废：下次请求按新 Cookie 重建
-	await main.reset_gemini_pool()
+	# 仅增量新增/更新该账号槽位，不影响池中其它在线账号
+	await main.upsert_pool_cookie(psid=psid, psidts=psidts, extras=extras, initialize=False)
 
 	suffix = ""
 	if keeper_ok is True:
@@ -576,9 +631,6 @@ async def save_cookies_and_reinit(cookies: CookieUpdate, token: str = Depends(ve
 
 	keeper_ok = await main.push_cookie_to_keeper(psid=psid, psidts=psidts, extras=extras, validate_login=True)
 
-	# 重新初始化：关掉池里全部客户端，再按新配置重建
-	await main.reset_gemini_pool()
-
 	suffix = ""
 	if keeper_ok is True:
 		suffix = "（已同步 Cookie Keeper）"
@@ -586,8 +638,9 @@ async def save_cookies_and_reinit(cookies: CookieUpdate, token: str = Depends(ve
 		suffix = "（注意：同步 Cookie Keeper 失败）"
 
 	try:
-		client = await main.get_gemini_client()
-		if client:
+		# 仅增量新增/更新并初始化当前这 1 个账号，不动其它已在线账号
+		slot = await main.upsert_pool_cookie(psid=psid, psidts=psidts, extras=extras, initialize=True)
+		if slot and slot.client:
 			return {"success": True, "message": f"Cookie 已保存，Gemini 重新连接成功{suffix}"}
 		else:
 			return {"success": False, "message": f"Cookie 已保存，但 Gemini 连接失败{suffix}"}

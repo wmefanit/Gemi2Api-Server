@@ -26,6 +26,16 @@ STORE_WAIT = float(os.environ.get('TASK_CATCHUP_STORE_WAIT', '240') or 240)
 
 # 同一进程内按会话排队；跨进程靠每个会话一个 flock 文件。
 _LOCKS = {}
+DEFAULT_TASK_CATCHUP_TTL_DAYS = 7
+PRUNE_INTERVAL_SECONDS = 3600.0
+
+
+def task_catchup_ttl_days() -> int:
+    raw = os.environ.get('TASK_CATCHUP_TTL_DAYS', str(DEFAULT_TASK_CATCHUP_TTL_DAYS))
+    try:
+        return max(0, int(str(raw).strip() or DEFAULT_TASK_CATCHUP_TTL_DAYS))
+    except (TypeError, ValueError):
+        return DEFAULT_TASK_CATCHUP_TTL_DAYS
 
 
 def _read_tail(raw_tail, receipt):
@@ -56,6 +66,7 @@ class TaskSessionStore:
         finally:
             os.umask(old_umask)
         self.path.chmod(0o600)
+        self._last_prune_at = 0.0
 
     def _connect(self):
         db = sqlite3.connect(self.path, timeout=20)
@@ -122,7 +133,27 @@ class TaskSessionStore:
         path.mkdir(mode=0o700, exist_ok=True)
         return path
 
+    def prune_expired(self, ttl_days=None, *, now=None, force=False):
+        days = task_catchup_ttl_days() if ttl_days is None else max(0, int(ttl_days))
+        if days <= 0:
+            return 0
+        ts = time.time() if now is None else float(now)
+        if not force and (ts - self._last_prune_at) < PRUNE_INTERVAL_SECONDS:
+            return 0
+        self._last_prune_at = ts
+        cutoff = ts - days * 86400.0
+        with closing(self._connect()) as db, db:
+            cur = db.execute(
+                "DELETE FROM task_checkpoints WHERE updated_at < ? AND (pending_json IS NULL OR pending_json = '')",
+                (cutoff,),
+            )
+            deleted = int(cur.rowcount or 0)
+        if deleted > 0:
+            logger.info('已清理 %d 条超过 %d 天的过期 Task 会话断点', deleted, days)
+        return deleted
+
     def list_scope(self, pool_scope):
+        self.prune_expired()
         with closing(self._connect()) as db:
             rows = db.execute('SELECT * FROM task_checkpoints WHERE pool_scope=?', (pool_scope,)).fetchall()
         result = []
@@ -173,3 +204,15 @@ class TaskSessionStore:
         else:
             with closing(self._connect()) as db, db:
                 db.execute('DELETE FROM task_checkpoints WHERE session_key=?', (checkpoint['session_key'],))
+
+    def recent_account_session_counts(self, window_seconds=1800.0, *, now=None):
+        window = float(window_seconds or 0)
+        if window <= 0:
+            return {}
+        cutoff = (time.time() if now is None else float(now)) - window
+        with closing(self._connect()) as db:
+            rows = db.execute(
+                'SELECT account_fingerprint, COUNT(*) AS cnt FROM task_checkpoints WHERE updated_at >= ? GROUP BY account_fingerprint',
+                (cutoff,),
+            ).fetchall()
+        return {row['account_fingerprint']: int(row['cnt']) for row in rows if row['account_fingerprint']}

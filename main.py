@@ -39,6 +39,7 @@ from PIL import Image
 from pydantic import BaseModel, ConfigDict
 
 from cookie_pool import (
+	normalize_scheduling_strategy,
 	CookieEntry,
 	CookieLease,
 	CookiePool,
@@ -320,6 +321,9 @@ SECURE_1PSIDTS = os.environ.get("SECURE_1PSIDTS", "")
 GEMINI_PROXY = (os.environ.get("GEMINI_PROXY") or "").strip() or None
 API_KEY = os.environ.get("API_KEY", "")
 TASK_CATCHUP_DB = os.environ.get("TASK_CATCHUP_DB", "").strip()
+TASK_CATCHUP_TTL_DAYS = max(0, int(_env_number("TASK_CATCHUP_TTL_DAYS", 7, int)))
+TASK_CATCHUP_MAX_CONTEXT_TOKENS = max(0, int(_env_number("TASK_CATCHUP_MAX_CONTEXT_TOKENS", 0, int)))
+POOL_SCHEDULING_STRATEGY = normalize_scheduling_strategy(os.getenv("POOL_SCHEDULING_STRATEGY", "expiry_first"))
 ENABLE_THINKING = os.environ.get("ENABLE_THINKING", "false").lower() == "true"
 TEMPORARY_CHAT = os.environ.get("TEMPORARY_CHAT", "false").lower() == "true"
 DISABLE_BUILTIN_MODELS = os.environ.get("DISABLE_BUILTIN_MODELS", "false").lower() == "true"
@@ -1188,6 +1192,17 @@ async def push_cookie_to_keeper(
 	)
 
 
+def _recent_pool_sessions_30m() -> Dict[str, int]:
+	"""统计近 30 分钟内各账号新绑定的活跃会话数，供池选号平滑分流。"""
+	if not TASK_CATCHUP_DB:
+		return {}
+	try:
+		from task_session_store import TaskSessionStore
+		return TaskSessionStore(TASK_CATCHUP_DB).recent_account_session_counts(1800.0)
+	except Exception:
+		return {}
+
+
 async def get_gemini_pool() -> CookiePool:
 	"""懒初始化多 Cookie 轮询池（首次用到才解析配置）。"""
 	global gemini_pool
@@ -1232,6 +1247,8 @@ async def get_gemini_pool() -> CookiePool:
 			init_timeout=COOKIE_INIT_TIMEOUT,
 			stall_timeout=COOKIE_STALL_TIMEOUT,
 			cooldown_wait=COOKIE_COOLDOWN_WAIT,
+			scheduling_strategy=POOL_SCHEDULING_STRATEGY,
+			recent_sessions_provider=_recent_pool_sessions_30m,
 		)
 		if keeper_client is not None:
 			by_psid = {acc.psid: acc for acc in keeper_accounts}
@@ -1467,6 +1484,32 @@ async def reset_gemini_pool() -> None:
 	if pool is not None:
 		await pool.close()
 	logger.info("Cookie 池已重置")
+
+
+async def upsert_pool_cookie(
+	*,
+	psid: str,
+	psidts: str,
+	extras: Optional[Dict[str, str]] = None,
+	label: str = "",
+	initialize: bool = True,
+):
+	"""在现有池里增量新增或更新单个账号，不关闭/重置其它在线账号。"""
+	global gemini_client
+	pool = await get_gemini_pool()
+	existing = next((slot for slot in pool.slots if slot.entry.psid == psid), None)
+	if existing is not None and gemini_client is not None and existing.client is gemini_client:
+		gemini_client = None
+	slot = await pool.upsert_cookie(
+		psid,
+		psidts,
+		extras=extras,
+		label=label,
+		initialize=initialize,
+	)
+	if gemini_client is None and slot.client is not None:
+		gemini_client = slot.client
+	return slot
 
 
 async def get_gemini_client():
