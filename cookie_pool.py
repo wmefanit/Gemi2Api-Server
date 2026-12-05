@@ -746,6 +746,9 @@ class ClientSlot:
 		self.tier_label = ""
 		self.email = ""
 		self.quota_cache: Optional[Dict[str, Any]] = None
+		self.slot_kind = "gemini_web"  # gemini_web | cpa_antigravity
+		self.cpa_prefix = ""
+		self.cpa_auth_index = ""
 
 	def quota_cooldown_for(self, quota_bucket: Optional[str] = None, now: Optional[float] = None) -> float:
 		ts = time.time() if now is None else float(now)
@@ -760,12 +763,16 @@ class ClientSlot:
 		ts = time.time() if now is None else float(now)
 		return (not self.keeper_excluded) and ts >= self.cooldown_until and not self.quota_cooldown_for(quota_bucket, ts)
 
-	def can_serve(self, requires_paid: bool = False, requires_free: bool = False) -> bool:
+	def can_serve(self, requires_paid: bool = False, requires_free: bool = False, allow_cpa: bool = False) -> bool:
 		"""该账号能否承接这次请求。免费号不支持 Neon/Carbon（4 Hydrogen Task 免费号可用）；
 		开启仅限免费号时，付费号也会被跳过以节省付费额度。
 		"""
 		# 档位未知时先放行：真正的拦截在 init 之后按探测到的档位补一次，
 		# 免得升级前只有付费号、却因为没标档位把 Task 全拒了。
+		if self.slot_kind == "cpa_antigravity":
+			if not allow_cpa or requires_paid:
+				return False
+			return True
 		if requires_paid and self.tier == "free":
 			return False
 		if requires_free and self.tier == "paid":
@@ -930,6 +937,8 @@ class CookiePool:
 		returned_psids = {acc.psid for acc in accounts}
 		if reachable:
 			for slot in self.slots:
+				if slot.slot_kind != "gemini_web":
+					continue
 				if slot.entry.psid not in returned_psids and not slot.keeper_excluded:
 					slot.keeper_excluded = True
 					slot.last_error = "账号在 Cookie Keeper 中已设为 standby 或已移除"
@@ -985,6 +994,39 @@ class CookiePool:
 				slot.cooldown_until = 0.0
 				slot.account_failures = 0
 				slot.last_error = ""
+		return updated
+
+	def sync_cpa_accounts(self, accounts: List[Any]) -> int:
+		"""把 CPA Antigravity 账号同步进统一账号池（与 Gemini Web 账号共用优先分调度）。"""
+		updated = 0
+		slot_by_psid = {slot.entry.psid: slot for slot in self.slots}
+		active_psids = set()
+		for acc in accounts:
+			psid = f"cpa:{acc.auth_index}"
+			active_psids.add(psid)
+			label = f"CPA:{acc.prefix}"
+			slot = slot_by_psid.get(psid)
+			if slot is None:
+				slot = ClientSlot(CookieEntry(psid, "", label), len(self.slots))
+				slot.slot_kind = "cpa_antigravity"
+				slot.cpa_prefix = acc.prefix
+				slot.cpa_auth_index = acc.auth_index
+				slot.email = acc.email
+				self.slots.append(slot)
+				slot_by_psid[psid] = slot
+				updated += 1
+			else:
+				if slot.cpa_prefix != acc.prefix or slot.email != acc.email or slot.keeper_excluded:
+					slot.cpa_prefix = acc.prefix
+					slot.cpa_auth_index = acc.auth_index
+					slot.email = acc.email
+					slot.entry = CookieEntry(psid, "", label)
+					slot.keeper_excluded = False
+					updated += 1
+		for slot in self.slots:
+			if slot.slot_kind == "cpa_antigravity" and slot.entry.psid not in active_psids and not slot.keeper_excluded:
+				slot.keeper_excluded = True
+				updated += 1
 		return updated
 
 	async def upsert_cookie(
@@ -1047,7 +1089,7 @@ class CookiePool:
 			rebuilt: List[str] = []
 			now = time.time()
 			for slot in self.slots:
-				if slot.keeper_status == "auth_failed":
+				if slot.slot_kind != "gemini_web" or slot.keeper_status == "auth_failed":
 					continue
 				client = slot.client
 				if client is not None:
@@ -1091,6 +1133,8 @@ class CookiePool:
 
 		rebuilt = []
 		for slot in self.slots:
+			if slot.slot_kind != "gemini_web":
+				continue
 			client = slot.client
 			if client is not None:
 				if not _is_unauthenticated(client) and self._refresh_alive(client):
@@ -1226,9 +1270,10 @@ class CookiePool:
 		requires_free: bool = False,
 		quota_bucket: Optional[str] = None,
 		recent_sessions: Optional[Dict[str, int]] = None,
+		allow_cpa: bool = False,
 	) -> Optional[ClientSlot]:
 		"""按请求要求取号：需要付费档的请求不会落到免费号上；仅限免费号的模型也不会落到付费号上。"""
-		capable = {slot.entry.psid for slot in self.slots if slot.can_serve(requires_paid, requires_free=requires_free)}
+		capable = {slot.entry.psid for slot in self.slots if slot.can_serve(requires_paid, requires_free=requires_free, allow_cpa=allow_cpa)}
 		return self._pick(
 			exclude | (set(slot.entry.psid for slot in self.slots) - capable),
 			quota_bucket=quota_bucket,
@@ -1242,13 +1287,14 @@ class CookiePool:
 		requires_free: bool = False,
 		quota_bucket: Optional[str] = None,
 		recent_sessions: Optional[Dict[str, int]] = None,
+		allow_cpa: bool = False,
 	) -> CookieLease:
 		"""借一个可用账号；一个都借不到就抛 CookiePoolUnavailable。"""
 		if not self.slots:
 			raise CookiePoolUnavailable("没有配置任何 Gemini 账号（SECURE_1PSID 或 GEMINI_COOKIES）")
 
 		skipped: Set[str] = set(exclude or set())
-		eligible = [slot for slot in self.slots if slot.entry.psid not in skipped and not slot.keeper_excluded]
+		eligible = [slot for slot in self.slots if slot.entry.psid not in skipped and not slot.keeper_excluded and (slot.slot_kind == "gemini_web" or allow_cpa)]
 		if requires_paid and eligible and all(slot.tier == "free" for slot in eligible):
 			raise CookiePoolUnavailable(
 				"该模型需要付费账号（Neon / Carbon），当前池里只有免费账号"
@@ -1267,6 +1313,7 @@ class CookiePool:
 				requires_free=requires_free,
 				quota_bucket=quota_bucket,
 				recent_sessions=recent_sessions,
+				allow_cpa=allow_cpa,
 			)
 			if slot is None:
 				if self.keeper_client is not None and not synced_keeper:
@@ -1281,6 +1328,7 @@ class CookiePool:
 						requires_paid=requires_paid,
 						requires_free=requires_free,
 						quota_bucket=quota_bucket,
+						allow_cpa=allow_cpa,
 					)
 					if gap is not None and gap <= self.cooldown_wait:
 						waited = True
@@ -1289,6 +1337,10 @@ class CookiePool:
 						continue
 				break
 			skipped.add(slot.entry.psid)
+			if slot.slot_kind == "cpa_antigravity":
+				slot.inflight += 1
+				slot.last_used = time.time()
+				return CookieLease(self, slot, None, quota_bucket=quota_bucket)
 			try:
 				client = await self._ensure_client(slot)
 			except Exception as e:
@@ -1322,7 +1374,7 @@ class CookiePool:
 		now = time.time()
 		capable_eligible = [
 			slot for slot in eligible
-			if slot.can_serve(requires_paid, requires_free=requires_free)
+			if slot.can_serve(requires_paid, requires_free=requires_free, allow_cpa=allow_cpa)
 		]
 		if not errors and capable_eligible and all(
 			slot.quota_cooldown_for(quota_bucket, now) > now for slot in capable_eligible
@@ -1559,12 +1611,13 @@ class CookiePool:
 		requires_paid: bool = False,
 		requires_free: bool = False,
 		quota_bucket: Optional[str] = None,
+		allow_cpa: bool = False,
 	) -> Optional[float]:
 		"""还要等多久才有符合档位要求的账号解冻；没有任何账号时返回 None。"""
 		now = time.time()
 		gaps = []
 		for slot in self.slots:
-			if slot.entry.psid in exclude or not slot.can_serve(requires_paid, requires_free=requires_free):
+			if slot.entry.psid in exclude or not slot.can_serve(requires_paid, requires_free=requires_free, allow_cpa=allow_cpa):
 				continue
 			until = max(slot.cooldown_until, slot.quota_cooldown_for(quota_bucket, now))
 			gaps.append(until - now)
@@ -1632,7 +1685,7 @@ class CookiePool:
 			return
 		transient_network = is_transient_network_failure(error)
 		slot.auth_failed = not transient_network and (
-			isinstance(error, (AuthError, CookiePoolUnauthenticated)) or _is_unauthenticated(slot.client)
+			isinstance(error, (AuthError, CookiePoolUnauthenticated)) or (slot.slot_kind == "gemini_web" and _is_unauthenticated(slot.client))
 			or looks_like_auth_failure(slot.last_error)
 		)
 		if transient_network:
@@ -1691,8 +1744,10 @@ class CookiePool:
 					"label": slot.entry.name,
 					"email": slot.email,
 					"email_masked": mask_email(slot.email) if slot.email else "",
-					"psid_masked": mask_secret(slot.entry.psid),
-					"initialized": slot.client is not None,
+					"psid_masked": slot.cpa_prefix if slot.slot_kind == "cpa_antigravity" else mask_secret(slot.entry.psid),
+					"slot_kind": slot.slot_kind,
+					"cpa_prefix": slot.cpa_prefix,
+					"initialized": slot.client is not None or slot.slot_kind == "cpa_antigravity",
 					"auth_failed": slot.auth_failed,
 					"tier": slot.tier,
 					"tier_label": slot.tier_label,

@@ -186,7 +186,9 @@ def _keepalive_tick_seconds() -> float:
 
 
 async def _cookie_keepalive_loop():
-	"""周期巡检账号池：同步 Cookie Keeper、发送空闲活跃心跳或重建失效客户端。"""
+	"""周期巡检账号池：同步 Cookie Keeper、CPA Antigravity 额度、发送空闲活跃心跳或重建失效客户端。"""
+	last_cpa_sync = 0.0
+	cpa_sync_interval = max(30.0, float(os.environ.get("CPA_QUOTA_SYNC_INTERVAL", "300") or 300))
 	while True:
 		interval = _keepalive_tick_seconds()
 		if interval <= 0:
@@ -199,6 +201,13 @@ async def _cookie_keepalive_loop():
 			await pool.keepalive_once()
 		except Exception as e:
 			logger.warning("账号池保活异常：%s", e)
+		now = time.time()
+		if now - last_cpa_sync >= cpa_sync_interval:
+			last_cpa_sync = now
+			try:
+				await sync_cpa_pool_quotas(pool)
+			except Exception as e:
+				logger.warning("CPA 额度同步异常：%s", e)
 
 
 @asynccontextmanager
@@ -1287,12 +1296,24 @@ def model_requires_free(spec: Optional[ModelSpec]) -> bool:
 	return _model_requires_free(spec, hydrogen_free_only=HYDROGEN_FREE_ONLY)
 
 
+class CpaChatResponse:
+	"""包装 CPA 返回的 OpenAI JSON 响应，供非流式分支直接透传。"""
+	def __init__(self, raw: Dict[str, Any]):
+		self.raw = raw
+		self.metadata = None
+		self.thoughts = ""
+		choices = raw.get("choices") or []
+		msg = choices[0].get("message", {}) if choices else {}
+		self.text = msg.get("content") or ""
+
+
 async def acquire_lease(
 	pool: CookiePool,
 	tried: Optional[set] = None,
 	requires_paid: bool = False,
 	requires_free: bool = False,
 	quota_bucket: Optional[str] = None,
+	allow_cpa: bool = False,
 ) -> CookieLease:
 	"""从池里借一个账号；池子彻底没号时回 503，让客户端稍后重试。"""
 	try:
@@ -1301,6 +1322,8 @@ async def acquire_lease(
 			acquire_kwargs["requires_free"] = True
 		if quota_bucket and getattr(pool, "supports_quota_bucket", False):
 			acquire_kwargs["quota_bucket"] = quota_bucket
+		if allow_cpa:
+			acquire_kwargs["allow_cpa"] = True
 		return await pool.acquire(**acquire_kwargs)
 	except CookiePoolUnavailable as e:
 		raise HTTPException(status_code=503, detail=f"Gemini 账号全部不可用：{e}")
@@ -1320,8 +1343,19 @@ async def _generate_task_for_client(client, prompt: str, model_spec: ModelSpec, 
 	)
 
 
-async def generate_with_cookie_pool(pool: CookiePool, conversation: str, gen_kwargs: Dict[str, Any], model_spec: ModelSpec) -> tuple:
+async def generate_with_cookie_pool(
+	pool: CookiePool,
+	conversation: str,
+	gen_kwargs: Dict[str, Any],
+	model_spec: ModelSpec,
+	*,
+	cpa_payload: Optional[Dict[str, Any]] = None,
+	requested_model: str = "",
+) -> tuple:
 	"""非流式生成：借账号 → 失败换号重试 → 返回 (response, client)。"""
+	from cpa_antigravity import CpaConfig, cpa_model_for_spec, forward_chat_completion
+	cpa_cfg = CpaConfig.from_env()
+	cpa_model = cpa_model_for_spec(model_spec, requested_model) if (cpa_cfg.is_configured and cpa_payload is not None) else None
 	budget = COOKIE_MAX_RETRIES or pool.retry_budget
 	attempts = max(1, min(budget, pool.retry_budget))
 	tried: set = set()
@@ -1334,9 +1368,20 @@ async def generate_with_cookie_pool(pool: CookiePool, conversation: str, gen_kwa
 			requires_paid=model_requires_paid(model_spec),
 			requires_free=model_requires_free(model_spec),
 			quota_bucket=quota_bucket_for_spec(model_spec),
+			allow_cpa=bool(cpa_model),
 		)
 		tried.add(lease.psid)
 		try:
+			if getattr(lease.slot, "slot_kind", "gemini_web") == "cpa_antigravity" and cpa_model:
+				data = await forward_chat_completion(
+					cpa_cfg,
+					lease.slot.cpa_prefix,
+					cpa_model,
+					cpa_payload,
+					requested_model,
+				)
+				lease.succeed()
+				return CpaChatResponse(data), None
 			if model_spec.feature == FEATURE_TASK:
 				with active_model_spec(model_spec):
 					response = await _generate_task_for_client(
@@ -1424,16 +1469,61 @@ async def _fetch_quota_for_credentials(psid: str, psidts: str, slot_extras: Opti
 			pass
 
 
+async def sync_cpa_pool_quotas(pool: Optional[CookiePool]) -> int:
+	"""发现 CPA Antigravity 账号并同步进统一账号池，同时拉取各号 Pro/Free 档位与剩余额度。"""
+	if pool is None or not hasattr(pool, "sync_cpa_accounts"):
+		return 0
+	from cpa_antigravity import CpaAccount, CpaConfig, discover_accounts, fetch_account_quota
+	cfg = CpaConfig.from_env()
+	if not cfg.is_configured:
+		return 0
+	accounts = await discover_accounts(cfg)
+	pool.sync_cpa_accounts(accounts)
+	acc_by_psid = {f"cpa:{a.auth_index}": a for a in accounts}
+	cpa_slots = [s for s in list(pool.slots) if getattr(s, "slot_kind", "gemini_web") == "cpa_antigravity" and not s.keeper_excluded]
+	if not cpa_slots:
+		return 0
+	views = await asyncio.gather(
+		*[
+			fetch_account_quota(
+				cfg,
+				acc_by_psid.get(s.entry.psid) or CpaAccount(auth_index=s.cpa_auth_index, email=s.email, prefix=s.cpa_prefix),
+			)
+			for s in cpa_slots
+		],
+		return_exceptions=True,
+	)
+	ok_count = 0
+	for slot, view in zip(cpa_slots, views):
+		if isinstance(view, BaseException) or not isinstance(view, dict):
+			continue
+		ok_count += 1
+		slot.quota_cache = view
+		tier_label = str(view.get("tier") or "").strip()
+		if tier_label:
+			slot.tier_label = tier_label
+			slot.tier = str(view.get("tier_kind") or ("paid" if "pro" in tier_label.lower() else "free"))
+		email = str(view.get("email") or "").strip()
+		if email:
+			slot.email = email
+	return ok_count
+
+
 async def fetch_all_slot_quotas(pool: Optional[CookiePool]) -> int:
 	"""并发拉取各账号额度、套餐档位与真实邮箱，更新槽位快照并回写 Cookie Keeper。"""
 	global LAST_QUOTA
-	if pool is None or not getattr(pool, "slots", None):
+	if pool is None:
 		return 0
-	ok_count = 0
+	ok_count = await sync_cpa_pool_quotas(pool)
+	if not getattr(pool, "slots", None):
+		return ok_count
 	keeper = getattr(pool, "keeper_client", None)
-	active_slots = [s for s in list(pool.slots) if s.keeper_status != "auth_failed"]
+	active_slots = [
+		s for s in list(pool.slots)
+		if getattr(s, "slot_kind", "gemini_web") == "gemini_web" and s.keeper_status != "auth_failed"
+	]
 	if not active_slots:
-		return 0
+		return ok_count
 	views = await asyncio.gather(
 		*[_fetch_quota_for_credentials(s.entry.psid, s.entry.psidts, dict(s.extras or {})) for s in active_slots],
 		return_exceptions=True,
@@ -2256,13 +2346,45 @@ async def create_chat_completion(
 		# 多 Cookie 轮询：流式要占住一个账号，非流式要能失败换号，所以借号分别放在各自分支里
 		pool = await get_gemini_pool()
 
+		from cpa_antigravity import CpaConfig, cpa_model_for_spec, stream_chat_completion
+		cpa_cfg = CpaConfig.from_env()
+		cpa_model = cpa_model_for_spec(model_spec, request.model) if cpa_cfg.is_configured else None
 		if request.stream:
 			lease = await acquire_lease(
 				pool,
 				requires_paid=model_requires_paid(model_spec),
 				requires_free=model_requires_free(model_spec),
 				quota_bucket=quota_bucket_for_spec(model_spec),
+				allow_cpa=bool(cpa_model),
 			)
+			if getattr(lease.slot, "slot_kind", "gemini_web") == "cpa_antigravity" and cpa_model:
+				async def generate_cpa_stream():
+					stream_failed = False
+					try:
+						async for sse_line in stream_chat_completion(
+							cpa_cfg,
+							lease.slot.cpa_prefix,
+							cpa_model,
+							request.model_dump(exclude_none=True),
+							request.model,
+						):
+							yield sse_line
+					except Exception as e:
+						stream_failed = True
+						lease.fail(e)
+						logger.error("CPA streaming failed (%s): %s", lease.label, e)
+						yield "data: " + json.dumps({"id": completion_id, "object": "chat.completion.chunk", "created": created_time, "model": request.model, "choices": [{"index": 0, "delta": {"content": f"\n\n[CPA 上游异常：{type(e).__name__}]"}, "finish_reason": "stop"}]}) + "\n\n"
+						yield "data: [DONE]\n\n"
+					finally:
+						if not stream_failed:
+							lease.succeed()
+						lease.release()
+						for temp_file in temp_files:
+							try:
+								os.unlink(temp_file)
+							except Exception:
+								pass
+				return StreamingResponse(generate_cpa_stream(), media_type="text/event-stream")
 			gemini_client = lease.client
 			# Real streaming using upstream generate_content_stream
 			async def generate_stream():
@@ -2526,9 +2648,17 @@ async def create_chat_completion(
 				return replayed
 
 			try:
+				cpa_payload = request.model_dump(exclude_none=True) if cpa_model else None
 				(response, gemini_client), shared = await request_registry.coalesce(
 					replay_key,
-					lambda: generate_with_cookie_pool(pool, conversation, gen_kwargs, model_spec),
+					lambda: generate_with_cookie_pool(
+						pool,
+						conversation,
+						gen_kwargs,
+						model_spec,
+						cpa_payload=cpa_payload,
+						requested_model=request.model,
+					),
 				)
 				if shared:
 					logger.info("Joined an in-flight identical request: request_id=%s", REQUEST_ID.get())
@@ -2548,6 +2678,9 @@ async def create_chat_completion(
 						os.unlink(temp_file)
 					except Exception as e:
 						logger.warning(f"Failed to delete temp file {temp_file}: {str(e)}")
+
+			if isinstance(response, CpaChatResponse):
+				return JSONResponse(content=response.raw)
 
 			# 提取文本响应
 			thoughts_text = ""
