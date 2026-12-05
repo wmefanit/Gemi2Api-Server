@@ -1742,27 +1742,36 @@
 
                 const side = createElement('div', 'cookie-pool-side');
                 const statusGroup = createElement('div', 'cookie-pool-status-group');
-                const isStandby = account.keeper_excluded === true;
+                const isStandby = account.state ? account.state === 'disabled' : (account.keeper_excluded === true);
                 let statusText = '正常';
                 let statusClass = 'is-normal';
-                if (isStandby) {
+                if (account.state === 'disabled' || (!account.state && isStandby)) {
                     statusText = '仅挂机';
                     statusClass = 'is-standby';
-                } else if (coolingSeconds > 0) {
+                } else if (account.state === 'auth_failed') {
+                    statusText = coolingSeconds > 0 ? `Cookie 失效 · ${Math.ceil(coolingSeconds)}s` : 'Cookie 失效';
+                    statusClass = 'is-error';
+                } else if (account.state === 'quota_exhausted') {
+                    statusText = coolingSeconds > 0 ? `额度已满 · ${Math.ceil(coolingSeconds)}s` : '额度已满';
+                    statusClass = 'is-cooling';
+                } else if (account.state === 'cooling' || (!account.state && coolingSeconds > 0)) {
                     statusText = `冷却中 ${Math.ceil(coolingSeconds)}s`;
                     statusClass = 'is-cooling';
-                } else if (!initialized) {
+                } else if (account.state === 'initializing') {
+                    statusText = '初始化中';
+                    statusClass = 'is-uninitialized';
+                } else if (account.state === 'cold' || (!account.state && !initialized)) {
                     statusText = '未初始化';
                     statusClass = 'is-uninitialized';
-                } else if (failures > 0) {
+                } else if (failures > 0 && lastError) {
                     statusText = '异常';
                     statusClass = 'is-error';
                 }
                 statusGroup.appendChild(createElement('span', `cookie-pool-badge ${statusClass}`, statusText));
 
                 if (failures > 0 && !isStandby) {
-                    const failure = createElement('span', 'cookie-pool-failure', `失败 ${failures} 次`);
-                    failure.title = lastError || '最近一次请求失败';
+                    const failure = createElement('span', 'cookie-pool-failure', lastError ? `失败 ${failures} 次` : `历史失败 ${failures} 次`);
+                    failure.title = lastError || '计数残留，当前无未处理错误';
                     statusGroup.appendChild(failure);
                 }
 

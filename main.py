@@ -339,6 +339,7 @@ COOKIE_COOLDOWN_MAX = max(COOKIE_COOLDOWN_BASE, float(_env_number("COOKIE_COOLDO
 # 上游多久不吐字判卡死（gemini_webapi 默认 120s）；全部账号冷却时最多等多久再回 503
 COOKIE_STALL_TIMEOUT = float(_env_number("COOKIE_STALL_TIMEOUT", 60.0))
 COOKIE_INIT_TIMEOUT = max(5.0, float(_env_number("COOKIE_INIT_TIMEOUT", 45.0)))
+COOKIE_INIT_CONCURRENCY = max(0, int(_env_number("COOKIE_INIT_CONCURRENCY", 2)))
 COOKIE_COOLDOWN_WAIT = float(_env_number("COOKIE_COOLDOWN_WAIT", 20.0))
 STREAM_PREBUFFER_SECONDS = max(0.0, float(_env_number("STREAM_PREBUFFER_SECONDS", 12.0)))
 STREAM_MAX_PREBUFFER_SECONDS = max(STREAM_PREBUFFER_SECONDS, float(_env_number("STREAM_MAX_PREBUFFER_SECONDS", 25.0)))
@@ -1245,6 +1246,7 @@ async def get_gemini_pool() -> CookiePool:
 			cooldown_base=COOKIE_COOLDOWN_BASE,
 			cooldown_max=COOKIE_COOLDOWN_MAX,
 			init_timeout=COOKIE_INIT_TIMEOUT,
+			init_concurrency=COOKIE_INIT_CONCURRENCY,
 			stall_timeout=COOKIE_STALL_TIMEOUT,
 			cooldown_wait=COOKIE_COOLDOWN_WAIT,
 			scheduling_strategy=POOL_SCHEDULING_STRATEGY,
@@ -1385,11 +1387,38 @@ async def fetch_account_email(client) -> str:
 	return extract_email_from_html(text)
 
 
-async def _fetch_quota_for_credentials(psid: str, psidts: str, slot_extras: Optional[Dict[str, str]] = None) -> Optional[Dict[str, Any]]:
+async def _fetch_quota_from_client(client: Any, *, existing_email: str = "") -> Optional[Dict[str, Any]]:
+	from cookie_pool import mask_email, quota_view
+
+	for method_name in ("_fetch_quota", "_fetch_usage_info"):
+		method = getattr(client, method_name, None)
+		if method is None:
+			continue
+		try:
+			await asyncio.wait_for(method(), timeout=15.0)
+		except Exception:
+			pass
+	view = quota_view(client) or {}
+	if not existing_email:
+		try:
+			email = await asyncio.wait_for(fetch_account_email(client), timeout=10.0)
+		except Exception:
+			email = ""
+		if email:
+			view["email"] = email
+			view["email_masked"] = mask_email(email)
+	return view or None
+
+
+async def _fetch_quota_for_credentials(
+	psid: str,
+	psidts: str,
+	slot_extras: Optional[Dict[str, str]] = None,
+) -> Optional[Dict[str, Any]]:
 	if not psid or not psidts:
 		return None
 
-	from cookie_pool import load_extra_cookies, mask_email, quota_view
+	from cookie_pool import load_extra_cookies
 
 	drop_sdk_cookie_cache(psid)
 	client = GeminiClient(psid, psidts, proxy=GEMINI_PROXY)
@@ -1399,21 +1428,11 @@ async def _fetch_quota_for_credentials(psid: str, psidts: str, slot_extras: Opti
 			extras.update(slot_extras)
 		if extras:
 			client.cookies = extras
-		await client.init(timeout=30, auto_close=False, auto_refresh=False)
-		for method_name in ("_fetch_quota", "_fetch_usage_info"):
-			method = getattr(client, method_name, None)
-			if method is None:
-				continue
-			try:
-				await method()
-			except Exception:
-				pass
-		view = quota_view(client) or {}
-		email = await fetch_account_email(client)
-		if email:
-			view["email"] = email
-			view["email_masked"] = mask_email(email)
-		return view or None
+		await asyncio.wait_for(
+			client.init(timeout=30, auto_close=False, auto_refresh=False),
+			timeout=COOKIE_INIT_TIMEOUT,
+		)
+		return await _fetch_quota_from_client(client)
 	except Exception as e:
 		logger.warning("拉取账号额度失败：%s", e)
 		return None
@@ -1425,7 +1444,7 @@ async def _fetch_quota_for_credentials(psid: str, psidts: str, slot_extras: Opti
 
 
 async def fetch_all_slot_quotas(pool: Optional[CookiePool]) -> int:
-	"""并发拉取各账号额度、套餐档位与真实邮箱，更新槽位快照并回写 Cookie Keeper。"""
+	"""拉取各账号额度、套餐档位与真实邮箱：在线号委托 QuotaTracker，冷号经 InitGate 排队。"""
 	global LAST_QUOTA
 	if pool is None or not getattr(pool, "slots", None):
 		return 0
@@ -1434,15 +1453,43 @@ async def fetch_all_slot_quotas(pool: Optional[CookiePool]) -> int:
 	active_slots = [s for s in list(pool.slots) if s.keeper_status != "auth_failed"]
 	if not active_slots:
 		return 0
-	views = await asyncio.gather(
-		*[_fetch_quota_for_credentials(s.entry.psid, s.entry.psidts, dict(s.extras or {})) for s in active_slots],
-		return_exceptions=True,
-	)
+	from cookie_pool import InitGate, mask_email
+
+	gate = getattr(pool, "init_gate", None) or InitGate(COOKIE_INIT_CONCURRENCY or 2)
+	tracker = getattr(pool, "quota_tracker", None)
+
+	async def _fetch_slot(slot):
+		client = slot.client
+		if (
+			client is not None
+			and getattr(getattr(client, "account_status", None), "name", None) != "UNAUTHENTICATED"
+			and (hasattr(client, "_fetch_usage_info") or hasattr(client, "_fetch_quota"))
+		):
+			view = await tracker.refresh_slot(slot, client) if tracker is not None else await _fetch_quota_from_client(client, existing_email=slot.email or "")
+			if view is not None and not slot.email:
+				try:
+					email = await asyncio.wait_for(fetch_account_email(client), timeout=10.0)
+				except Exception:
+					email = ""
+				if email:
+					view["email"] = email
+					view["email_masked"] = mask_email(email)
+			return view
+		async with gate.acquire():
+			return await _fetch_quota_for_credentials(
+				slot.entry.psid,
+				slot.entry.psidts,
+				dict(slot.extras or {}),
+			)
+
+	views = await asyncio.gather(*[_fetch_slot(s) for s in active_slots], return_exceptions=True)
+	now = time.time()
 	for slot, view in zip(active_slots, views):
 		if isinstance(view, BaseException) or not view:
 			continue
 		ok_count += 1
 		slot.quota_cache = view
+		slot.last_quota_sync_at = now
 		LAST_QUOTA = view
 		tier_label = str(view.get("tier") or "").strip()
 		if tier_label:
