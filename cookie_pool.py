@@ -55,6 +55,7 @@ logger = logging.getLogger(__name__)
 
 SCHEDULING_EXPIRY_FIRST = "expiry_first"
 SCHEDULING_LRU = "lru"
+DEFAULT_RESERVE_5H_PCT = 3.0
 
 
 def normalize_scheduling_strategy(value: Optional[str]) -> str:
@@ -62,6 +63,47 @@ def normalize_scheduling_strategy(value: Optional[str]) -> str:
 	if raw in ("lru", "round_robin", "legacy"):
 		return SCHEDULING_LRU
 	return SCHEDULING_EXPIRY_FIRST
+
+
+def normalize_reserve_5h_pct(value: Any) -> float:
+	"""规范化 5h 剩余额度保护阈值（%）：0 表示关闭，最大允许 50%。"""
+	if value is None or value == "":
+		return DEFAULT_RESERVE_5H_PCT
+	try:
+		num = float(value)
+	except (TypeError, ValueError):
+		return DEFAULT_RESERVE_5H_PCT
+	if not math.isfinite(num):
+		return DEFAULT_RESERVE_5H_PCT
+	return max(0.0, min(50.0, round(num, 2)))
+
+
+def _extract_5h_window_status(quota: Optional[Dict[str, Any]]) -> tuple[Optional[float], Optional[float]]:
+	"""从 quota_view 提取 5h 窗口的 (剩余百分比, reset_ts)。"""
+	windows = (quota or {}).get("windows") or []
+	for w in windows:
+		if not isinstance(w, dict):
+			continue
+		name = str(w.get("window") or "").strip().lower()
+		if name not in ("5h", "current_5h"):
+			continue
+		reset_ts = _parse_reset_timestamp(w.get("reset_at"))
+		raw_pct = w.get("usage_percentage")
+		raw_rem = w.get("remaining")
+		rem_pct: Optional[float] = None
+		if raw_pct is not None:
+			try:
+				rem_pct = max(0.0, min(100.0, 100.0 - float(raw_pct)))
+			except (TypeError, ValueError):
+				rem_pct = None
+		if rem_pct is None and raw_rem is not None:
+			try:
+				if float(raw_rem) <= 0:
+					rem_pct = 0.0
+			except (TypeError, ValueError):
+				pass
+		return rem_pct, reset_ts
+	return None, None
 
 
 def _parse_reset_ts(raw: Any) -> Optional[float]:
@@ -790,24 +832,81 @@ class QuotaTracker:
 		*,
 		sync_interval: float = 300.0,
 		default_cooldown: float = 900.0,
+		reserve_5h_pct: float = DEFAULT_RESERVE_5H_PCT,
 		on_tier_learned: Optional[Callable[["ClientSlot", Any], None]] = None,
 	):
 		self.sync_interval = max(10.0, float(sync_interval))
 		self.default_cooldown = max(60.0, float(default_cooldown))
+		self.reserve_5h_pct = normalize_reserve_5h_pct(reserve_5h_pct)
 		self._on_tier_learned = on_tier_learned
 		self._on_cooldown_updated = None
+
+	def effective_sync_interval(self, slot: "ClientSlot") -> float:
+		"""临近 5h 保护线时自动加密刷新，避免默认 300s 间隔内把最后余量打穿。"""
+		if self.reserve_5h_pct > 0:
+			rem_pct, _ = _extract_5h_window_status(slot.quota_cache)
+			if rem_pct is not None and rem_pct <= max(self.reserve_5h_pct * 3.0, 10.0):
+				return min(self.sync_interval, 30.0)
+		return self.sync_interval
+
+	def enforce_5h_reserve(self, slot: "ClientSlot", *, now: Optional[float] = None) -> bool:
+		"""检查 5h 剩余额度是否触及保护阈值；命中则提前把槽位冷却到窗口重置。"""
+		if self.reserve_5h_pct <= 0:
+			return False
+		rem_pct, reset_ts = _extract_5h_window_status(slot.quota_cache)
+		if rem_pct is None or rem_pct > self.reserve_5h_pct:
+			return False
+		ts = time.time() if now is None else float(now)
+		if reset_ts is not None and reset_ts > ts:
+			until = min(ts + 86400.0, max(ts + 60.0, reset_ts + 2.0))
+		else:
+			until = ts + self.default_cooldown
+		if until > slot.quota_cooldown_until.get("all", 0.0):
+			slot.quota_cooldown_until["all"] = until
+			slot.quota_cooldown_set_at["all"] = ts
+			slot._quota_reserve_protected_until = until
+			slot.auth_failed = False
+			if self._on_cooldown_updated is not None:
+				self._on_cooldown_updated(slot, "all", until)
+			logger.info(
+				"账号 %s 5h 剩余 %.1f%% <= 保护阈值 %.1f%%，提前停用并切换（%.0fs 后恢复）",
+				_slot_log_name(slot),
+				rem_pct,
+				self.reserve_5h_pct,
+				max(0.0, until - ts),
+			)
+		return True
+
+	def set_reserve_5h_pct(self, value: Any, slots: Optional[List["ClientSlot"]] = None, *, now: Optional[float] = None) -> float:
+		"""热更新 5h 保护阈值，并重算当前槽位的保护冷却状态。"""
+		self.reserve_5h_pct = normalize_reserve_5h_pct(value)
+		if not slots:
+			return self.reserve_5h_pct
+		ts = time.time() if now is None else float(now)
+		for slot in slots:
+			protected_until = slot._quota_reserve_protected_until
+			if not self.enforce_5h_reserve(slot, now=ts) and protected_until > 0.0:
+				cur_all = slot.quota_cooldown_until.get("all", 0.0)
+				if cur_all > 0.0 and cur_all <= protected_until:
+					slot.quota_cooldown_until.pop("all", None)
+					slot.quota_cooldown_set_at.pop("all", None)
+				slot._quota_reserve_protected_until = 0.0
+		return self.reserve_5h_pct
 
 	def on_initialized(self, slot: "ClientSlot", client: Any) -> None:
 		slot.last_quota_sync_at = time.time()
 		view = quota_view(client)
 		if view:
 			slot.quota_cache = view
+			self.enforce_5h_reserve(slot)
 
 	def on_success(self, slot: "ClientSlot") -> None:
 		view = quota_view(slot.client)
 		if view:
 			slot.quota_cache = view
-		if slot.client is not None and (time.time() - slot.last_quota_sync_at) >= self.sync_interval:
+			self.enforce_5h_reserve(slot)
+		interval = self.effective_sync_interval(slot)
+		if slot.client is not None and (time.time() - slot.last_quota_sync_at) >= interval:
 			self.schedule_refresh(slot, update_cooldown=False)
 
 	def on_quota_exhausted(self, slot: "ClientSlot", bucket: str, now: Optional[float] = None) -> float:
@@ -820,6 +919,7 @@ class QuotaTracker:
 			default_cooldown=self.default_cooldown,
 		)
 		slot.quota_cooldown_until[bucket] = until
+		slot.quota_cooldown_set_at[bucket] = ts
 		slot.auth_failed = False
 		if self._on_cooldown_updated is not None:
 			self._on_cooldown_updated(slot, bucket, until)
@@ -873,6 +973,7 @@ class QuotaTracker:
 			slot.last_quota_sync_at = now
 			if view:
 				slot.quota_cache = view
+				self.enforce_5h_reserve(slot, now=now)
 				if self._on_tier_learned is not None:
 					self._on_tier_learned(slot, target_client)
 			while slot._pending_quota_cooldown_buckets:
@@ -887,6 +988,7 @@ class QuotaTracker:
 				)
 				if reset_until > now:
 					slot.quota_cooldown_until[bucket] = reset_until
+					slot.quota_cooldown_set_at[bucket] = now
 					if self._on_cooldown_updated is not None:
 						self._on_cooldown_updated(slot, bucket, reset_until)
 					logger.info(
@@ -930,6 +1032,8 @@ class ClientSlot:
 		self.auth_failed = False
 		self.cooldown_until = 0.0
 		self.quota_cooldown_until: Dict[str, float] = {}
+		self.quota_cooldown_set_at: Dict[str, float] = {}
+		self._quota_reserve_protected_until: float = 0.0
 		self.last_used = 0.0
 		self.last_activity_at = 0.0
 		self.last_error = ""
@@ -947,7 +1051,7 @@ class ClientSlot:
 		self._quota_refresh_task: Optional[asyncio.Task] = None
 		self._pending_quota_cooldown_buckets: Set[str] = set()
 
-	def mark_healthy(self, quota_bucket: Optional[str] = None) -> None:
+	def mark_healthy(self, quota_bucket: Optional[str] = None, *, lease_acquired_at: Optional[float] = None) -> None:
 		"""把槽位恢复成健康态：失败计数与错误详情必须一起清。
 
 		以前只清 ``last_error`` 不清 ``failures`` 的地方（keeper 同步、凭据更新），
@@ -959,11 +1063,26 @@ class ClientSlot:
 		self.auth_failed = False
 		self.cooldown_until = 0.0
 		self.last_error = ""
-		if quota_bucket:
-			self.quota_cooldown_until.pop(quota_bucket, None)
-			self.quota_cooldown_until.pop("all", None)
-		else:
-			self.quota_cooldown_until.clear()
+		if lease_acquired_at is None:
+			if quota_bucket:
+				self.quota_cooldown_until.pop(quota_bucket, None)
+				self.quota_cooldown_set_at.pop(quota_bucket, None)
+				self.quota_cooldown_until.pop("all", None)
+				self.quota_cooldown_set_at.pop("all", None)
+				self._quota_reserve_protected_until = 0.0
+			else:
+				self.quota_cooldown_until.clear()
+				self.quota_cooldown_set_at.clear()
+				self._quota_reserve_protected_until = 0.0
+			return
+		# 在途旧请求晚于冷却设定才结束时，禁止误清刚写入的 5h 保护或 429 冷却
+		targets = [quota_bucket, "all"] if quota_bucket else list(self.quota_cooldown_until.keys())
+		for b in targets:
+			if b and lease_acquired_at >= self.quota_cooldown_set_at.get(b, 0.0):
+				self.quota_cooldown_until.pop(b, None)
+				self.quota_cooldown_set_at.pop(b, None)
+				if b == "all":
+					self._quota_reserve_protected_until = 0.0
 
 	def quota_cooldown_for(self, quota_bucket: Optional[str] = None, now: Optional[float] = None) -> float:
 		ts = time.time() if now is None else float(now)
@@ -981,7 +1100,8 @@ class ClientSlot:
 			return SlotState.DISABLED, "keeper_excluded", 0.0
 		quota_until = self.quota_cooldown_for(quota_bucket, ts)
 		if quota_until > 0.0:
-			return SlotState.QUOTA_EXHAUSTED, "quota_exhausted", quota_until
+			reason = "quota_reserve" if self._quota_reserve_protected_until >= quota_until else "quota_exhausted"
+			return SlotState.QUOTA_EXHAUSTED, reason, quota_until
 		if self.auth_failed or self.keeper_status == "auth_failed":
 			return SlotState.AUTH_FAILED, "auth_failed", (self.cooldown_until if self.cooldown_until > ts else 0.0)
 		if self.cooldown_until > ts:
@@ -1026,6 +1146,7 @@ class CookieLease:
 		self.slot = slot
 		self.client = client
 		self.quota_bucket = quota_bucket
+		self.acquired_at = time.time()
 		self._released = False
 
 	@property
@@ -1038,7 +1159,7 @@ class CookieLease:
 
 	def succeed(self) -> None:
 		if self.slot.client is self.client:
-			self._pool.report_success(self.slot, quota_bucket=self.quota_bucket)
+			self._pool.report_success(self.slot, quota_bucket=self.quota_bucket, acquired_at=self.acquired_at)
 
 	def fail(self, error: BaseException) -> None:
 		if self.slot.client is self.client:
@@ -1097,6 +1218,7 @@ class CookiePool:
 		cooldown_wait: float = 20.0,
 		degrade_after: int = 3,
 		quota_cooldown_default: float = 900.0,
+		reserve_5h_pct: float = DEFAULT_RESERVE_5H_PCT,
 		scheduling_strategy: str = SCHEDULING_EXPIRY_FIRST,
 		recent_sessions_provider: Optional[Callable[[], Dict[str, int]]] = None,
 	):
@@ -1137,11 +1259,15 @@ class CookiePool:
 		self.quota_tracker = QuotaTracker(
 			sync_interval=300.0,
 			default_cooldown=self.quota_cooldown_default,
+			reserve_5h_pct=reserve_5h_pct,
 			on_tier_learned=self._learn_tier,
 		)
 		self.quota_tracker._on_cooldown_updated = self._push_bucket_cooldown
 		self.scheduling_strategy = normalize_scheduling_strategy(scheduling_strategy)
 		self.recent_sessions_provider = recent_sessions_provider
+
+	def set_reserve_5h_pct(self, value: Any) -> float:
+		return self.quota_tracker.set_reserve_5h_pct(value, self.slots)
 
 	def __len__(self) -> int:
 		return len(self.slots)
@@ -1243,6 +1369,7 @@ class CookiePool:
 			for bucket, until in (getattr(acc, "bucket_cooldowns", None) or {}).items():
 				if until > now_ts and until > slot.quota_cooldown_until.get(bucket, 0.0):
 					slot.quota_cooldown_until[bucket] = until
+					slot.quota_cooldown_set_at[bucket] = now_ts
 					updated += 1
 		return updated
 
@@ -1449,9 +1576,13 @@ class CookiePool:
 		*,
 		now: Optional[float] = None,
 		recent_sessions: Optional[Dict[str, int]] = None,
+		quota_bucket: Optional[str] = None,
 	) -> float:
-		"""统一计算账号优先分：配额紧迫度（按绝对剩余量/距重置时间）经对数平滑，再按并发与近期绑定会话衰减。"""
+		"""按配额剩余与距重置时间计算槽位优先分；耗尽、触及 5h 保护线或不可用返回 0.0。"""
 		now_ts = time.time() if now is None else float(now)
+		state_enum, _, _ = slot.state(now=now_ts, quota_bucket=quota_bucket)
+		if state_enum in (SlotState.DISABLED, SlotState.QUOTA_EXHAUSTED, SlotState.AUTH_FAILED, SlotState.COOLING):
+			return 0.0
 		recent_map = self._load_recent_sessions(recent_sessions)
 		s30 = self._recent_session_count(slot, recent_map)
 		busy = self._busy(slot)
@@ -1462,29 +1593,38 @@ class CookiePool:
 			base = 1.5
 		else:
 			urgency = 0.0
-			depleted_5h = False
+			active_windows = 0
+			reserve_pct = self.quota_tracker.reserve_5h_pct
 			for w in windows:
 				if not isinstance(w, dict):
 					continue
+				win_name = str(w.get("window") or "").strip().lower()
+				raw_pct = w.get("usage_percentage")
+				pct = float(raw_pct) if raw_pct is not None else 0.0
+				raw_rem = w.get("remaining")
+				if raw_rem is None:
+					default_cap = 12096.0 if win_name == "weekly" else 600.0
+					rem = max(0.0, (100.0 - pct) / 100.0 * default_cap)
+				else:
+					rem = max(0.0, float(raw_rem))
+				if win_name in ("5h", "current_5h"):
+					rem_pct = max(0.0, min(100.0, 100.0 - pct)) if raw_pct is not None else None
+					if rem <= 0 or pct >= 100.0 or (reserve_pct > 0 and rem_pct is not None and rem_pct <= reserve_pct):
+						return 0.0
+				elif win_name == "weekly":
+					if rem <= 0 or pct >= 100.0:
+						return 0.0
 				reset_ts = _parse_reset_ts(w.get("reset_at"))
 				if reset_ts is None:
 					continue
 				t_h = (reset_ts - now_ts) / 3600.0
 				if t_h <= 0:
 					continue
-				pct = float(w.get("usage_percentage") or 0.0)
-				raw_rem = w.get("remaining")
-				if raw_rem is None:
-					default_cap = 12096.0 if w.get("window") == "weekly" else 600.0
-					rem = max(0.0, (100.0 - pct) / 100.0 * default_cap)
-				else:
-					rem = max(0.0, float(raw_rem))
+				active_windows += 1
 				urgency += rem / (max(t_h, 0.25) * 600.0)
-				if w.get("window") == "5h" and (rem <= 0 or pct >= 99.0):
-					depleted_5h = True
-			base = 1.0 + math.log1p(max(0.0, urgency))
-			if depleted_5h:
-				base *= 0.05
+			if active_windows > 0 and urgency <= 0:
+				return 0.0
+			base = (1.0 + math.log1p(urgency)) if urgency > 0 else 1.5
 
 		return base / (1.0 + 1.5 * busy + 0.5 * s30)
 
@@ -1514,7 +1654,7 @@ class CookiePool:
 			recent_map = self._load_recent_sessions(recent_sessions)
 			candidates.sort(
 				key=lambda slot: (
-					-self.slot_priority_score(slot, now=now, recent_sessions=recent_map),
+					-self.slot_priority_score(slot, now=now, recent_sessions=recent_map, quota_bucket=quota_bucket),
 					slot.last_used,
 					slot.index,
 				)
@@ -1823,6 +1963,7 @@ class CookiePool:
 		label = str(view.get("tier") or "").strip()
 		if view:
 			slot.quota_cache = view
+			self.quota_tracker.enforce_5h_reserve(slot)
 		normalized = "unknown"
 		low = label.lower()
 		if low:
@@ -1900,10 +2041,16 @@ class CookiePool:
 		slot.client = None
 		_schedule_close(client)
 
-	def report_success(self, slot: ClientSlot, quota_bucket: Optional[str] = None) -> None:
+	def report_success(
+		self,
+		slot: ClientSlot,
+		quota_bucket: Optional[str] = None,
+		*,
+		acquired_at: Optional[float] = None,
+	) -> None:
 		"""这个账号这次成功了：清空失败计数和冷却，并通知额度追踪器。"""
 		slot.successes += 1
-		slot.mark_healthy(quota_bucket)
+		slot.mark_healthy(quota_bucket, lease_acquired_at=acquired_at)
 		self.quota_tracker.on_success(slot)
 
 	def report_failure(

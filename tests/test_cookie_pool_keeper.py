@@ -571,6 +571,8 @@ def test_keeper_bucket_cooldown_and_report_auth_failed(tmp_path, monkeypatch):
 		async def probe_app(self, psid, psidts, extras):
 			return ProbeResult(authenticated=True, status_code=200)
 
+		async def init(self, *args, **kwargs):
+			return None
 		async def close(self):
 			return None
 
@@ -654,3 +656,160 @@ def test_pool_syncs_and_reports_cooldown_and_auth_failed_with_keeper():
 		assert pool.slots[1].auth_failed is False
 
 	asyncio.run(run())
+
+
+def test_5h_reserve_protection_switches_account_and_zeroes_priority():
+	import asyncio
+	import time
+	from datetime import datetime, timezone, timedelta
+	import cookie_pool
+	from cookie_pool import CookieEntry, CookiePool, SlotState
+	from cookie_keeper_client import CookieKeeperClient
+
+	now = time.time()
+	future_reset = datetime.fromtimestamp(now + 3600, tz=timezone.utc).isoformat()
+	past_reset = datetime.fromtimestamp(now - 1800, tz=timezone.utc).isoformat()
+	weekly_reset = datetime.fromtimestamp(now + 86400, tz=timezone.utc).isoformat()
+
+	pushed = []
+	def handler(method, url, kwargs):
+		pushed.append((method, url, kwargs.get("json")))
+		return _MockResponse(200, {"bucket_cooldowns": {"all": now + 3600}})
+
+	keeper = CookieKeeperClient("http://127.0.0.1:18089", http_client_factory=lambda: _FakeAsyncHttp(handler))
+
+	class _Client:
+		def __init__(self, usage_info):
+			self.usage_info = usage_info
+		async def init(self, *args, **kwargs):
+			return None
+		async def close(self):
+			return None
+
+	c1 = _Client({
+		"tier": {"label": "PRO"},
+		"current_5h": {"remaining_credits": 18, "usage_percentage": 97.0, "reset_at": future_reset},
+		"weekly": {"remaining_credits": 9000, "usage_percentage": 10.0, "reset_at": weekly_reset},
+	})
+	c2 = _Client({
+		"tier": {"label": "PRO"},
+		"current_5h": {"remaining_credits": 300, "usage_percentage": 50.0, "reset_at": future_reset},
+		"weekly": {"remaining_credits": 9000, "usage_percentage": 10.0, "reset_at": weekly_reset},
+	})
+	c3 = _Client({
+		"tier": {"label": "FREE"},
+		"current_5h": {"remaining_credits": 0, "usage_percentage": 100.0, "reset_at": past_reset},
+		"weekly": {"remaining_credits": 10876, "usage_percentage": 10.0, "reset_at": weekly_reset},
+	})
+	clients = {"p1": c1, "p2": c2, "p3": c3}
+
+	pool = CookiePool(
+		[CookieEntry("p1", "t1", "a1"), CookieEntry("p2", "t2", "a2"), CookieEntry("p3", "t3", "a3")],
+		client_factory=lambda psid, *args, **kwargs: clients[psid],
+		keeper_client=keeper,
+		cooldown_wait=0.0,
+		reserve_5h_pct=3.0,
+	)
+
+	async def run():
+		# 1) 模拟已到保护线与 reset_at 过期但仍 0% 的账号初始化：直接提前停用并置 0 分
+		pool.slots[0].client = c1
+		pool.slots[2].client = c3
+		pool.quota_tracker.on_initialized(pool.slots[0], c1)
+		pool.quota_tracker.on_initialized(pool.slots[2], c3)
+		await asyncio.sleep(0.05)
+
+		st0, reason0, _ = pool.slots[0].state()
+		assert st0 == SlotState.QUOTA_EXHAUSTED and reason0 == "quota_reserve"
+		assert pool.slot_priority_score(pool.slots[0]) == 0.0
+		# 即使 reset_at 已过期，5h 剩余 0% 也必须给 0.0 分，不再算出 1.12
+		assert pool.slot_priority_score(pool.slots[2]) == 0.0
+		assert any(u.endswith("/p1/cooldown") for _, u, _ in pushed)
+
+		# 2) 选号必须跳过 p1/p3，直接选中 p2
+		lease = await pool.acquire()
+		assert lease.psid == "p2"
+		lease.release()
+
+		# 3) 并发在途旧请求晚于保护冷却才 succeed() 时，不得误清刚触发的 5h 保护
+		pool.slots[1].client = c2
+		pool.quota_tracker.on_initialized(pool.slots[1], c2)
+		early_lease = await pool.acquire()
+		assert early_lease.psid == "p2"
+		# 模拟 p2 随后降至 98%（剩 2%）并触发保护冷却
+		c2.usage_info["current_5h"]["usage_percentage"] = 98.0
+		c2.usage_info["current_5h"]["remaining_credits"] = 12
+		pool.slots[1].quota_cache = cookie_pool.quota_view(c2)
+		assert pool.quota_tracker.enforce_5h_reserve(pool.slots[1]) is True
+		early_lease.succeed()
+		st1, reason1, _ = pool.slots[1].state()
+		assert st1 == SlotState.QUOTA_EXHAUSTED and reason1 == "quota_reserve"
+
+		# 4) 临近保护线（剩 8% <= 10%）时，刷新间隔自动缩短到 30s
+		c2.usage_info["current_5h"]["usage_percentage"] = 92.0
+		pool.slots[1].quota_cache = cookie_pool.quota_view(c2)
+		assert pool.quota_tracker.effective_sync_interval(pool.slots[1]) == 30.0
+
+		# 5) 热更新阈值：调低到 1% 时仅解除因阈值保护的冷却，真 429 冷却保留
+		pool.set_reserve_5h_pct(1.0)
+		st1_after, _, _ = pool.slots[1].state()
+		assert st1_after == SlotState.READY
+		st0_still, _, _ = pool.slots[0].state()  # p1 剩 3% > 1%，也一并解除
+		assert st0_still == SlotState.READY
+		# 调高到 10% 时立即保护剩余 8% 的 p2
+		pool.set_reserve_5h_pct(10.0)
+		st1_high, reason1_high, _ = pool.slots[1].state()
+		assert st1_high == SlotState.QUOTA_EXHAUSTED and reason1_high == "quota_reserve"
+
+	asyncio.run(run())
+
+
+def test_admin_api_updates_pool_5h_reserve_pct(monkeypatch, tmp_path):
+	from fastapi import FastAPI
+	from fastapi.testclient import TestClient
+	import admin
+	import main
+	from cookie_pool import CookieEntry, CookiePool, SlotState
+
+	env_file = tmp_path / ".env"
+	env_file.write_text("API_KEY=adm-secret\n", encoding="utf-8")
+	monkeypatch.setattr(admin, "ENV_FILE", env_file)
+	monkeypatch.setattr(main, "API_KEY", "adm-secret")
+	monkeypatch.setattr(main, "POOL_5H_RESERVE_PCT", 3.0)
+
+	pool = CookiePool([CookieEntry("p1", "t1", "a1")], reserve_5h_pct=3.0)
+	pool.slots[0].quota_cache = {
+		"tier": "PRO",
+		"windows": [{"window": "5h", "remaining": 30, "usage_percentage": 95.0, "reset_at": None}],
+	}
+	monkeypatch.setattr(main, "gemini_pool", pool)
+
+	app = FastAPI()
+	app.include_router(admin.router)
+	client = TestClient(app)
+
+	login = client.post("/admin/api/login", json={"api_key": "adm-secret"})
+	assert login.status_code == 200
+	tok = login.json()["token"]
+	headers = {"X-Admin-Token": tok}
+
+	st = client.get("/admin/api/status", headers=headers)
+	assert st.status_code == 200
+	assert st.json()["pool_5h_reserve_pct"] == 3.0
+
+	# 调高到 8%，剩余 5% 的账号立即进保护冷却
+	upd = client.post("/admin/api/config", json={"pool_5h_reserve_pct": 8}, headers=headers)
+	assert upd.status_code == 200
+	assert main.POOL_5H_RESERVE_PCT == 8.0
+	assert pool.slots[0].state()[0] == SlotState.QUOTA_EXHAUSTED
+	assert 'POOL_5H_RESERVE_PCT="8"' in env_file.read_text(encoding="utf-8")
+
+	# 设为 0 关闭保护，账号恢复
+	off = client.post("/admin/api/config", json={"pool_5h_reserve_pct": 0}, headers=headers)
+	assert off.status_code == 200
+	assert main.POOL_5H_RESERVE_PCT == 0.0
+	assert pool.slots[0].state()[0] != SlotState.QUOTA_EXHAUSTED
+
+	# 非法范围拒绝
+	bad = client.post("/admin/api/config", json={"pool_5h_reserve_pct": 80}, headers=headers)
+	assert bad.status_code == 400

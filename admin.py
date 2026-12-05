@@ -69,6 +69,7 @@ class ConfigUpdate(BaseModel):
 	task_catchup_ttl_days: Optional[int] = None
 	task_catchup_max_context_tokens: Optional[int] = None
 	pool_scheduling_strategy: Optional[str] = None
+	pool_5h_reserve_pct: Optional[float] = None
 
 
 def log_request(method: str, path: str, status: int, response_time: float = 0):
@@ -283,6 +284,7 @@ async def get_status(token: str = Depends(verify_admin_token)):
 		"task_catchup_ttl_days": getattr(main, "TASK_CATCHUP_TTL_DAYS", 7),
 		"task_catchup_max_context_tokens": getattr(main, "TASK_CATCHUP_MAX_CONTEXT_TOKENS", 0),
 		"pool_scheduling_strategy": getattr(main, "POOL_SCHEDULING_STRATEGY", "expiry_first"),
+		"pool_5h_reserve_pct": getattr(main, "POOL_5H_RESERVE_PCT", 3.0),
 		"gem_id": GEM_ID,
 		"version": _get_version(),
 		"start_time": datetime.fromtimestamp(_start_time).strftime("%Y-%m-%d %H:%M:%S"),
@@ -484,6 +486,25 @@ async def update_config(config: ConfigUpdate, token: str = Depends(verify_admin_
 			pool.scheduling_strategy = strategy
 		label = "配额过期优先" if strategy == "expiry_first" else "传统均衡轮询 (LRU)"
 		return {"success": True, "message": f"调度策略已切换为：{label}", "pool_scheduling_strategy": strategy}
+
+	# 更新 5h 剩余额度保护阈值（即时热生效）
+	if config.pool_5h_reserve_pct is not None:
+		import math
+		import main
+		from cookie_pool import normalize_reserve_5h_pct
+		raw_pct = config.pool_5h_reserve_pct
+		if not math.isfinite(raw_pct) or raw_pct < 0 or raw_pct > 50:
+			raise HTTPException(status_code=400, detail="5h 保护阈值必须在 0 到 50 之间")
+		pct = normalize_reserve_5h_pct(raw_pct)
+		formatted = str(int(pct)) if pct == int(pct) else str(pct)
+		write_env({"POOL_5H_RESERVE_PCT": formatted})
+		os.environ["POOL_5H_RESERVE_PCT"] = formatted
+		main.POOL_5H_RESERVE_PCT = pct
+		pool = getattr(main, "gemini_pool", None)
+		if pool is not None:
+			pct = pool.set_reserve_5h_pct(pct)
+		msg = "已关闭 5h 提前换号保护" if pct <= 0 else f"5h 剩余保护阈值已设为 {formatted}%（命中即提前换号）"
+		return {"success": True, "message": msg, "pool_5h_reserve_pct": pct}
 
 	# 更新 API_KEY
 	if config.api_key is not None:
