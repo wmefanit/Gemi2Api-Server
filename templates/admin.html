@@ -1362,6 +1362,14 @@
                             <option value="lru">传统均衡轮询 (LRU)</option>
                         </select>
                     </div>
+                    <div class="config-item">
+                        <div class="feature-copy" title="5h 窗口剩余额度降到或低于该百分比时主动停用并换号，留出安全余量；0 表示关闭（直到 429 才换）"><span class="feature-name">5h 剩余保护阈值 (%)</span><span class="feature-description">默认 3%，0 为关闭，上限 50%</span></div>
+                        <div style="display: flex; align-items: center; gap: 6px;">
+                            <input type="number" id="inputPool5hReservePct" min="0" max="50" step="0.5" style="width: 78px; padding: 5px 8px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface-alt); color: var(--text); font-size: 13px;">
+                            <span style="font-size: 12px; color: var(--text-muted);">%</span>
+                            <button type="button" class="btn btn-ghost" style="padding: 5px 10px; font-size: 12px;" onclick="saveReserve5hPct()">保存</button>
+                        </div>
+                    </div>
                 </div>
             </div>
         </section>
@@ -1752,7 +1760,9 @@
                     statusText = coolingSeconds > 0 ? `Cookie 失效 · ${Math.ceil(coolingSeconds)}s` : 'Cookie 失效';
                     statusClass = 'is-error';
                 } else if (account.state === 'quota_exhausted') {
-                    statusText = coolingSeconds > 0 ? `额度已满 · ${Math.ceil(coolingSeconds)}s` : '额度已满';
+                    const isReserve = account.state_reason === 'quota_reserve';
+                    const baseText = isReserve ? '5h 保护冷却' : '额度已满';
+                    statusText = coolingSeconds > 0 ? `${baseText} · ${Math.ceil(coolingSeconds)}s` : baseText;
                     statusClass = 'is-cooling';
                 } else if (account.state === 'cooling' || (!account.state && coolingSeconds > 0)) {
                     statusText = `冷却中 ${Math.ceil(coolingSeconds)}s`;
@@ -1990,6 +2000,10 @@
                 if (stratSelect && document.activeElement !== stratSelect) {
                     stratSelect.value = data.pool_scheduling_strategy || 'expiry_first';
                 }
+                const reserveInput = document.getElementById('inputPool5hReservePct');
+                if (reserveInput && document.activeElement !== reserveInput) {
+                    reserveInput.value = (data.pool_5h_reserve_pct ?? 3);
+                }
 
                 // 当前激活的 Gem ID（供配置弹窗和 Gems 卡片高亮使用）
                 currentGemId = data.gem_id || '';
@@ -2078,6 +2092,29 @@
         }
 
         // 保存会话清理与 Token 上限配置
+        async function saveReserve5hPct() {
+            const raw = document.getElementById('inputPool5hReservePct')?.value;
+            const val = Number.parseFloat(raw);
+            if (!Number.isFinite(val) || val < 0 || val > 50) {
+                showToast('请输入 0 到 50 之间的数字', 'error');
+                return;
+            }
+            try {
+                const res = await fetch('/admin/api/config', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json', 'X-Admin-Token': adminToken },
+                    body: JSON.stringify({ pool_5h_reserve_pct: val })
+                });
+                const data = await res.json();
+                if (!res.ok) throw new Error(data.detail || '保存失败');
+                showToast(data.message || '5h 保护阈值已更新', 'success');
+                fetchStatus();
+            } catch (e) {
+                showToast('保存 5h 保护阈值失败: ' + e.message, 'error');
+                fetchStatus();
+            }
+        }
+
         async function saveSchedulingStrategy() {
             const strat = document.getElementById('selectPoolSchedulingStrategy')?.value || 'expiry_first';
             try {

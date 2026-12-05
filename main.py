@@ -39,6 +39,7 @@ from PIL import Image
 from pydantic import BaseModel, ConfigDict
 
 from cookie_pool import (
+	normalize_reserve_5h_pct,
 	normalize_scheduling_strategy,
 	CookieEntry,
 	CookieLease,
@@ -324,6 +325,7 @@ TASK_CATCHUP_DB = os.environ.get("TASK_CATCHUP_DB", "").strip()
 TASK_CATCHUP_TTL_DAYS = max(0, int(_env_number("TASK_CATCHUP_TTL_DAYS", 7, int)))
 TASK_CATCHUP_MAX_CONTEXT_TOKENS = max(0, int(_env_number("TASK_CATCHUP_MAX_CONTEXT_TOKENS", 0, int)))
 POOL_SCHEDULING_STRATEGY = normalize_scheduling_strategy(os.getenv("POOL_SCHEDULING_STRATEGY", "expiry_first"))
+POOL_5H_RESERVE_PCT = normalize_reserve_5h_pct(_env_number("POOL_5H_RESERVE_PCT", 3.0))
 ENABLE_THINKING = os.environ.get("ENABLE_THINKING", "false").lower() == "true"
 TEMPORARY_CHAT = os.environ.get("TEMPORARY_CHAT", "false").lower() == "true"
 DISABLE_BUILTIN_MODELS = os.environ.get("DISABLE_BUILTIN_MODELS", "false").lower() == "true"
@@ -1249,6 +1251,7 @@ async def get_gemini_pool() -> CookiePool:
 			init_concurrency=COOKIE_INIT_CONCURRENCY,
 			stall_timeout=COOKIE_STALL_TIMEOUT,
 			cooldown_wait=COOKIE_COOLDOWN_WAIT,
+			reserve_5h_pct=POOL_5H_RESERVE_PCT,
 			scheduling_strategy=POOL_SCHEDULING_STRATEGY,
 			recent_sessions_provider=_recent_pool_sessions_30m,
 		)
@@ -1491,6 +1494,8 @@ async def fetch_all_slot_quotas(pool: Optional[CookiePool]) -> int:
 		slot.quota_cache = view
 		slot.last_quota_sync_at = now
 		LAST_QUOTA = view
+		if tracker is not None:
+			tracker.enforce_5h_reserve(slot, now=now)
 		tier_label = str(view.get("tier") or "").strip()
 		if tier_label:
 			slot.tier_label = tier_label
