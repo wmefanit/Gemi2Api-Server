@@ -10,7 +10,7 @@ from typing import Any, AsyncIterator, Dict, List, Optional
 
 import httpx
 
-from gemini_models import HEX_HYDROGEN_4
+from gemini_models import HEX_HYDROGEN_4, THINK_EXTENDED, THINK_MEDIUM
 
 logger = logging.getLogger(__name__)
 
@@ -295,6 +295,35 @@ async def fetch_account_quota(
 			await http.aclose()
 
 
+def _load_model_map() -> Dict[str, str]:
+	"""读取 CPA_MODEL_MAP（支持 JSON 对象或 k=v,k2=v2 覆盖），用于自定义模型映射。"""
+	raw = os.environ.get("CPA_MODEL_MAP", "").strip()
+	if not raw:
+		return {}
+	mapping: Dict[str, str] = {}
+	if raw.startswith("{"):
+		try:
+			parsed = json.loads(raw)
+			if isinstance(parsed, dict):
+				for k, v in parsed.items():
+					key = str(k or "").strip().lower()
+					val = str(v or "").strip()
+					if key and val:
+						mapping[key] = val
+				return mapping
+		except Exception:
+			return {}
+	for item in raw.split(","):
+		if "=" not in item:
+			continue
+		k, v = item.split("=", 1)
+		key = k.strip().lower()
+		val = v.strip()
+		if key and val:
+			mapping[key] = val
+	return mapping
+
+
 def cpa_model_for_spec(model_spec: Any, requested_model: str = "") -> Optional[str]:
 	"""判断该模型请求能否由 CPA Antigravity 承接，并返回对应的 CPA 模型名。"""
 	if model_spec is None:
@@ -306,24 +335,43 @@ def cpa_model_for_spec(model_spec: Any, requested_model: str = "") -> Optional[s
 
 	name = str(getattr(model_spec, "name", "") or "").lower()
 	req = str(requested_model or "").strip().lower()
+	overrides = _load_model_map()
+	if req and req in overrides:
+		return overrides[req]
+	if name and name in overrides:
+		return overrides[name]
+
 	hex_id = getattr(model_spec, "hex_id", None)
 	if name.startswith("gemini-4-hydrogen") or hex_id == HEX_HYDROGEN_4 or name in ("gemini-3.8-flash", "gemini-3.6-flash"):
 		if req.endswith("-sonar"):
 			return "gemini-4-hydrogen-sonar"
 		if req.endswith("-xhigh"):
 			return "gemini-4-hydrogen-xhigh"
-		if req.endswith("-low"):
-			return "gemini-4-hydrogen-low"
 		if req.endswith("-high") or "-thinking-high" in req:
 			return "gemini-4-hydrogen-high"
 		if req.endswith("-medium") or "-thinking-medium" in req:
 			return "gemini-4-hydrogen-medium"
 		if req.endswith("-low") or "-thinking-low" in req:
 			return "gemini-4-hydrogen-low"
-		return "gemini-4-hydrogen-low"
+		think = getattr(model_spec, "think", None)
+		if think == THINK_EXTENDED:
+			return "gemini-4-hydrogen-high"
+		if think == THINK_MEDIUM:
+			return "gemini-4-hydrogen-medium"
+		default_hydrogen = os.environ.get("CPA_HYDROGEN_DEFAULT_MODEL", "").strip() or "gemini-4-hydrogen-xhigh"
+		return default_hydrogen
 	if name in ("gemini-3.5-flash-lite", "gemini-2.5-flash"):
 		return name
 	return None
+
+
+def _prepare_cpa_payload(prefix: str, cpa_model: str, payload: Dict[str, Any], *, stream: bool) -> Dict[str, Any]:
+	out_payload = dict(payload)
+	out_payload.pop("thinking_effort", None)
+	out_payload.pop("think_effort", None)
+	out_payload["model"] = f"{prefix}/{cpa_model}"
+	out_payload["stream"] = stream
+	return out_payload
 
 
 async def forward_chat_completion(
@@ -334,9 +382,7 @@ async def forward_chat_completion(
 	requested_model: str,
 ) -> Dict[str, Any]:
 	"""向 CPA 指定 prefix 账号发起非流式 OpenAI ChatCompletion 请求。"""
-	out_payload = dict(payload)
-	out_payload["model"] = f"{prefix}/{cpa_model}"
-	out_payload["stream"] = False
+	out_payload = _prepare_cpa_payload(prefix, cpa_model, payload, stream=False)
 	async with httpx.AsyncClient(timeout=config.timeout) as http:
 		resp = await http.post(
 			f"{config.base_url}/v1/chat/completions",
@@ -361,9 +407,7 @@ async def stream_chat_completion(
 	requested_model: str,
 ) -> AsyncIterator[str]:
 	"""向 CPA 指定 prefix 账号发起流式 OpenAI ChatCompletion 请求，按 SSE 行透传。"""
-	out_payload = dict(payload)
-	out_payload["model"] = f"{prefix}/{cpa_model}"
-	out_payload["stream"] = True
+	out_payload = _prepare_cpa_payload(prefix, cpa_model, payload, stream=True)
 	async with httpx.AsyncClient(timeout=config.timeout) as http:
 		async with http.stream(
 			"POST",

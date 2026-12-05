@@ -1234,7 +1234,9 @@ async def get_gemini_pool() -> CookiePool:
 			# 传运行时变量而不是只读 os.environ：管理面板保存 Cookie 后能立刻生效
 			entries = load_cookie_entries(single=(SECURE_1PSID, SECURE_1PSIDTS))
 
-		if not entries:
+		from cpa_antigravity import CpaConfig
+		cpa_configured = CpaConfig.from_env().is_configured
+		if not entries and not cpa_configured:
 			raise HTTPException(
 				status_code=500,
 				detail="Missing SECURE_1PSID/SECURE_1PSIDTS. 单账号填这两个，多账号用 GEMINI_COOKIES 或 COOKIES_FILE。",
@@ -1274,6 +1276,11 @@ async def get_gemini_pool() -> CookiePool:
 					slot.keeper_excluded = True
 					slot.last_error = "账号在 Cookie Keeper 中已设为 standby 或已移除"
 			await pool.sync_from_keeper()
+		if cpa_configured:
+			try:
+				await sync_cpa_pool_quotas(pool)
+			except Exception as e:
+				logger.warning("CPA 初始化同步失败：%s", e)
 		gemini_pool = pool
 		logger.info(
 			"Cookie 池已装载 %s 个账号（模式=%s）：%s",
@@ -2350,24 +2357,77 @@ async def create_chat_completion(
 		cpa_cfg = CpaConfig.from_env()
 		cpa_model = cpa_model_for_spec(model_spec, request.model) if cpa_cfg.is_configured else None
 		if request.stream:
-			lease = await acquire_lease(
-				pool,
-				requires_paid=model_requires_paid(model_spec),
-				requires_free=model_requires_free(model_spec),
-				quota_bucket=quota_bucket_for_spec(model_spec),
-				allow_cpa=bool(cpa_model),
-			)
-			if getattr(getattr(lease, "slot", None), "slot_kind", "gemini_web") == "cpa_antigravity" and cpa_model:
+			budget = COOKIE_MAX_RETRIES or pool.retry_budget
+			attempts = max(1, min(budget, getattr(pool, "retry_budget", 1)))
+			tried: set = set()
+			last_cpa_error: Optional[BaseException] = None
+			lease = None
+			cpa_iter = None
+			cpa_first_line: Optional[str] = None
+			for attempt in range(1, attempts + 1):
+				try:
+					candidate_lease = await acquire_lease(
+						pool,
+						tried,
+						requires_paid=model_requires_paid(model_spec),
+						requires_free=model_requires_free(model_spec),
+						quota_bucket=quota_bucket_for_spec(model_spec),
+						allow_cpa=bool(cpa_model),
+					)
+				except HTTPException:
+					if last_cpa_error is not None:
+						for temp_file in temp_files:
+							try:
+								os.unlink(temp_file)
+							except Exception:
+								pass
+						raise HTTPException(status_code=503, detail=f"CPA 上游全部不可用：{last_cpa_error}")
+					raise
+				if getattr(getattr(candidate_lease, "slot", None), "slot_kind", "gemini_web") == "cpa_antigravity" and cpa_model:
+					tried.add(candidate_lease.psid)
+					stream_iter = stream_chat_completion(
+						cpa_cfg,
+						candidate_lease.slot.cpa_prefix,
+						cpa_model,
+						request.model_dump(exclude_none=True),
+						request.model,
+					)
+					try:
+						cpa_first_line = await stream_iter.__anext__()
+						lease = candidate_lease
+						cpa_iter = stream_iter
+						break
+					except StopAsyncIteration:
+						lease = candidate_lease
+						cpa_iter = stream_iter
+						cpa_first_line = None
+						break
+					except Exception as e:
+						last_cpa_error = e
+						candidate_lease.fail(e)
+						candidate_lease.release()
+						try:
+							await stream_iter.aclose()
+						except Exception:
+							pass
+						logger.warning("CPA 流式握手失败（%s/%s，%s），换号重试：%s", attempt, attempts, candidate_lease.label, e)
+						continue
+				lease = candidate_lease
+				break
+			if lease is None:
+				for temp_file in temp_files:
+					try:
+						os.unlink(temp_file)
+					except Exception:
+						pass
+				raise HTTPException(status_code=503, detail=f"CPA 上游全部不可用：{last_cpa_error}")
+			if getattr(getattr(lease, "slot", None), "slot_kind", "gemini_web") == "cpa_antigravity" and cpa_model and cpa_iter is not None:
 				async def generate_cpa_stream():
 					stream_failed = False
 					try:
-						async for sse_line in stream_chat_completion(
-							cpa_cfg,
-							lease.slot.cpa_prefix,
-							cpa_model,
-							request.model_dump(exclude_none=True),
-							request.model,
-						):
+						if cpa_first_line is not None:
+							yield cpa_first_line
+						async for sse_line in cpa_iter:
 							yield sse_line
 					except Exception as e:
 						stream_failed = True
@@ -2376,6 +2436,10 @@ async def create_chat_completion(
 						yield "data: " + json.dumps({"id": completion_id, "object": "chat.completion.chunk", "created": created_time, "model": request.model, "choices": [{"index": 0, "delta": {"content": f"\n\n[CPA 上游异常：{type(e).__name__}]"}, "finish_reason": "stop"}]}) + "\n\n"
 						yield "data: [DONE]\n\n"
 					finally:
+						try:
+							await cpa_iter.aclose()
+						except Exception:
+							pass
 						if not stream_failed:
 							lease.succeed()
 						lease.release()

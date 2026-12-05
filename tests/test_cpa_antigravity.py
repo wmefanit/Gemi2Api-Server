@@ -53,13 +53,26 @@ def test_parse_quota_summary_pro_and_free():
 	assert f_wins["weekly"]["remaining"] == pytest.approx(12096.0 * 0.5, rel=1e-3)
 
 
-def test_cpa_model_for_spec():
-	assert cpa_antigravity.cpa_model_for_spec(resolve_builtin("gemini-4-hydrogen")) == "gemini-4-hydrogen-low"
+def test_cpa_model_for_spec(monkeypatch):
+	monkeypatch.delenv("CPA_HYDROGEN_DEFAULT_MODEL", raising=False)
+	monkeypatch.delenv("CPA_MODEL_MAP", raising=False)
+	assert cpa_antigravity.cpa_model_for_spec(resolve_builtin("gemini-4-hydrogen")) == "gemini-4-hydrogen-xhigh"
+	assert cpa_antigravity.cpa_model_for_spec(resolve_builtin("gemini-4-hydrogen").with_tier(4, ""), "gemini-4-hydrogen") == "gemini-4-hydrogen-medium"
+	assert cpa_antigravity.cpa_model_for_spec(resolve_builtin("gemini-4-hydrogen").with_tier(2, ""), "gemini-4-hydrogen") == "gemini-4-hydrogen-high"
 	assert cpa_antigravity.cpa_model_for_spec(resolve_builtin("gemini-4-hydrogen-thinking-medium"), "gemini-4-hydrogen-thinking-medium") == "gemini-4-hydrogen-medium"
 	assert cpa_antigravity.cpa_model_for_spec(resolve_builtin("gemini-4-hydrogen"), "gemini-4-hydrogen-sonar") == "gemini-4-hydrogen-sonar"
 	assert cpa_antigravity.cpa_model_for_spec(resolve_builtin("gemini-4-hydrogen-task")) is None
 	assert cpa_antigravity.cpa_model_for_spec(resolve_builtin("gemini-4-carbon")) is None
 	assert cpa_antigravity.cpa_model_for_spec(resolve_builtin("gemini-4-neon")) is None
+
+	monkeypatch.setenv("CPA_HYDROGEN_DEFAULT_MODEL", "gemini-4-hydrogen-high")
+	assert cpa_antigravity.cpa_model_for_spec(resolve_builtin("gemini-4-hydrogen")) == "gemini-4-hydrogen-high"
+
+	monkeypatch.setenv("CPA_MODEL_MAP", '{"gemini-4-hydrogen": "gemini-4-hydrogen-medium"}')
+	assert cpa_antigravity.cpa_model_for_spec(resolve_builtin("gemini-4-hydrogen"), "gemini-4-hydrogen") == "gemini-4-hydrogen-medium"
+
+	monkeypatch.setenv("CPA_MODEL_MAP", "gemini-3.5-flash-lite=gemini-2.5-flash-lite")
+	assert cpa_antigravity.cpa_model_for_spec(resolve_builtin("gemini-3.5-flash-lite"), "gemini-3.5-flash-lite") == "gemini-2.5-flash-lite"
 
 
 def test_unified_pool_acquire_and_priority_scoring():
@@ -141,6 +154,49 @@ def test_generate_with_cookie_pool_routes_to_cpa(monkeypatch):
 			assert resp.raw == fake_resp
 			mock_fwd.assert_awaited_once()
 			assert mock_fwd.call_args.args[1] == "ag-u"
-			assert mock_fwd.call_args.args[2] == "gemini-4-hydrogen-low"
+			assert mock_fwd.call_args.args[2] == "gemini-4-hydrogen-xhigh"
+
+	asyncio.run(_run())
+
+
+def test_cpa_429_uses_quota_cache_reset_time():
+	import httpx
+	from cookie_pool import is_quota_exhausted_error
+
+	pool = CookiePool([])
+	pool.sync_cpa_accounts([cpa_antigravity.CpaAccount(auth_index="idx-1", email="u@gmail.com", prefix="ag-u")])
+	slot = pool.slots[0]
+	reset_at = _iso_after(4)
+	slot.quota_cache = {
+		"windows": [{"window": "5h", "remaining": 0.0, "usage_percentage": 100.0, "reset_at": reset_at}]
+	}
+	req = httpx.Request("POST", "http://127.0.0.1:8318/v1/chat/completions")
+	resp = httpx.Response(429, request=req)
+	err = httpx.HTTPStatusError("rate limited", request=req, response=resp)
+	assert is_quota_exhausted_error(err) is True
+	pool.report_failure(slot, err, quota_bucket="flash")
+	assert slot.quota_cooldown_until["flash"] > 0
+	assert slot.available(quota_bucket="flash") is False
+
+
+def test_get_gemini_pool_with_cpa_only(monkeypatch):
+	async def _run():
+		monkeypatch.setenv("CPA_BASE_URL", "http://127.0.0.1:8318")
+		monkeypatch.setenv("CPA_API_KEY", "sk-test")
+		monkeypatch.setenv("CPA_MANAGEMENT_KEY", "mgmt-test")
+		monkeypatch.setenv("CPA_ANTIGRAVITY_ENABLED", "true")
+		monkeypatch.setattr(main, "gemini_pool", None)
+		monkeypatch.setattr(main, "build_keeper_client", lambda: None)
+		monkeypatch.setattr(main, "load_cookie_entries", lambda single=None: [])
+
+		async def _fake_sync(pool):
+			pool.sync_cpa_accounts([cpa_antigravity.CpaAccount(auth_index="idx-1", email="u@gmail.com", prefix="ag-u")])
+			return 1
+
+		monkeypatch.setattr(main, "sync_cpa_pool_quotas", _fake_sync)
+		pool = await main.get_gemini_pool()
+		assert len(pool.slots) == 1
+		assert pool.slots[0].cpa_prefix == "ag-u"
+		monkeypatch.setattr(main, "gemini_pool", None)
 
 	asyncio.run(_run())

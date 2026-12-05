@@ -540,6 +540,9 @@ def is_quota_exhausted_error(error: BaseException) -> bool:
 		seen.add(id(current))
 		if isinstance(current, (UsageLimitExceededError, QuotaExhaustedError)):
 			return True
+		resp = getattr(current, "response", None)
+		if getattr(resp, "status_code", None) == 429:
+			return True
 		text = str(current)
 		if _QUOTA_STATUS_RE.search(text) or _QUOTA_TEXT_RE.search(text):
 			return True
@@ -580,6 +583,7 @@ def extract_quota_reset_until(
 	client: Any,
 	bucket: str = "all",
 	*,
+	quota_cache: Optional[Dict[str, Any]] = None,
 	now: Optional[float] = None,
 	default_cooldown: float = 900.0,
 	max_cooldown: float = 86400.0,
@@ -628,6 +632,21 @@ def extract_quota_reset_until(
 				reset_ts = _parse_reset_timestamp(window.get("reset_at"))
 				if reset_ts is not None and reset_ts > ts:
 					candidates.append(reset_ts)
+	if isinstance(quota_cache, dict):
+		for w in quota_cache.get("windows") or []:
+			if not isinstance(w, dict):
+				continue
+			rem = w.get("remaining")
+			usage_pct = w.get("usage_percentage")
+			exhausted = (
+				(isinstance(rem, (int, float)) and rem <= 0)
+				or (isinstance(usage_pct, (int, float)) and usage_pct >= 99.0)
+			)
+			if not exhausted:
+				continue
+			reset_ts = _parse_reset_timestamp(w.get("reset_at"))
+			if reset_ts is not None and reset_ts > ts:
+				candidates.append(reset_ts)
 	if candidates:
 		target = min(candidates) + 2.0
 		return min(ts + max(60.0, float(max_cooldown)), max(ts + 60.0, target))
@@ -1319,7 +1338,7 @@ class CookiePool:
 				if self.keeper_client is not None and not synced_keeper:
 					synced_keeper = True
 					if await self.sync_from_keeper():
-						eligible = [s for s in self.slots if s.entry.psid not in skipped and not s.keeper_excluded]
+						eligible = [s for s in self.slots if s.entry.psid not in skipped and not s.keeper_excluded and (s.slot_kind == "gemini_web" or allow_cpa)]
 						continue
 				# 全在冷却：等最近的一个解冻再借（只等一次），别把冷却期变成 503 风暴
 				if not waited and self.cooldown_wait > 0:
@@ -1670,6 +1689,7 @@ class CookiePool:
 			until = extract_quota_reset_until(
 				slot.client,
 				bucket,
+				quota_cache=slot.quota_cache,
 				now=now,
 				default_cooldown=self.quota_cooldown_default,
 			)
