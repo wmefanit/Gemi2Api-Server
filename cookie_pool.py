@@ -25,7 +25,9 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager, nullcontext
 from datetime import datetime
+from enum import Enum
 import hashlib
 import json
 import logging
@@ -383,6 +385,15 @@ class CookieEntry:
 		return self.label or mask_secret(self.psid)
 
 
+def _slot_log_name(slot: "ClientSlot") -> str:
+	"""日志里区分未命名同前缀账号：优先用 label，其次脱敏邮箱或槽位序号。"""
+	if slot.entry.label:
+		return slot.entry.label
+	if slot.email:
+		return f"{mask_email(slot.email)}({slot.entry.name})"
+	return f"{slot.entry.name}#{slot.index + 1}"
+
+
 def _entry_from_delimited(line: str) -> CookieEntry:
 	"""解析 ``psid,psidts[,label]`` 一行。"""
 	parts = [part.strip() for part in _DELIMITERS.split(line) if part.strip()]
@@ -585,7 +596,7 @@ def extract_quota_reset_until(
 	*,
 	quota_cache: Optional[Dict[str, Any]] = None,
 	now: Optional[float] = None,
-	default_cooldown: float = 900.0,
+	default_cooldown: Optional[float] = 900.0,
 	max_cooldown: float = 86400.0,
 ) -> float:
 	"""仅从客户端内存已缓存的配额数据里提取重置时间，不额外发网络查询。"""
@@ -650,6 +661,8 @@ def extract_quota_reset_until(
 	if candidates:
 		target = min(candidates) + 2.0
 		return min(ts + max(60.0, float(max_cooldown)), max(ts + 60.0, target))
+	if default_cooldown is None:
+		return 0.0
 	return ts + max(60.0, float(default_cooldown))
 async def _safe_close(client: Any) -> None:
 	try:
@@ -739,8 +752,165 @@ def _update_client_psidts(client: Any, psidts: str) -> None:
 					pass
 
 
+class SlotState(str, Enum):
+	"""账号槽位的显式生命周期状态（单一权威来源，供调度、面板与外部调用方共享）。"""
+
+	DISABLED = "disabled"
+	AUTH_FAILED = "auth_failed"
+	QUOTA_EXHAUSTED = "quota_exhausted"
+	COOLING = "cooling"
+	INITIALIZING = "initializing"
+	READY = "ready"
+	COLD = "cold"
+
+
+class InitGate:
+	"""初始化排队闸：统一限制同时向谷歌发起 init 的并发数，避免冷启动或刷新雪崩。"""
+
+	def __init__(self, concurrency: int = 2):
+		self.concurrency = max(0, int(concurrency))
+		self.semaphore: Optional[asyncio.Semaphore] = (
+			asyncio.Semaphore(self.concurrency) if self.concurrency > 0 else None
+		)
+
+	@asynccontextmanager
+	async def acquire(self):
+		if self.semaphore is None:
+			yield
+			return
+		async with self.semaphore:
+			yield
+
+
+class QuotaTracker:
+	"""反应式额度更新器：统一响应初始化、成功节流、429 冷却校正与全池刷新。"""
+
+	def __init__(
+		self,
+		*,
+		sync_interval: float = 300.0,
+		default_cooldown: float = 900.0,
+		on_tier_learned: Optional[Callable[["ClientSlot", Any], None]] = None,
+	):
+		self.sync_interval = max(10.0, float(sync_interval))
+		self.default_cooldown = max(60.0, float(default_cooldown))
+		self._on_tier_learned = on_tier_learned
+
+	def on_initialized(self, slot: "ClientSlot", client: Any) -> None:
+		slot.last_quota_sync_at = time.time()
+		view = quota_view(client)
+		if view:
+			slot.quota_cache = view
+
+	def on_success(self, slot: "ClientSlot") -> None:
+		view = quota_view(slot.client)
+		if view:
+			slot.quota_cache = view
+		if slot.client is not None and (time.time() - slot.last_quota_sync_at) >= self.sync_interval:
+			self.schedule_refresh(slot, update_cooldown=False)
+
+	def on_quota_exhausted(self, slot: "ClientSlot", bucket: str, now: Optional[float] = None) -> float:
+		ts = time.time() if now is None else float(now)
+		until = extract_quota_reset_until(
+			slot.client,
+			bucket,
+			quota_cache=slot.quota_cache,
+			now=ts,
+			default_cooldown=self.default_cooldown,
+		)
+		slot.quota_cooldown_until[bucket] = until
+		slot.auth_failed = False
+		self.schedule_refresh(slot, bucket=bucket, update_cooldown=True)
+		return until
+
+	def schedule_refresh(
+		self,
+		slot: "ClientSlot",
+		*,
+		bucket: Optional[str] = None,
+		update_cooldown: bool = False,
+	) -> None:
+		client = slot.client
+		if client is None:
+			return
+		if not (hasattr(client, "_fetch_usage_info") or hasattr(client, "_fetch_quota")):
+			return
+		if update_cooldown:
+			slot._pending_quota_cooldown_buckets.add(bucket or "all")
+		existing = slot._quota_refresh_task
+		if existing is not None and not existing.done():
+			return
+		try:
+			loop = asyncio.get_running_loop()
+		except RuntimeError:
+			return
+		slot._quota_refresh_task = loop.create_task(self.refresh_slot(slot, client))
+
+	async def refresh_slot(self, slot: "ClientSlot", client: Optional[Any] = None) -> Optional[Dict[str, Any]]:
+		target_client = client if client is not None else slot.client
+		if target_client is None:
+			return None
+		try:
+			fetch_usage = getattr(target_client, "_fetch_usage_info", None)
+			if fetch_usage is not None:
+				try:
+					await asyncio.wait_for(fetch_usage(), timeout=10.0)
+				except Exception:
+					pass
+			view = quota_view(target_client)
+			if not view or (not view.get("windows") and not view.get("buckets")):
+				fetch_quota = getattr(target_client, "_fetch_quota", None)
+				if fetch_quota is not None:
+					try:
+						await asyncio.wait_for(fetch_quota(), timeout=10.0)
+					except Exception:
+						pass
+					view = quota_view(target_client)
+			now = time.time()
+			slot.last_quota_sync_at = now
+			if view:
+				slot.quota_cache = view
+				if self._on_tier_learned is not None:
+					self._on_tier_learned(slot, target_client)
+			while slot._pending_quota_cooldown_buckets:
+				bucket = slot._pending_quota_cooldown_buckets.pop()
+				if slot.quota_cooldown_until.get(bucket, 0.0) <= now:
+					continue
+				reset_until = extract_quota_reset_until(
+					target_client,
+					bucket,
+					now=now,
+					default_cooldown=None,
+				)
+				if reset_until > now:
+					slot.quota_cooldown_until[bucket] = reset_until
+					logger.info(
+						"账号 %s 刷新额度后校正冷却（bucket=%s）：%.0fs 后重试（%s）",
+						_slot_log_name(slot),
+						bucket,
+						max(0.0, reset_until - now),
+						datetime.fromtimestamp(reset_until).strftime("%H:%M:%S"),
+					)
+			return view
+		except asyncio.CancelledError:
+			return None
+		except Exception as e:
+			logger.debug("刷新账号 %s 额度失败：%s", _slot_log_name(slot), e)
+			return None
+		finally:
+			if slot._quota_refresh_task is asyncio.current_task():
+				slot._quota_refresh_task = None
+
+	def cancel_all(self, slots: List["ClientSlot"]) -> None:
+		for slot in slots:
+			refresh_task = slot._quota_refresh_task
+			slot._quota_refresh_task = None
+			if refresh_task is not None and not refresh_task.done():
+				refresh_task.cancel()
+
+
 class ClientSlot:
-	"""一个账号的运行时状态：客户端 + 在途数 + 冷却计时。"""
+	"""一个账号的运行时状态（Actor）：客户端 + 在途数 + 显式生命周期状态。"""
 
 	def __init__(self, entry: CookieEntry, index: int):
 		self.entry = entry
@@ -768,6 +938,27 @@ class ClientSlot:
 		self.slot_kind = "gemini_web"  # gemini_web | cpa_antigravity
 		self.cpa_prefix = ""
 		self.cpa_auth_index = ""
+		self.last_quota_sync_at: float = 0.0
+		self._quota_refresh_task: Optional[asyncio.Task] = None
+		self._pending_quota_cooldown_buckets: Set[str] = set()
+
+	def mark_healthy(self, quota_bucket: Optional[str] = None) -> None:
+		"""把槽位恢复成健康态：失败计数与错误详情必须一起清。
+
+		以前只清 ``last_error`` 不清 ``failures`` 的地方（keeper 同步、凭据更新），
+		会让面板出现「失败 N 次但没有任何错误信息」的幽灵异常——前端按
+		``failures > 0`` 判红，看起来就像账号莫名其妙坏了。
+		"""
+		self.failures = 0
+		self.account_failures = 0
+		self.auth_failed = False
+		self.cooldown_until = 0.0
+		self.last_error = ""
+		if quota_bucket:
+			self.quota_cooldown_until.pop(quota_bucket, None)
+			self.quota_cooldown_until.pop("all", None)
+		else:
+			self.quota_cooldown_until.clear()
 
 	def quota_cooldown_for(self, quota_bucket: Optional[str] = None, now: Optional[float] = None) -> float:
 		ts = time.time() if now is None else float(now)
@@ -778,9 +969,32 @@ class ClientSlot:
 			until = max(self.quota_cooldown_until.values())
 		return until if until > ts else 0.0
 
+	def state(self, now: Optional[float] = None, quota_bucket: Optional[str] = None) -> tuple[SlotState, str, float]:
+		"""返回槽位当前显式状态 `(state, reason, next_retry_at)`，作为调度/面板/外部查询的唯一权威来源。"""
+		ts = time.time() if now is None else float(now)
+		if self.keeper_excluded:
+			return SlotState.DISABLED, "keeper_excluded", 0.0
+		quota_until = self.quota_cooldown_for(quota_bucket, ts)
+		if quota_until > 0.0:
+			return SlotState.QUOTA_EXHAUSTED, "quota_exhausted", quota_until
+		if self.auth_failed or self.keeper_status == "auth_failed":
+			return SlotState.AUTH_FAILED, "auth_failed", (self.cooldown_until if self.cooldown_until > ts else 0.0)
+		if self.cooldown_until > ts:
+			return SlotState.COOLING, "cooling", self.cooldown_until
+		if self.init_lock.locked():
+			return SlotState.INITIALIZING, "initializing", 0.0
+		if self.client is not None or self.slot_kind == "cpa_antigravity":
+			return SlotState.READY, "ready", 0.0
+		return SlotState.COLD, "cold", 0.0
+
 	def available(self, now: Optional[float] = None, quota_bucket: Optional[str] = None) -> bool:
 		ts = time.time() if now is None else float(now)
-		return (not self.keeper_excluded) and ts >= self.cooldown_until and not self.quota_cooldown_for(quota_bucket, ts)
+		current, _, next_retry = self.state(now=ts, quota_bucket=quota_bucket)
+		if current in (SlotState.DISABLED, SlotState.QUOTA_EXHAUSTED, SlotState.COOLING):
+			return False
+		if current == SlotState.AUTH_FAILED and next_retry > ts:
+			return False
+		return True
 
 	def can_serve(self, requires_paid: bool = False, requires_free: bool = False, allow_cpa: bool = False) -> bool:
 		"""该账号能否承接这次请求。免费号不支持 Neon/Carbon（4 Hydrogen Task 免费号可用）；
@@ -873,6 +1087,7 @@ class CookiePool:
 		cooldown_base: float = 15.0,
 		cooldown_max: float = 300.0,
 		init_timeout: float = 45.0,
+		init_concurrency: int = 2,
 		stall_timeout: float = 60.0,
 		cooldown_wait: float = 20.0,
 		degrade_after: int = 3,
@@ -900,6 +1115,9 @@ class CookiePool:
 		self.cooldown_base = max(1.0, float(cooldown_base))
 		self.cooldown_max = max(self.cooldown_base, float(cooldown_max))
 		self.init_timeout = float(init_timeout)
+		self.init_gate = InitGate(init_concurrency)
+		self.init_concurrency = self.init_gate.concurrency
+		self._init_semaphore = self.init_gate.semaphore
 		# 上游多久不吐字就判卡死。gemini_webapi 默认 timeout=450、watchdog_timeout=120，
 		# recovery 轮询上限取两者较小值——等于说一次卡顿能占住请求 120s 才报错，
 		# 这期间账号被冷却、同账号的其它请求全被 503 挡回去。客户端并发起来根本
@@ -911,6 +1129,11 @@ class CookiePool:
 		# 连续失败这么多轮的账号降级为「兜底号」：只有别的号都不可用才轮到它
 		self.degrade_after = max(1, int(degrade_after))
 		self.quota_cooldown_default = max(60.0, float(quota_cooldown_default))
+		self.quota_tracker = QuotaTracker(
+			sync_interval=300.0,
+			default_cooldown=self.quota_cooldown_default,
+			on_tier_learned=self._learn_tier,
+		)
 		self.scheduling_strategy = normalize_scheduling_strategy(scheduling_strategy)
 		self.recent_sessions_provider = recent_sessions_provider
 
@@ -1009,10 +1232,7 @@ class CookiePool:
 					slot.client = None
 					_schedule_close(stale)
 			elif acc.status == "active" and (slot.auth_failed or cred_changed):
-				slot.auth_failed = False
-				slot.cooldown_until = 0.0
-				slot.account_failures = 0
-				slot.last_error = ""
+				slot.mark_healthy()
 		return updated
 
 	def sync_cpa_accounts(self, accounts: List[Any]) -> int:
@@ -1075,12 +1295,8 @@ class CookiePool:
 				new_label = clean_label or slot.entry.label or f"acc_{slot.index + 1}"
 				slot.entry = CookieEntry(clean_psid, clean_psidts, new_label)
 				slot.extras = clean_extras
-				slot.auth_failed = False
 				slot.keeper_excluded = False
-				slot.cooldown_until = 0.0
-				slot.quota_cooldown_until.clear()
-				slot.account_failures = 0
-				slot.last_error = ""
+				slot.mark_healthy()
 				slot.quota_cache = None
 				if slot.client is not None:
 					stale_client, slot.client = slot.client, None
@@ -1145,7 +1361,13 @@ class CookiePool:
 					await self._ensure_client(slot)
 					rebuilt.append(slot.entry.name)
 				except Exception as e:
-					logger.warning("账号 %s 保活重建失败：%s", slot.entry.name, e)
+					logger.warning("账号 %s 保活重建失败：%s", _slot_log_name(slot), e)
+					if slot.available():
+						self.report_failure(
+							slot,
+							e,
+							permanent=isinstance(e, CookiePoolUnauthenticated) or looks_like_auth_failure(str(e)),
+						)
 			if rebuilt:
 				logger.info("账号池保活重建：%s", "，".join(rebuilt))
 			return rebuilt
@@ -1171,7 +1393,13 @@ class CookiePool:
 				await self._ensure_client(slot)
 				rebuilt.append(slot.entry.name)
 			except Exception as e:
-				logger.warning("账号 %s 保活重建失败：%s", slot.entry.name, e)
+				logger.warning("账号 %s 保活重建失败：%s", _slot_log_name(slot), e)
+				if slot.available():
+					self.report_failure(
+						slot,
+						e,
+						permanent=isinstance(e, CookiePoolUnauthenticated) or looks_like_auth_failure(str(e)),
+					)
 		if rebuilt:
 			logger.info("账号池保活重建：%s", "，".join(rebuilt))
 		return rebuilt
@@ -1452,70 +1680,73 @@ class CookiePool:
 			last_error: Optional[BaseException] = None
 			retried_sdk_cache = False
 			use_auto_refresh = self.keeper_client is None
-			while attempts:
-				source, psidts = attempts.pop(0)
-				client = None
-				try:
-					logger.info("初始化账号 %s（%s 1PSIDTS）", slot.entry.name, source)
-					if not use_auto_refresh:
-						drop_sdk_cookie_cache(slot.entry.psid)
-					client = (self.client_factory or GeminiClient)(slot.entry.psid, psidts, proxy=self.proxy)
-					merged_extras = dict(self.extra_cookies)
-					if slot.extras:
-						merged_extras.update(slot.extras)
-					if merged_extras:
-						# 整段 Cookie 里的 OSID / __Secure-OSID / SID 等：多账号会话靠它们选中登录态
-						client.cookies = merged_extras
-					# gemini_webapi 只在 init 成功后才使用 timeout，init 本身卡住（如握手/重定向挂起）时会无限等待，
-					# 这里在外层兜一个总超时，超时按普通初始化失败处理，继续尝试下一个 1PSIDTS 来源。
-					# 注意不能把短 init_timeout 直接传给 client.init(timeout=...)，否则 curl_cffi 的
-					# AsyncSession.timeout 会被锁死在 45s，拖死大附件上传和长生成请求。
-					request_timeout = max(float(self.init_timeout), float(self.stall_timeout) * 3.0, 180.0)
+			# 池级并发闸：避免多账号同时 init 挤爆代理出口导致集体超时；拿到闸后再开始计 init_timeout。
+			async with self.init_gate.acquire():
+				while attempts:
+					source, psidts = attempts.pop(0)
+					client = None
 					try:
-						await asyncio.wait_for(
-							client.init(timeout=request_timeout, auto_refresh=use_auto_refresh),
-							timeout=self.init_timeout,
+						logger.info("初始化账号 %s（%s 1PSIDTS）", _slot_log_name(slot), source)
+						if not use_auto_refresh:
+							drop_sdk_cookie_cache(slot.entry.psid)
+						client = (self.client_factory or GeminiClient)(slot.entry.psid, psidts, proxy=self.proxy)
+						merged_extras = dict(self.extra_cookies)
+						if slot.extras:
+							merged_extras.update(slot.extras)
+						if merged_extras:
+							# 整段 Cookie 里的 OSID / __Secure-OSID / SID 等：多账号会话靠它们选中登录态
+							client.cookies = merged_extras
+						# gemini_webapi 只在 init 成功后才使用 timeout，init 本身卡住（如握手/重定向挂起）时会无限等待，
+						# 这里在外层兜一个总超时，超时按普通初始化失败处理，继续尝试下一个 1PSIDTS 来源。
+						# 注意不能把短 init_timeout 直接传给 client.init(timeout=...)，否则 curl_cffi 的
+						# AsyncSession.timeout 会被锁死在 45s，拖死大附件上传和长生成请求。
+						request_timeout = max(float(self.init_timeout), float(self.stall_timeout) * 3.0, 180.0)
+						try:
+							await asyncio.wait_for(
+								client.init(timeout=request_timeout, auto_refresh=use_auto_refresh),
+								timeout=self.init_timeout,
+							)
+						except asyncio.TimeoutError as te:
+							raise TimeoutError(f"client.init 超过 {self.init_timeout:.0f}s 未完成") from te
+						if await self._session_dead(client):
+							# SDK 可能把带页面令牌的访客会话当作 init 成功。若它用了缓存，
+							# 用户状态检查可能刚清掉旧缓存；用新客户端再尝试配置一次。
+							if not retried_sdk_cache and getattr(client, "_cookie_source", "").startswith("Cache"):
+								retried_sdk_cache = True
+								attempts.insert(0, (source, psidts))
+								logger.info("账号 %s 的 SDK 缓存未登录，重新尝试配置一次", _slot_log_name(slot))
+							raise AuthError("UNAUTHENTICATED: Gemini 拒绝登录态")
+						if self.install_shim is not None:
+							self.install_shim(client)
+						if self.validator is not None:
+							await self.validator(client, f"cookie-pool:{slot.entry.name}:{source}")
+						if await self._session_dead(client):
+							raise AuthError("UNAUTHENTICATED: Gemini 拒绝登录态")
+						self._apply_stall_budget(client)
+						slot.client = client
+						slot.auth_failed = False
+						slot.cooldown_until = 0.0
+						slot.last_error = ""
+						slot.last_activity_at = time.time()
+						slot.last_quota_sync_at = slot.last_activity_at
+						self._learn_tier(slot, client)
+						if not slot.email:
+							self._schedule_learn_email(slot, client)
+						mode_note = "由 Cookie Keeper 托管" if not use_auto_refresh else (
+							f"自动轮换{'进行中' if self._refresh_alive(client) else '未启动'}"
 						)
-					except asyncio.TimeoutError as te:
-						raise TimeoutError(f"client.init 超过 {self.init_timeout:.0f}s 未完成") from te
-					if await self._session_dead(client):
-						# SDK 可能把带页面令牌的访客会话当作 init 成功。若它用了缓存，
-						# 用户状态检查可能刚清掉旧缓存；用新客户端再尝试配置一次。
-						if not retried_sdk_cache and getattr(client, "_cookie_source", "").startswith("Cache"):
-							retried_sdk_cache = True
-							attempts.insert(0, (source, psidts))
-							logger.info("账号 %s 的 SDK 缓存未登录，重新尝试配置一次", slot.entry.name)
-						raise AuthError("UNAUTHENTICATED: Gemini 拒绝登录态")
-					if self.install_shim is not None:
-						self.install_shim(client)
-					if self.validator is not None:
-						await self.validator(client, f"cookie-pool:{slot.entry.name}:{source}")
-					if await self._session_dead(client):
-						raise AuthError("UNAUTHENTICATED: Gemini 拒绝登录态")
-					self._apply_stall_budget(client)
-					slot.client = client
-					slot.auth_failed = False
-					slot.cooldown_until = 0.0
-					slot.last_error = ""
-					slot.last_activity_at = time.time()
-					self._learn_tier(slot, client)
-					if not slot.email:
-						self._schedule_learn_email(slot, client)
-					mode_note = "由 Cookie Keeper 托管" if not use_auto_refresh else (
-						f"自动轮换{'进行中' if self._refresh_alive(client) else '未启动'}"
-					)
-					logger.info(
-						"账号 %s 初始化成功（%s 1PSIDTS，%s）",
-						slot.entry.name,
-						source,
-						mode_note,
-					)
-					return client
-				except Exception as e:
-					last_error = e
-					logger.warning("账号 %s 用 %s 1PSIDTS 初始化失败：%s", slot.entry.name, source, e)
-					if client is not None:
-						await _safe_close(client)
+						logger.info(
+							"账号 %s 初始化成功（%s 1PSIDTS，%s）",
+							_slot_log_name(slot),
+							source,
+							mode_note,
+						)
+						return client
+					except Exception as e:
+						last_error = e
+						logger.warning("账号 %s 用 %s 1PSIDTS 初始化失败：%s", _slot_log_name(slot), source, e)
+						if client is not None:
+							await _safe_close(client)
 
 			error_type = CookiePoolUnauthenticated if isinstance(last_error, AuthError) else CookiePoolUnavailable
 			raise error_type(f"账号 {slot.entry.name} 初始化失败：{last_error}") from last_error
@@ -1526,7 +1757,13 @@ class CookiePool:
 			try:
 				await self._ensure_client(slot)
 			except Exception as e:
-				logger.warning("预热账号 %s 失败：%s", slot.entry.name, e)
+				logger.warning("预热账号 %s 失败：%s", _slot_log_name(slot), e)
+				if slot.available():
+					self.report_failure(
+						slot,
+						e,
+						permanent=isinstance(e, CookiePoolUnauthenticated) or looks_like_auth_failure(str(e)),
+					)
 
 	async def _session_dead(self, client: Any) -> bool:
 		"""判断会话是否真的失效。
@@ -1653,21 +1890,10 @@ class CookiePool:
 		_schedule_close(client)
 
 	def report_success(self, slot: ClientSlot, quota_bucket: Optional[str] = None) -> None:
-		"""这个账号这次成功了：清空失败计数和冷却。"""
+		"""这个账号这次成功了：清空失败计数和冷却，并通知额度追踪器。"""
 		slot.successes += 1
-		slot.failures = 0
-		slot.account_failures = 0
-		slot.auth_failed = False
-		slot.cooldown_until = 0.0
-		if quota_bucket:
-			slot.quota_cooldown_until.pop(quota_bucket, None)
-			slot.quota_cooldown_until.pop("all", None)
-		else:
-			slot.quota_cooldown_until.clear()
-		slot.last_error = ""
-		view = quota_view(slot.client)
-		if view:
-			slot.quota_cache = view
+		slot.mark_healthy(quota_bucket)
+		self.quota_tracker.on_success(slot)
 
 	def report_failure(
 		self,
@@ -1686,18 +1912,10 @@ class CookiePool:
 		if is_quota_exhausted_error(error):
 			bucket = quota_bucket or "all"
 			now = time.time()
-			until = extract_quota_reset_until(
-				slot.client,
-				bucket,
-				quota_cache=slot.quota_cache,
-				now=now,
-				default_cooldown=self.quota_cooldown_default,
-			)
-			slot.quota_cooldown_until[bucket] = until
-			slot.auth_failed = False
+			until = self.quota_tracker.on_quota_exhausted(slot, bucket, now=now)
 			logger.warning(
 				"账号 %s 额度已满（bucket=%s），冷却 %.0fs 后再试（%s）",
-				slot.entry.name,
+				_slot_log_name(slot),
 				bucket,
 				max(0.0, until - now),
 				slot.last_error,
@@ -1754,6 +1972,7 @@ class CookiePool:
 		recent_map = self._load_recent_sessions(recent_sessions)
 		rows: List[Dict[str, Any]] = []
 		for slot in self.slots:
+			state_enum, state_reason, next_retry_at = slot.state(now=now)
 			quota_until = slot.quota_cooldown_for(None, now)
 			cooling_until = max(slot.cooldown_until, quota_until)
 			s30 = self._recent_session_count(slot, recent_map)
@@ -1767,6 +1986,9 @@ class CookiePool:
 					"psid_masked": slot.cpa_prefix if slot.slot_kind == "cpa_antigravity" else mask_secret(slot.entry.psid),
 					"slot_kind": slot.slot_kind,
 					"cpa_prefix": slot.cpa_prefix,
+					"state": state_enum.value,
+					"state_reason": state_reason,
+					"next_retry_at": round(next_retry_at, 3) if next_retry_at > now else None,
 					"initialized": slot.client is not None or slot.slot_kind == "cpa_antigravity",
 					"auth_failed": slot.auth_failed,
 					"tier": slot.tier,
@@ -1793,6 +2015,7 @@ class CookiePool:
 
 	async def close(self) -> None:
 		"""关掉所有账号的客户端。"""
+		self.quota_tracker.cancel_all(self.slots)
 		for slot in self.slots:
 			client = slot.client
 			slot.client = None
