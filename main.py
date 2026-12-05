@@ -1372,7 +1372,7 @@ async def generate_with_cookie_pool(
 		)
 		tried.add(lease.psid)
 		try:
-			if getattr(lease.slot, "slot_kind", "gemini_web") == "cpa_antigravity" and cpa_model:
+			if getattr(getattr(lease, "slot", None), "slot_kind", "gemini_web") == "cpa_antigravity" and cpa_model:
 				data = await forward_chat_completion(
 					cpa_cfg,
 					lease.slot.cpa_prefix,
@@ -2357,7 +2357,7 @@ async def create_chat_completion(
 				quota_bucket=quota_bucket_for_spec(model_spec),
 				allow_cpa=bool(cpa_model),
 			)
-			if getattr(lease.slot, "slot_kind", "gemini_web") == "cpa_antigravity" and cpa_model:
+			if getattr(getattr(lease, "slot", None), "slot_kind", "gemini_web") == "cpa_antigravity" and cpa_model:
 				async def generate_cpa_stream():
 					stream_failed = False
 					try:

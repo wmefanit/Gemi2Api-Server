@@ -314,12 +314,13 @@ def cpa_model_for_spec(model_spec: Any, requested_model: str = "") -> Optional[s
 			return "gemini-4-hydrogen-xhigh"
 		if req.endswith("-low"):
 			return "gemini-4-hydrogen-low"
-		think = getattr(model_spec, "think", 0)
-		if think == 1 or req.endswith("-medium"):
+		if req.endswith("-high") or "-thinking-high" in req:
+			return "gemini-4-hydrogen-high"
+		if req.endswith("-medium") or "-thinking-medium" in req:
 			return "gemini-4-hydrogen-medium"
-		if think == 2:
-			return "gemini-4-hydrogen-xhigh"
-		return "gemini-4-hydrogen"
+		if req.endswith("-low") or "-thinking-low" in req:
+			return "gemini-4-hydrogen-low"
+		return "gemini-4-hydrogen-low"
 	if name in ("gemini-3.5-flash-lite", "gemini-2.5-flash"):
 		return name
 	return None

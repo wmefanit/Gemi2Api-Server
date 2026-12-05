@@ -54,8 +54,8 @@ def test_parse_quota_summary_pro_and_free():
 
 
 def test_cpa_model_for_spec():
-	assert cpa_antigravity.cpa_model_for_spec(resolve_builtin("gemini-4-hydrogen")) == "gemini-4-hydrogen"
-	assert cpa_antigravity.cpa_model_for_spec(resolve_builtin("gemini-4-hydrogen-thinking-medium")) == "gemini-4-hydrogen-medium"
+	assert cpa_antigravity.cpa_model_for_spec(resolve_builtin("gemini-4-hydrogen")) == "gemini-4-hydrogen-low"
+	assert cpa_antigravity.cpa_model_for_spec(resolve_builtin("gemini-4-hydrogen-thinking-medium"), "gemini-4-hydrogen-thinking-medium") == "gemini-4-hydrogen-medium"
 	assert cpa_antigravity.cpa_model_for_spec(resolve_builtin("gemini-4-hydrogen"), "gemini-4-hydrogen-sonar") == "gemini-4-hydrogen-sonar"
 	assert cpa_antigravity.cpa_model_for_spec(resolve_builtin("gemini-4-hydrogen-task")) is None
 	assert cpa_antigravity.cpa_model_for_spec(resolve_builtin("gemini-4-carbon")) is None
@@ -141,6 +141,6 @@ def test_generate_with_cookie_pool_routes_to_cpa(monkeypatch):
 			assert resp.raw == fake_resp
 			mock_fwd.assert_awaited_once()
 			assert mock_fwd.call_args.args[1] == "ag-u"
-			assert mock_fwd.call_args.args[2] == "gemini-4-hydrogen"
+			assert mock_fwd.call_args.args[2] == "gemini-4-hydrogen-low"
 
 	asyncio.run(_run())
