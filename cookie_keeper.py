@@ -144,6 +144,7 @@ class AccountRecord:
 	unchanged_streak: int = 0
 	last_alert_at: float = 0.0
 	cooldown_until: float = 0.0
+	bucket_cooldowns: Dict[str, float] = field(default_factory=dict)
 	last_rotated_at: float = 0.0
 	last_checked_at: float = 0.0
 	updated_at: float = field(default_factory=time.time)
@@ -154,6 +155,12 @@ class AccountRecord:
 		return self.label or mask_secret(self.psid)
 
 	def to_public_dict(self, include_secrets: bool = True) -> Dict[str, Any]:
+		now = time.time()
+		active_buckets = {
+			str(k): round(float(v), 3)
+			for k, v in (self.bucket_cooldowns or {}).items()
+			if k and isinstance(v, (int, float)) and float(v) > now
+		}
 		data: Dict[str, Any] = {
 			"label": self.name,
 			"email_masked": mask_email(self.email) if self.email else "",
@@ -172,6 +179,7 @@ class AccountRecord:
 			"last_alert_at": self.last_alert_at,
 			"cooldown_until": self.cooldown_until,
 			"cooldown_remaining": round(max(0.0, self.cooldown_until - time.time()), 1),
+			"bucket_cooldowns": active_buckets,
 			"last_rotated_at": self.last_rotated_at,
 			"last_checked_at": self.last_checked_at,
 			"updated_at": self.updated_at,
@@ -349,6 +357,17 @@ class CookieKeeperStore:
 					for k, v in (raw.get("extras") or {}).items()
 					if isinstance(k, str) and isinstance(v, str) and k and v
 				}
+				raw_buckets = raw.get("bucket_cooldowns") or {}
+				now_ts = time.time()
+				bucket_cooldowns = (
+					{
+						str(k): float(v)
+						for k, v in raw_buckets.items()
+						if isinstance(k, str) and k and isinstance(v, (int, float)) and float(v) > now_ts
+					}
+					if isinstance(raw_buckets, dict)
+					else {}
+				)
 				self._accounts[psid] = AccountRecord(
 					psid=psid,
 					psidts=psidts,
@@ -364,6 +383,7 @@ class CookieKeeperStore:
 					consecutive_429=int(raw.get("consecutive_429") or 0),
 					consecutive_errors=int(raw.get("consecutive_errors") or 0),
 					cooldown_until=float(raw.get("cooldown_until") or 0.0),
+					bucket_cooldowns=bucket_cooldowns,
 					last_rotated_at=float(raw.get("last_rotated_at") or 0.0),
 					last_checked_at=float(raw.get("last_checked_at") or 0.0),
 					updated_at=float(raw.get("updated_at") or time.time()),
@@ -399,7 +419,7 @@ class CookieKeeperStore:
 		with self._lock:
 			# 用 asdict 复制：手写字段列表漏掉过 tier，导致 /health 显示档位永远是 unknown
 			records = [
-				AccountRecord(**{**asdict(rec), "extras": dict(rec.extras)})
+				AccountRecord(**{**asdict(rec), "extras": dict(rec.extras), "bucket_cooldowns": dict(rec.bucket_cooldowns)})
 				for rec in self._accounts.values()
 				if (include_unhealthy or rec.status != "auth_failed") and (include_standby or not rec.standby)
 			]
@@ -410,7 +430,7 @@ class CookieKeeperStore:
 			rec = self._accounts.get(psid)
 			if rec is None:
 				return None
-			return AccountRecord(**{**asdict(rec), "extras": dict(rec.extras)})
+			return AccountRecord(**{**asdict(rec), "extras": dict(rec.extras), "bucket_cooldowns": dict(rec.bucket_cooldowns)})
 
 	def seed_entry(
 		self,
@@ -738,6 +758,42 @@ class CookieKeeperStore:
 			self._save_locked()
 			return AccountRecord(**{**asdict(rec), "extras": dict(rec.extras)})
 
+	def record_bucket_cooldown(
+		self,
+		psid: str,
+		bucket: str,
+		cooldown_until: float,
+		*,
+		reason: str = "",
+		now: Optional[float] = None,
+	) -> Optional[AccountRecord]:
+		"""记录网关上报的分桶 429 冷却截止时间，供多网关共享避让。"""
+		ts = time.time() if now is None else float(now)
+		clean_bucket = (bucket or "all").strip() or "all"
+		target_until = float(cooldown_until or 0.0)
+		with self._lock:
+			rec = self._accounts.get(psid)
+			if rec is None:
+				return None
+			cleaned = {
+				str(k): float(v)
+				for k, v in (rec.bucket_cooldowns or {}).items()
+				if k and float(v) > ts
+			}
+			changed = len(cleaned) != len(rec.bucket_cooldowns)
+			if target_until > ts:
+				prev = cleaned.get(clean_bucket, 0.0)
+				if target_until > prev:
+					cleaned[clean_bucket] = target_until
+					changed = True
+			rec.bucket_cooldowns = cleaned
+			if changed:
+				if reason and not rec.last_error:
+					rec.last_error = reason[:300]
+				rec.updated_at = ts
+				self._save_locked()
+			return AccountRecord(**{**asdict(rec), "extras": dict(rec.extras), "bucket_cooldowns": dict(rec.bucket_cooldowns)})
+
 	def delete(self, psid: str) -> bool:
 		with self._lock:
 			removed = self._accounts.pop(psid, None)
@@ -847,119 +903,122 @@ class CookieKeeperService:
 
 	async def rotate_account(self, psid: str, *, force: bool = False) -> Dict[str, Any]:
 		async with self._lock_for(psid):
-			rec = self.store.get(psid)
-			if rec is None:
-				raise KeyError(f"账号不存在：{mask_secret(psid)}")
+			return await self._rotate_account_locked(psid, force=force)
 
-			now = self._time_fn()
-			if not force:
-				if rec.status == "auth_failed":
-					return {"psid_masked": mask_secret(psid), "action": "skipped", "reason": "auth_failed", "account": rec}
-				if rec.cooldown_until > now:
-					return {"psid_masked": mask_secret(psid), "action": "skipped", "reason": "cooldown", "account": rec}
-				if rec.last_rotated_at > 0 and (now - rec.last_rotated_at) < self.min_rotate_interval:
-					return {"psid_masked": mask_secret(psid), "action": "skipped", "reason": "too_frequent", "account": rec}
+	async def _rotate_account_locked(self, psid: str, *, force: bool = False) -> Dict[str, Any]:
+		rec = self.store.get(psid)
+		if rec is None:
+			raise KeyError(f"账号不存在：{mask_secret(psid)}")
 
-			self._next_rotate_at[psid] = now + self._sample_interval()
-			res = await self.transport.post_rotate(rec.psid, rec.psidts)
-			if res.error is not None:
-				delay = self._error_backoff(rec.consecutive_errors)
-				updated = self.store.record_cooldown(
-					psid,
-					delay=delay,
-					reason=f"轮换网络异常（{res.error}）",
-					is_429=False,
-					now=now,
-				)
-				logger.warning("账号 %s 轮换网络异常，冷却 %.0fs：%s", rec.name, delay, res.error)
-				return {"psid_masked": mask_secret(psid), "action": "cooldown", "reason": str(res.error), "account": updated}
+		now = self._time_fn()
+		if not force:
+			if rec.status == "auth_failed":
+				return {"psid_masked": mask_secret(psid), "action": "skipped", "reason": "auth_failed", "account": rec}
+			if rec.cooldown_until > now:
+				return {"psid_masked": mask_secret(psid), "action": "skipped", "reason": "cooldown", "account": rec}
+			if rec.last_rotated_at > 0 and (now - rec.last_rotated_at) < self.min_rotate_interval:
+				return {"psid_masked": mask_secret(psid), "action": "skipped", "reason": "too_frequent", "account": rec}
 
-			if res.status_code == 200:
-				if res.new_psidts and res.new_psidts != rec.psidts:
-					updated = self.store.record_rotation_success(psid, res.new_psidts, now=now)
-					logger.info("账号 %s 1PSIDTS 轮换成功（version=%s）", rec.name, updated.version if updated else "?")
-					return {"psid_masked": mask_secret(psid), "action": "rotated", "changed": True, "account": updated}
-				# 200 但没下发新值：会话可能已经死了（上游对失效会话也照回 200）。
-				# 必须探活复核，不能当成"轮换正常"，否则面板一直显示正常、网关却全是 401。
-				probe = await self._confirm_auth_failed_probe(rec, res.new_psidts or rec.psidts)
-				if probe.email:
-					self.store.set_email(psid, probe.email)
-				if probe.authenticated:
-					note = "RotateCookies 返回 200，1PSIDTS 未变化（会话仍有效）"
-					if rec.unchanged_streak >= 1:
-						# 连续两次拿不到新值：会话还活着但已经续不动了，面板要直接提示重导
-						note = f"上游连续拒绝轮换（1PSIDTS 未变化 {rec.unchanged_streak + 1} 次），Cookie 已无法续期，请重新导出"
-					updated = self.store.record_rotation_unchanged(psid, note, now=now)
-					logger.info("账号 %s 轮换返回 200 但 1PSIDTS 未变化，/app 复核登录态有效", rec.name)
-					return {"psid_masked": mask_secret(psid), "action": "unchanged", "account": updated}
-				if probe.error is not None or probe.status_code >= 500 or probe.status_code == 429:
-					delay = self._error_backoff(rec.consecutive_errors)
-					reason = f"1PSIDTS 未变化且 /app 复核异常：{probe.error or probe.status_code}"
-					updated = self.store.record_cooldown(psid, delay=delay, reason=reason, is_429=(probe.status_code == 429), now=now)
-					logger.warning("账号 %s %s，暂不判死号，冷却 %.0fs", rec.name, reason, delay)
-					return {"psid_masked": mask_secret(psid), "action": "cooldown", "reason": reason, "account": updated}
-				has_osid = bool(rec.extras.get("OSID") or rec.extras.get("__Secure-OSID"))
-				osid_hint = "" if has_osid else "（缺少 OSID，请导出完整 Cookie）"
-				# 只有明确的登录跳转/401/403 才算死号。单纯"页面里没有 SNlM0e"不可靠：
-				# 实测同一份 Cookie 在网关侧生成请求是正常的，误判会把好号直接停用。
-				hard_failure = probe.redirected_login or probe.status_code in (401, 403)
-				if not hard_failure:
-					# /app 没拿到令牌不等于会话坏了：实测这类账号照样能正常对话。
-					# 只记一笔说明，不改状态、不进冷却——否则会把好号挡在轮询之外。
-					reason = f"1PSIDTS 未变化且 /app 复核未取到会话令牌（{probe.detail}），维持可用{osid_hint}"
-					updated = self.store.record_rotation_unchanged(psid, reason, now=now)
-					logger.warning("账号 %s %s", rec.name, reason)
-					return {"psid_masked": mask_secret(psid), "action": "unchanged", "reason": reason, "account": updated}
-				reason = f"1PSIDTS 未变化且 /app 确认未登录：{probe.detail}{osid_hint}"
-				updated = self.store.record_auth_failed(psid, reason, now=now)
-				self._recheck_failures[psid] = 0
-				await self._alert(f"账号 {rec.name} 已停用", reason)
-				logger.error("账号 %s 登录已失效：%s", rec.name, reason)
-				return {"psid_masked": mask_secret(psid), "action": "auth_failed", "reason": reason, "account": updated}
-
-			if res.status_code == 429:
-				delay = res.retry_after if res.retry_after is not None else self._rate_limit_backoff(rec.consecutive_429)
-				updated = self.store.record_cooldown(
-					psid,
-					delay=delay,
-					reason=f"RotateCookies 触发 429 限流，退避 {delay:.0f}s",
-					is_429=True,
-					now=now,
-				)
-				logger.warning("账号 %s 轮换触发 429，退避 %.0fs", rec.name, delay)
-				return {"psid_masked": mask_secret(psid), "action": "rate_limited", "delay": delay, "account": updated}
-
-			if res.status_code in (401, 403):
-				probe = await self._confirm_auth_failed_probe(rec, rec.psidts)
-				if probe.email:
-					self.store.set_email(psid, probe.email)
-				if probe.error is not None or (probe.status_code >= 500 or probe.status_code == 429):
-					delay = self._error_backoff(rec.consecutive_errors)
-					reason = f"RotateCookies 返回 {res.status_code}，/app 复核异常：{probe.error or probe.status_code}"
-					updated = self.store.record_cooldown(psid, delay=delay, reason=reason, is_429=(probe.status_code == 429), now=now)
-					logger.warning("账号 %s %s，暂不判死号，冷却 %.0fs", rec.name, reason, delay)
-					return {"psid_masked": mask_secret(psid), "action": "cooldown", "reason": reason, "account": updated}
-
-				if probe.authenticated:
-					delay = self.rotate_interval
-					reason = f"RotateCookies 返回 {res.status_code}，但 /app 登录态仍有效，保留现有 Cookie 并暂停轮换"
-					updated = self.store.record_cooldown(psid, delay=delay, reason=reason, is_429=False, now=now)
-					logger.warning("账号 %s %s", rec.name, reason)
-					return {"psid_masked": mask_secret(psid), "action": "rotate_rejected_session_alive", "account": updated}
-
-				has_osid = bool(rec.extras.get("OSID") or rec.extras.get("__Secure-OSID"))
-				osid_hint = "" if has_osid else "（缺少 OSID，请导出完整 Cookie）"
-				reason = f"RotateCookies {res.status_code} 且 /app 确认未登录：{probe.detail}{osid_hint}"
-				updated = self.store.record_auth_failed(psid, reason, now=now)
-				self._recheck_failures[psid] = 0
-				await self._alert(f"账号 {rec.name} 已停用", reason)
-				return {"psid_masked": mask_secret(psid), "action": "auth_failed", "reason": reason, "account": updated}
-
+		self._next_rotate_at[psid] = now + self._sample_interval()
+		res = await self.transport.post_rotate(rec.psid, rec.psidts)
+		if res.error is not None:
 			delay = self._error_backoff(rec.consecutive_errors)
-			reason = f"RotateCookies 返回 HTTP {res.status_code}"
-			updated = self.store.record_cooldown(psid, delay=delay, reason=reason, is_429=False, now=now)
-			logger.warning("账号 %s %s，冷却 %.0fs", rec.name, reason, delay)
-			return {"psid_masked": mask_secret(psid), "action": "cooldown", "reason": reason, "account": updated}
+			updated = self.store.record_cooldown(
+				psid,
+				delay=delay,
+				reason=f"轮换网络异常（{res.error}）",
+				is_429=False,
+				now=now,
+			)
+			logger.warning("账号 %s 轮换网络异常，冷却 %.0fs：%s", rec.name, delay, res.error)
+			return {"psid_masked": mask_secret(psid), "action": "cooldown", "reason": str(res.error), "account": updated}
+
+		if res.status_code == 200:
+			if res.new_psidts and res.new_psidts != rec.psidts:
+				updated = self.store.record_rotation_success(psid, res.new_psidts, now=now)
+				logger.info("账号 %s 1PSIDTS 轮换成功（version=%s）", rec.name, updated.version if updated else "?")
+				return {"psid_masked": mask_secret(psid), "action": "rotated", "changed": True, "account": updated}
+			# 200 但没下发新值：会话可能已经死了（上游对失效会话也照回 200）。
+			# 必须探活复核，不能当成"轮换正常"，否则面板一直显示正常、网关却全是 401。
+			probe = await self._confirm_auth_failed_probe(rec, res.new_psidts or rec.psidts)
+			if probe.email:
+				self.store.set_email(psid, probe.email)
+			if probe.authenticated:
+				note = "RotateCookies 返回 200，1PSIDTS 未变化（会话仍有效）"
+				if rec.unchanged_streak >= 1:
+					# 连续两次拿不到新值：会话还活着但已经续不动了，面板要直接提示重导
+					note = f"上游连续拒绝轮换（1PSIDTS 未变化 {rec.unchanged_streak + 1} 次），Cookie 已无法续期，请重新导出"
+				updated = self.store.record_rotation_unchanged(psid, note, now=now)
+				logger.info("账号 %s 轮换返回 200 但 1PSIDTS 未变化，/app 复核登录态有效", rec.name)
+				return {"psid_masked": mask_secret(psid), "action": "unchanged", "account": updated}
+			if probe.error is not None or probe.status_code >= 500 or probe.status_code == 429:
+				delay = self._error_backoff(rec.consecutive_errors)
+				reason = f"1PSIDTS 未变化且 /app 复核异常：{probe.error or probe.status_code}"
+				updated = self.store.record_cooldown(psid, delay=delay, reason=reason, is_429=(probe.status_code == 429), now=now)
+				logger.warning("账号 %s %s，暂不判死号，冷却 %.0fs", rec.name, reason, delay)
+				return {"psid_masked": mask_secret(psid), "action": "cooldown", "reason": reason, "account": updated}
+			has_osid = bool(rec.extras.get("OSID") or rec.extras.get("__Secure-OSID"))
+			osid_hint = "" if has_osid else "（缺少 OSID，请导出完整 Cookie）"
+			# 只有明确的登录跳转/401/403 才算死号。单纯"页面里没有 SNlM0e"不可靠：
+			# 实测同一份 Cookie 在网关侧生成请求是正常的，误判会把好号直接停用。
+			hard_failure = probe.redirected_login or probe.status_code in (401, 403)
+			if not hard_failure:
+				# /app 没拿到令牌不等于会话坏了：实测这类账号照样能正常对话。
+				# 只记一笔说明，不改状态、不进冷却——否则会把好号挡在轮询之外。
+				reason = f"1PSIDTS 未变化且 /app 复核未取到会话令牌（{probe.detail}），维持可用{osid_hint}"
+				updated = self.store.record_rotation_unchanged(psid, reason, now=now)
+				logger.warning("账号 %s %s", rec.name, reason)
+				return {"psid_masked": mask_secret(psid), "action": "unchanged", "reason": reason, "account": updated}
+			reason = f"1PSIDTS 未变化且 /app 确认未登录：{probe.detail}{osid_hint}"
+			updated = self.store.record_auth_failed(psid, reason, now=now)
+			self._recheck_failures[psid] = 0
+			await self._alert(f"账号 {rec.name} 已停用", reason)
+			logger.error("账号 %s 登录已失效：%s", rec.name, reason)
+			return {"psid_masked": mask_secret(psid), "action": "auth_failed", "reason": reason, "account": updated}
+
+		if res.status_code == 429:
+			delay = res.retry_after if res.retry_after is not None else self._rate_limit_backoff(rec.consecutive_429)
+			updated = self.store.record_cooldown(
+				psid,
+				delay=delay,
+				reason=f"RotateCookies 触发 429 限流，退避 {delay:.0f}s",
+				is_429=True,
+				now=now,
+			)
+			logger.warning("账号 %s 轮换触发 429，退避 %.0fs", rec.name, delay)
+			return {"psid_masked": mask_secret(psid), "action": "rate_limited", "delay": delay, "account": updated}
+
+		if res.status_code in (401, 403):
+			probe = await self._confirm_auth_failed_probe(rec, rec.psidts)
+			if probe.email:
+				self.store.set_email(psid, probe.email)
+			if probe.error is not None or (probe.status_code >= 500 or probe.status_code == 429):
+				delay = self._error_backoff(rec.consecutive_errors)
+				reason = f"RotateCookies 返回 {res.status_code}，/app 复核异常：{probe.error or probe.status_code}"
+				updated = self.store.record_cooldown(psid, delay=delay, reason=reason, is_429=(probe.status_code == 429), now=now)
+				logger.warning("账号 %s %s，暂不判死号，冷却 %.0fs", rec.name, reason, delay)
+				return {"psid_masked": mask_secret(psid), "action": "cooldown", "reason": reason, "account": updated}
+
+			if probe.authenticated:
+				delay = self.rotate_interval
+				reason = f"RotateCookies 返回 {res.status_code}，但 /app 登录态仍有效，保留现有 Cookie 并暂停轮换"
+				updated = self.store.record_cooldown(psid, delay=delay, reason=reason, is_429=False, now=now)
+				logger.warning("账号 %s %s", rec.name, reason)
+				return {"psid_masked": mask_secret(psid), "action": "rotate_rejected_session_alive", "account": updated}
+
+			has_osid = bool(rec.extras.get("OSID") or rec.extras.get("__Secure-OSID"))
+			osid_hint = "" if has_osid else "（缺少 OSID，请导出完整 Cookie）"
+			reason = f"RotateCookies {res.status_code} 且 /app 确认未登录：{probe.detail}{osid_hint}"
+			updated = self.store.record_auth_failed(psid, reason, now=now)
+			self._recheck_failures[psid] = 0
+			await self._alert(f"账号 {rec.name} 已停用", reason)
+			return {"psid_masked": mask_secret(psid), "action": "auth_failed", "reason": reason, "account": updated}
+
+		delay = self._error_backoff(rec.consecutive_errors)
+		reason = f"RotateCookies 返回 HTTP {res.status_code}"
+		updated = self.store.record_cooldown(psid, delay=delay, reason=reason, is_429=False, now=now)
+		logger.warning("账号 %s %s，冷却 %.0fs", rec.name, reason, delay)
+		return {"psid_masked": mask_secret(psid), "action": "cooldown", "reason": reason, "account": updated}
 
 	async def probe_account(self, psid: str) -> ProbeResult:
 		rec = self.store.get(psid)
@@ -1013,6 +1072,19 @@ class CookieKeeperService:
 			self._recheck_failures[psid] = self._recheck_failures.get(psid, 0) + 1
 			logger.info("账号 %s 复核未能确认状态（%s），保持现状", rec.name, probe.detail)
 			return {"psid_masked": mask_secret(psid), "action": "unknown", "reason": probe.detail}
+
+	async def report_auth_failed(self, psid: str, reason: str = "") -> Dict[str, Any]:
+		"""网关发现账号疑似失效时即时报修：节流后立即强刷/探活，避免多网关干等下轮巡检。"""
+		async with self._lock_for(psid):
+			rec = self.store.get(psid)
+			if rec is None:
+				raise KeyError(f"账号不存在：{mask_secret(psid)}")
+			now = self._time_fn()
+			if rec.status == "auth_failed":
+				return {"psid_masked": mask_secret(psid), "action": "auth_failed", "reason": rec.last_error, "account": rec}
+			if rec.last_rotated_at > 0 and (now - rec.last_rotated_at) < 15.0:
+				return {"psid_masked": mask_secret(psid), "action": "recent_rotation", "account": rec}
+			return await self._rotate_account_locked(psid, force=True)
 
 	async def _alert(self, title: str, text: str) -> None:
 		"""账号状态变化告警一次：写日志 + 落文件 + 可选 webhook。"""
@@ -1089,6 +1161,16 @@ class CookieEmailRequest(BaseModel):
 
 class CookieLabelRequest(BaseModel):
 	label: str = ""
+
+
+class CookieCooldownRequest(BaseModel):
+	bucket: str = "all"
+	cooldown_until: float = 0.0
+	reason: str = ""
+
+
+class CookieAuthFailedRequest(BaseModel):
+	reason: str = ""
 
 
 class CookieUpsertItem(BaseModel):
@@ -1414,6 +1496,24 @@ refreshAll(); setInterval(refreshAll, 15000);
 		if rec is None:
 			raise HTTPException(status_code=404, detail="account not found")
 		return rec.to_public_dict(include_secrets=False)
+
+	@app.post("/v1/cookies/{psid}/cooldown", dependencies=[Depends(_verify_token)])
+	async def report_cookie_cooldown(psid: str, body: CookieCooldownRequest):
+		rec = service.store.record_bucket_cooldown(psid, body.bucket, body.cooldown_until, reason=body.reason)
+		if rec is None:
+			raise HTTPException(status_code=404, detail="account not found")
+		return rec.to_public_dict(include_secrets=False)
+
+	@app.post("/v1/cookies/{psid}/report_auth_failed", dependencies=[Depends(_verify_token)])
+	async def report_cookie_auth_failed(psid: str, body: CookieAuthFailedRequest):
+		try:
+			result = await service.report_auth_failed(psid, reason=body.reason)
+		except KeyError as exc:
+			raise HTTPException(status_code=404, detail=str(exc)) from exc
+		account = result.pop("account", None)
+		if account is not None:
+			result["account"] = account.to_public_dict(include_secrets=True)
+		return result
 
 	@app.post("/v1/cookies", dependencies=[Depends(_verify_token)])
 	async def upsert_cookies(body: CookieUpsertRequest):

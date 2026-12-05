@@ -795,6 +795,7 @@ class QuotaTracker:
 		self.sync_interval = max(10.0, float(sync_interval))
 		self.default_cooldown = max(60.0, float(default_cooldown))
 		self._on_tier_learned = on_tier_learned
+		self._on_cooldown_updated = None
 
 	def on_initialized(self, slot: "ClientSlot", client: Any) -> None:
 		slot.last_quota_sync_at = time.time()
@@ -820,6 +821,8 @@ class QuotaTracker:
 		)
 		slot.quota_cooldown_until[bucket] = until
 		slot.auth_failed = False
+		if self._on_cooldown_updated is not None:
+			self._on_cooldown_updated(slot, bucket, until)
 		self.schedule_refresh(slot, bucket=bucket, update_cooldown=True)
 		return until
 
@@ -884,6 +887,8 @@ class QuotaTracker:
 				)
 				if reset_until > now:
 					slot.quota_cooldown_until[bucket] = reset_until
+					if self._on_cooldown_updated is not None:
+						self._on_cooldown_updated(slot, bucket, reset_until)
 					logger.info(
 						"账号 %s 刷新额度后校正冷却（bucket=%s）：%.0fs 后重试（%s）",
 						_slot_log_name(slot),
@@ -1134,6 +1139,7 @@ class CookiePool:
 			default_cooldown=self.quota_cooldown_default,
 			on_tier_learned=self._learn_tier,
 		)
+		self.quota_tracker._on_cooldown_updated = self._push_bucket_cooldown
 		self.scheduling_strategy = normalize_scheduling_strategy(scheduling_strategy)
 		self.recent_sessions_provider = recent_sessions_provider
 
@@ -1233,6 +1239,11 @@ class CookiePool:
 					_schedule_close(stale)
 			elif acc.status == "active" and (slot.auth_failed or cred_changed):
 				slot.mark_healthy()
+			now_ts = time.time()
+			for bucket, until in (getattr(acc, "bucket_cooldowns", None) or {}).items():
+				if until > now_ts and until > slot.quota_cooldown_until.get(bucket, 0.0):
+					slot.quota_cooldown_until[bucket] = until
+					updated += 1
 		return updated
 
 	def sync_cpa_accounts(self, accounts: List[Any]) -> int:
@@ -1949,6 +1960,8 @@ class CookiePool:
 			slot.client = None
 			dropped = "，已丢弃会话待重建"
 			_schedule_close(client)
+		if slot.auth_failed and self.keeper_client is not None and getattr(slot, "slot_kind", "gemini_web") == "gemini_web":
+			self._schedule_keeper_auth_report(slot, slot.last_error)
 
 		logger.warning(
 			"账号 %s 失败第 %s 次，%s%s（%s）",
@@ -1965,6 +1978,49 @@ class CookiePool:
 			if slot.client is not None and not _is_unauthenticated(slot.client):
 				return slot.client
 		return None
+
+	def _push_bucket_cooldown(self, slot: ClientSlot, bucket: str, until: float) -> None:
+		if self.keeper_client is None or getattr(slot, "slot_kind", "gemini_web") != "gemini_web":
+			return
+		reporter = getattr(self.keeper_client, "report_cooldown", None)
+		if reporter is None:
+			return
+		try:
+			loop = asyncio.get_running_loop()
+		except RuntimeError:
+			return
+		loop.create_task(reporter(slot.entry.psid, bucket, until, reason=slot.last_error))
+
+	def _schedule_keeper_auth_report(self, slot: ClientSlot, reason: str) -> None:
+		if self.keeper_client is None:
+			return
+		reporter = getattr(self.keeper_client, "report_auth_failed", None)
+		if reporter is None:
+			return
+		try:
+			loop = asyncio.get_running_loop()
+		except RuntimeError:
+			return
+
+		async def _notify():
+			try:
+				updated_acc = await reporter(slot.entry.psid, reason=reason)
+			except Exception:
+				return
+			if updated_acc is None:
+				return
+			slot.keeper_version = updated_acc.version
+			slot.keeper_status = updated_acc.status
+			if updated_acc.status == "active" and updated_acc.psidts and updated_acc.psidts != slot.entry.psidts:
+				slot.entry = CookieEntry(updated_acc.psid, updated_acc.psidts, updated_acc.label or slot.entry.label)
+				slot.extras = dict(updated_acc.extras or {})
+				slot.mark_healthy()
+			elif updated_acc.status == "auth_failed":
+				slot.auth_failed = True
+				if updated_acc.last_error:
+					slot.last_error = updated_acc.last_error
+
+		loop.create_task(_notify())
 
 	def snapshot(self, recent_sessions: Optional[Dict[str, int]] = None) -> List[Dict[str, Any]]:
 		"""给管理面板用的账号状态快照。"""

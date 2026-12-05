@@ -33,6 +33,7 @@ class KeeperAccount:
 	updated_at: float = 0.0
 	last_error: str = ""
 	cooldown_remaining: float = 0.0
+	bucket_cooldowns: Dict[str, float] = field(default_factory=dict)
 
 	@classmethod
 	def from_dict(cls, raw: Dict[str, Any]) -> Optional["KeeperAccount"]:
@@ -45,6 +46,16 @@ class KeeperAccount:
 			for k, v in (raw.get("extras") or {}).items()
 			if isinstance(k, str) and isinstance(v, str) and k and v
 		}
+		raw_buckets = raw.get("bucket_cooldowns") or {}
+		bucket_cooldowns = (
+			{
+				str(k): float(v)
+				for k, v in raw_buckets.items()
+				if isinstance(k, str) and k and isinstance(v, (int, float))
+			}
+			if isinstance(raw_buckets, dict)
+			else {}
+		)
 		return cls(
 			psid=psid,
 			psidts=psidts,
@@ -60,6 +71,7 @@ class KeeperAccount:
 			updated_at=float(raw.get("updated_at") or 0.0),
 			last_error=str(raw.get("last_error") or ""),
 			cooldown_remaining=float(raw.get("cooldown_remaining") or 0.0),
+			bucket_cooldowns=bucket_cooldowns,
 		)
 
 
@@ -301,3 +313,45 @@ class CookieKeeperClient:
 		except Exception as exc:
 			self.last_error = str(exc)[:300]
 			return False
+
+	async def report_cooldown(self, psid: str, bucket: str, cooldown_until: float, reason: str = "") -> bool:
+		"""把网关侧打到的 429 分桶冷却上报给 Cookie Keeper 共享。"""
+		if not psid or float(cooldown_until or 0.0) <= 0:
+			return False
+		try:
+			async with self._make_http_client() as client:
+				resp = await client.post(
+					f"{self.base_url}/v1/cookies/{quote(psid, safe='')}/cooldown",
+					headers=self._headers(),
+					json={
+						"bucket": (bucket or "all").strip() or "all",
+						"cooldown_until": float(cooldown_until),
+						"reason": (reason or "")[:300],
+					},
+				)
+				resp.raise_for_status()
+			self.reachable = True
+			return True
+		except Exception as exc:
+			self.last_error = str(exc)[:300]
+			return False
+
+	async def report_auth_failed(self, psid: str, reason: str = "") -> Optional[KeeperAccount]:
+		"""通知 Cookie Keeper 账号疑似失效并触发即时轮换/探活，返回最新账号快照。"""
+		if not psid:
+			return None
+		try:
+			async with self._make_http_client() as client:
+				resp = await client.post(
+					f"{self.base_url}/v1/cookies/{quote(psid, safe='')}/report_auth_failed",
+					headers=self._headers(),
+					json={"reason": (reason or "")[:300]},
+				)
+				resp.raise_for_status()
+				data = resp.json()
+			self.reachable = True
+			raw_acc = data.get("account") if isinstance(data, dict) else None
+			return KeeperAccount.from_dict(raw_acc) if isinstance(raw_acc, dict) else None
+		except Exception as exc:
+			self.last_error = str(exc)[:300]
+			return None

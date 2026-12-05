@@ -549,3 +549,108 @@ def test_pool_sync_respects_standby_removal_and_restore():
 		assert pool.slots[0].keeper_excluded is False
 
 	asyncio.run(run())
+
+
+def test_keeper_bucket_cooldown_and_report_auth_failed(tmp_path, monkeypatch):
+	from fastapi.testclient import TestClient
+	from cookie_keeper import CookieKeeperService, CookieKeeperStore, ProbeResult, RotateHttpResult, create_app
+
+	monkeypatch.setenv("COOKIE_SERVICE_TOKEN", "secret-tok")
+	state_file = tmp_path / "keeper_state.json"
+	store = CookieKeeperStore(str(state_file))
+	store.seed_entry(CookieEntry("psid-1", "ts-1", "acc1"))
+
+	class _FakeTransport:
+		def __init__(self):
+			self.rotates = 0
+
+		async def post_rotate(self, psid, psidts):
+			self.rotates += 1
+			return RotateHttpResult(status_code=200, new_psidts=f"ts-rot-{self.rotates}")
+
+		async def probe_app(self, psid, psidts, extras):
+			return ProbeResult(authenticated=True, status_code=200)
+
+		async def close(self):
+			return None
+
+	transport = _FakeTransport()
+	service = CookieKeeperService(store, transport=transport, min_rotate_interval=60.0)
+	app = create_app(service=service, enable_background=False)
+	client = TestClient(app)
+	headers = {"Authorization": "Bearer secret-tok"}
+
+	future_ts = time.time() + 600.0
+	resp = client.post(
+		"/v1/cookies/psid-1/cooldown",
+		headers=headers,
+		json={"bucket": "pro", "cooldown_until": future_ts, "reason": "429"},
+	)
+	assert resp.status_code == 200
+	assert resp.json()["bucket_cooldowns"]["pro"] >= future_ts - 1.0
+
+	# 持久化重载后仍在
+	reloaded = CookieKeeperStore(str(state_file))
+	assert reloaded.get("psid-1").bucket_cooldowns["pro"] >= future_ts - 1.0
+
+	# 立即报修会强刷一次，短时间内重复报修会被节流
+	r1 = client.post("/v1/cookies/psid-1/report_auth_failed", headers=headers, json={"reason": "401"})
+	assert r1.status_code == 200
+	assert r1.json()["action"] == "rotated"
+	assert r1.json()["account"]["psidts"] == "ts-rot-1"
+
+	r2 = client.post("/v1/cookies/psid-1/report_auth_failed", headers=headers, json={"reason": "401"})
+	assert r2.status_code == 200
+	assert r2.json()["action"] == "recent_rotation"
+	assert transport.rotates == 1
+
+
+def test_pool_syncs_and_reports_cooldown_and_auth_failed_with_keeper():
+	calls = []
+	future_ts = time.time() + 300.0
+	accounts = [
+		{
+			"psid": "psid-1",
+			"psidts": "ts-1",
+			"label": "a1",
+			"status": "active",
+			"version": 1,
+			"bucket_cooldowns": {"pro": future_ts},
+		},
+		{"psid": "psid-2", "psidts": "ts-2", "label": "a2", "status": "active", "version": 1},
+	]
+
+	def handler(method, url, kwargs):
+		calls.append((method, url, kwargs.get("json")))
+		if method == "GET" and url.endswith("/v1/cookies"):
+			return _MockResponse(200, {"accounts": list(accounts)})
+		if url.endswith("/cooldown"):
+			return _MockResponse(200, {"bucket_cooldowns": {"flash": future_ts}})
+		if url.endswith("/report_auth_failed"):
+			return _MockResponse(200, {
+				"action": "rotated",
+				"account": {"psid": "psid-2", "psidts": "ts-2-fresh", "label": "a2", "status": "active", "version": 2},
+			})
+		return _MockResponse(404, {})
+
+	keeper = CookieKeeperClient("http://127.0.0.1:18089", http_client_factory=lambda: _FakeAsyncHttp(handler))
+	pool = CookiePool(
+		[CookieEntry("psid-1", "ts-1", "a1"), CookieEntry("psid-2", "ts-2", "a2")],
+		keeper_client=keeper,
+		cooldown_wait=0.0,
+	)
+
+	async def run():
+		await pool.sync_from_keeper()
+		assert pool.slots[0].quota_cooldown_until["pro"] >= future_ts - 1.0
+
+		# 上报 429 与 auth_failed 时应异步推给 keeper
+		pool.report_failure(pool.slots[1], cookie_pool.UsageLimitExceededError("429"), quota_bucket="flash")
+		pool.report_failure(pool.slots[1], cookie_pool.AuthError("401"))
+		await asyncio.sleep(0.05)
+		assert any(u.endswith("/psid-2/cooldown") for _, u, _ in calls)
+		assert any(u.endswith("/psid-2/report_auth_failed") for _, u, _ in calls)
+		assert pool.slots[1].entry.psidts == "ts-2-fresh"
+		assert pool.slots[1].auth_failed is False
+
+	asyncio.run(run())
