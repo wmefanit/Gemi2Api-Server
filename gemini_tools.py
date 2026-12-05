@@ -481,6 +481,54 @@ def _strip_json_comments(text: str) -> str:
 _NEXT_JSON_KEY_RE = re.compile(r'"(?:\\.|[^"\\])*"\s*:')
 
 
+def _balance_json_brackets(text: str) -> str:
+	"""补齐漏写或被截断的闭合括号。
+
+	长参数（写整份源码时动辄十几 KB）模型常在收尾处漏掉最外层 ``}``，甚至被
+	max_tokens 切在字符串中间。``json.loads`` 对此只报
+	``Expecting ',' delimiter`` 这种指向末字符的误导性错误，ast 则报
+	``'{' was never closed``——两者都不告诉我们「只差一个括号」。
+
+	这里按扫描到的括号栈补全，并对截断点做最小收尾（补引号、冒号后补 null）。
+	完整合法的 JSON 扫描完栈是空的，原样返回，不会改动内容。
+	"""
+	stack: List[str] = []
+	in_string = False
+	i = 0
+	n = len(text)
+	while i < n:
+		ch = text[i]
+		if in_string:
+			if ch == "\\" and i + 1 < n:
+				i += 2
+				continue
+			if ch == '"':
+				in_string = False
+			i += 1
+			continue
+		if ch == '"':
+			in_string = True
+		elif ch in "{[":
+			stack.append(ch)
+		elif ch in "}]" and stack:
+			stack.pop()
+		i += 1
+	if not stack and not in_string:
+		return text
+
+	out = text
+	if in_string:
+		# 被切断在字符串中间：尾部的半个转义序列要丢掉，否则补引号后会变成合法转义
+		if out.endswith("\\") and not out.endswith("\\\\"):
+			out = out[:-1]
+		out += '"'
+	if re.search(r':\s*$', out):
+		out += " null"
+	while stack:
+		out += "}" if stack.pop() == "{" else "]"
+	return _strip_trailing_commas(out)
+
+
 def _repair_unescaped_quotes(text: str) -> str:
 	"""兜底修复：字符串内部未转义的双引号（结合括号栈与后继语法判断是否为真闭合）。"""
 	out: List[str] = []
@@ -613,6 +661,22 @@ def _decode_tool_objects(raw_body: str) -> Tuple[Optional[List[Dict[str, Any]]],
 			errors.append(f"{label}: {err}")
 		elif objs:
 			errors.append(f"{label}: missing tool name")
+
+	# 括号补全：模型漏写最外层 `}` 或被截断时，前面几条都只会报「期望逗号」
+	balanced = _balance_json_brackets(
+		_strip_trailing_commas(_escape_invalid_json_backslashes(_strip_json_comments(body)))
+	)
+	if balanced != body:
+		for label, candidate in (
+			("bracket_balanced", balanced),
+			("bracket_balanced_quotes", _repair_unescaped_quotes(balanced)),
+		):
+			objs, err = _decode_json_stream(candidate)
+			named = [obj for obj in objs if tool_call_name(obj)]
+			if named:
+				return named, ""
+			if err:
+				errors.append(f"{label}: {err}")
 
 	# Python 字典字面量兜底（单引号 / True / False / None / 尾逗号）
 	try:
