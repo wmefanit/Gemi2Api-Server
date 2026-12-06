@@ -745,10 +745,10 @@ def test_5h_reserve_protection_switches_account_and_zeroes_priority():
 		st1, reason1, _ = pool.slots[1].state()
 		assert st1 == SlotState.QUOTA_EXHAUSTED and reason1 == "quota_reserve"
 
-		# 4) 临近保护线（剩 8% <= 10%）时，刷新间隔自动缩短到 30s
-		c2.usage_info["current_5h"]["usage_percentage"] = 92.0
+		# 4) 临近保护线（剩 5% <= 15%）时，刷新间隔自动缩短到 60s
+		c2.usage_info["current_5h"]["usage_percentage"] = 95.0
 		pool.slots[1].quota_cache = cookie_pool.quota_view(c2)
-		assert pool.quota_tracker.effective_sync_interval(pool.slots[1]) == 30.0
+		assert pool.quota_tracker.effective_sync_interval(pool.slots[1]) == 60.0
 
 		# 5) 热更新阈值：调低到 1% 时仅解除因阈值保护的冷却，真 429 冷却保留
 		pool.set_reserve_5h_pct(1.0)
@@ -813,3 +813,118 @@ def test_admin_api_updates_pool_5h_reserve_pct(monkeypatch, tmp_path):
 	# 非法范围拒绝
 	bad = client.post("/admin/api/config", json={"pool_5h_reserve_pct": 80}, headers=headers)
 	assert bad.status_code == 400
+
+
+def test_app_html_bootstrap_reuse_and_quota_rpc_dedup():
+	import asyncio
+	import pa_task_client
+	import main
+
+	html = (
+		'"d2zJAe":"AIzaAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"'
+		'"PI9WOb":"tok-xyz""cfb2h":"boq_1""TuX5cc":"zh-CN""oPEP7c":"u@example.com"'
+	)
+
+	class _Session:
+		def __init__(self):
+			self.cookies = {"__Secure-1PSID": "psid-reuse-test"}
+			self.get_calls = 0
+		async def get(self, url):
+			self.get_calls += 1
+			raise AssertionError("should not fetch /app again")
+
+	sess = _Session()
+	boot = pa_task_client.seed_page_bootstrap(sess, html)
+	assert boot is not None and boot["email"] == "u@example.com"
+
+	async def run():
+		api_key, srv_tok = await pa_task_client.page_credentials(sess)
+		assert api_key.startswith("AIza") and srv_tok == "tok-xyz"
+		assert sess.get_calls == 0
+
+		calls = []
+		class _QuotaClient:
+			client = sess
+			usage_info = None
+			async def _fetch_usage_info(self):
+				calls.append("usage_info")
+				self.usage_info = {"tier": {"label": "PRO"}, "current_5h": {"remaining_credits": 100, "usage_percentage": 10}}
+			async def _fetch_quota(self):
+				calls.append("quota")
+
+		view = await main._fetch_quota_from_client(_QuotaClient())
+		assert calls == ["usage_info"]
+		assert view["email"] == "u@example.com"
+		assert sess.get_calls == 0
+
+	asyncio.run(run())
+
+
+def test_init_bootstrap_hook_and_cold_quota_client_reuse(monkeypatch):
+	import asyncio
+	from types import SimpleNamespace
+	import sys
+	import gemini_webapi.client
+	gat_mod = sys.modules["gemini_webapi.utils.get_access_token"]
+	import main
+	import pa_task_client
+
+	pa_task_client._INIT_HOOK_INSTALLED = False
+
+	class _FakeSess:
+		def __init__(self):
+			self.cookies = {"__Secure-1PSID": "psid-hook-test"}
+		async def get(self, url):
+			raise AssertionError("should not re-fetch /app")
+
+	html = (
+		'"d2zJAe":"AIzaBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"'
+		'"PI9WOb":"tok-hook""cfb2h":"boq_2""TuX5cc":"zh-CN""oPEP7c":"hook@example.com"'
+	)
+	fake_sess = _FakeSess()
+
+	def _fake_extract(resp, *a, **kw):
+		return ("snl", "boq_2", "sid", "zh-CN", "push")
+
+	async def _fake_gat(*a, **kw):
+		payload = gat_mod._extract_payload(SimpleNamespace(text=html))
+		return SimpleNamespace(access_token=payload[0], client=fake_sess)
+
+	monkeypatch.setattr(gat_mod, "_extract_payload", _fake_extract)
+	monkeypatch.setattr(gat_mod, "get_access_token", _fake_gat)
+	assert pa_task_client.install_gemini_init_bootstrap_hook() is True
+
+	async def run_hook():
+		init_res = await gat_mod.get_access_token({})
+		assert init_res.client is fake_sess
+		api_key, srv_tok = await pa_task_client.page_credentials(fake_sess)
+		assert api_key.startswith("AIza") and srv_tok == "tok-hook"
+
+	asyncio.run(run_hook())
+
+	# 冷号刷额度后保留健康 client 到 slot，不 close()
+	created = []
+	class _ColdClient:
+		def __init__(self, psid, psidts, proxy=None):
+			self.cookies = {}
+			self.client = fake_sess
+			self.closed = False
+			self.timeout = 30.0
+			self.watchdog_timeout = 120.0
+			self.usage_info = {"tier": {"label": "PRO"}, "current_5h": {"remaining_credits": 200, "usage_percentage": 20}}
+			created.append(self)
+		async def init(self, **kw):
+			return None
+		async def _fetch_usage_info(self):
+			return None
+		async def close(self):
+			self.closed = True
+
+	monkeypatch.setattr(main, "GeminiClient", _ColdClient)
+	monkeypatch.setattr(main, "drop_sdk_cookie_cache", lambda psid: None)
+	pool = CookiePool([CookieEntry("psid-hook-test", "ts-1", "acc_hook")])
+	updated = asyncio.run(main.fetch_all_slot_quotas(pool))
+	assert updated == 1
+	assert len(created) == 1
+	assert created[0].closed is False
+	assert pool.slots[0].client is created[0]

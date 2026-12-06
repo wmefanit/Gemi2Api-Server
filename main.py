@@ -752,6 +752,7 @@ class ChatCompletionRequest(BaseModel):
 	# OpenAI tools / function calling（提示词模拟，见 gemini_tools.py）
 	tools: Optional[List[Dict[str, Any]]] = None
 	tool_choice: Optional[Union[str, Dict[str, Any]]] = None
+	parallel_tool_calls: Optional[bool] = None
 	# 思考档走 OpenAI 规范字段 reasoning_effort（low / medium / high），
 	# 另外兼容几个常见写法，免得客户端要改代码。
 	reasoning_effort: Optional[str] = None
@@ -1376,24 +1377,40 @@ async def generate_with_cookie_pool(pool: CookiePool, conversation: str, gen_kwa
 	raise RuntimeError("cookie pool exhausted without response")
 
 
+import contextvars
+_QUOTA_EXISTING_EMAIL: contextvars.ContextVar[str] = contextvars.ContextVar("_QUOTA_EXISTING_EMAIL", default="")
+_QUOTA_REUSE_SLOT: contextvars.ContextVar[Any] = contextvars.ContextVar("_QUOTA_REUSE_SLOT", default=None)
 LAST_QUOTA: Optional[Dict[str, Any]] = None
 
 
 async def fetch_account_email(client) -> str:
-	"""从 Gemini 网页引导页里抠出登录账号邮箱（拿不到就返回空串）。"""
+	"""从 Gemini 网页引导页里抠出登录账号邮箱（优先复用 Task 首页缓存，拿不到再抓并顺手回种缓存）。"""
+	session = getattr(client, "client", None)
 	try:
-		response = await client.client.get("https://gemini.google.com/app")
+		import pa_task_client
+		cached = pa_task_client.get_cached_bootstrap(session)
+		if cached and cached.get("email"):
+			return str(cached["email"]).strip()
+	except Exception:
+		pass
+	try:
+		response = await session.get("https://gemini.google.com/app")
 		text = (getattr(response, "text", "") or "")
 	except Exception:
 		return ""
-
+	try:
+		import pa_task_client
+		pa_task_client.seed_page_bootstrap(session, text)
+	except Exception:
+		pass
 	return extract_email_from_html(text)
 
 
 async def _fetch_quota_from_client(client: Any, *, existing_email: str = "") -> Optional[Dict[str, Any]]:
 	from cookie_pool import mask_email, quota_view
 
-	for method_name in ("_fetch_quota", "_fetch_usage_info"):
+	view: Dict[str, Any] = {}
+	for method_name in ("_fetch_usage_info", "_fetch_quota"):
 		method = getattr(client, method_name, None)
 		if method is None:
 			continue
@@ -1401,7 +1418,11 @@ async def _fetch_quota_from_client(client: Any, *, existing_email: str = "") -> 
 			await asyncio.wait_for(method(), timeout=15.0)
 		except Exception:
 			pass
-	view = quota_view(client) or {}
+		view = quota_view(client) or {}
+		if view.get("windows") or view.get("buckets"):
+			break
+	if not view:
+		view = quota_view(client) or {}
 	if not existing_email:
 		try:
 			email = await asyncio.wait_for(fetch_account_email(client), timeout=10.0)
@@ -1424,6 +1445,10 @@ async def _fetch_quota_for_credentials(
 	from cookie_pool import load_extra_cookies
 
 	drop_sdk_cookie_cache(psid)
+	reuse_target = _QUOTA_REUSE_SLOT.get()
+	reuse_pool = reuse_target[0] if reuse_target else None
+	reuse_slot = reuse_target[1] if reuse_target else None
+	keep_client = False
 	client = GeminiClient(psid, psidts, proxy=GEMINI_PROXY)
 	try:
 		extras = load_extra_cookies()
@@ -1431,19 +1456,42 @@ async def _fetch_quota_for_credentials(
 			extras.update(slot_extras)
 		if extras:
 			client.cookies = extras
+		use_auto_refresh = bool(reuse_pool is not None and getattr(reuse_pool, "keeper_client", None) is None)
+		req_timeout = (
+			max(float(getattr(reuse_pool, "init_timeout", 45.0)), float(getattr(reuse_pool, "stall_timeout", 45.0)) * 3.0, 180.0)
+			if reuse_pool is not None else 30.0
+		)
 		await asyncio.wait_for(
-			client.init(timeout=30, auto_close=False, auto_refresh=False),
+			client.init(timeout=req_timeout, auto_close=False, auto_refresh=use_auto_refresh),
 			timeout=COOKIE_INIT_TIMEOUT,
 		)
-		return await _fetch_quota_from_client(client)
+		view = await _fetch_quota_from_client(client, existing_email=_QUOTA_EXISTING_EMAIL.get())
+		if (
+			reuse_pool is not None
+			and reuse_slot is not None
+			and reuse_slot.client is None
+			and reuse_slot.available()
+			and getattr(getattr(client, "account_status", None), "name", None) != "UNAUTHENTICATED"
+		):
+			if getattr(reuse_pool, "install_shim", None) is not None:
+				reuse_pool.install_shim(client)
+			if hasattr(reuse_pool, "_apply_stall_budget"):
+				reuse_pool._apply_stall_budget(client)
+			reuse_slot.client = client
+			reuse_slot.auth_failed = False
+			reuse_slot.last_activity_at = time.time()
+			reuse_slot.last_quota_sync_at = reuse_slot.last_activity_at
+			keep_client = True
+		return view
 	except Exception as e:
 		logger.warning("拉取账号额度失败：%s", e)
 		return None
 	finally:
-		try:
-			await client.close()
-		except Exception:
-			pass
+		if not keep_client:
+			try:
+				await client.close()
+			except Exception:
+				pass
 
 
 async def fetch_all_slot_quotas(pool: Optional[CookiePool]) -> int:
@@ -1479,11 +1527,17 @@ async def fetch_all_slot_quotas(pool: Optional[CookiePool]) -> int:
 					view["email_masked"] = mask_email(email)
 			return view
 		async with gate.acquire():
-			return await _fetch_quota_for_credentials(
-				slot.entry.psid,
-				slot.entry.psidts,
-				dict(slot.extras or {}),
-			)
+			token = _QUOTA_EXISTING_EMAIL.set(slot.email or "")
+			reuse_token = _QUOTA_REUSE_SLOT.set((pool, slot) if slot.available() else None)
+			try:
+				return await _fetch_quota_for_credentials(
+					slot.entry.psid,
+					slot.entry.psidts,
+					dict(slot.extras or {}),
+				)
+			finally:
+				_QUOTA_REUSE_SLOT.reset(reuse_token)
+				_QUOTA_EXISTING_EMAIL.reset(token)
 
 	views = await asyncio.gather(*[_fetch_slot(s) for s in active_slots], return_exceptions=True)
 	now = time.time()
@@ -2046,6 +2100,15 @@ def catchup_sessions_snapshot(limit: int = 60) -> List[Dict[str, Any]]:
 
 
 async def create_catchup_completion(request, spec, api_key, completion_id, created_time, base_url):
+	from gemini_tools import _PARALLEL_TOOL_CALLS_CTX
+	_ptc_tok = _PARALLEL_TOOL_CALLS_CTX.set(getattr(request, "parallel_tool_calls", None))
+	try:
+		return await _create_catchup_completion_inner(request, spec, api_key, completion_id, created_time, base_url)
+	finally:
+		_PARALLEL_TOOL_CALLS_CTX.reset(_ptc_tok)
+
+
+async def _create_catchup_completion_inner(request, spec, api_key, completion_id, created_time, base_url):
 	# 一个 API key 对应一个信任域。请求体内的 user 与会话 id 不参与授权。
 	scope = hmac.new(api_key.encode(), b"gemi2api/task-catchup/v1", hashlib.sha256).hexdigest()
 	messages_payload = [message.model_dump(mode="json", exclude_none=True) for message in request.messages]

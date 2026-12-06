@@ -254,7 +254,7 @@ def _register_anthropic(app: FastAPI) -> None:
 		stream = bool(body.get("stream"))
 		stops = [s for s in (body.get("stop_sequences") or []) if isinstance(s, str)]
 		openai_tools = _openai_tools(body.get("tools"))
-		tools_top, tools_bottom = build_tools_instruction(openai_tools, body.get("tool_choice")) if openai_tools else ("", "")
+		tools_top, tools_bottom = build_tools_instruction(openai_tools, body.get("tool_choice"), parallel_tool_calls=body.get("parallel_tool_calls")) if openai_tools else ("", "")
 		prompt = _build_prompt(system, messages, tools_top)
 		if tools_bottom:
 			prompt += "\n" + tools_bottom

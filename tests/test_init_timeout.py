@@ -154,3 +154,126 @@ def test_keepalive_drops_client_on_hanging_sync_activity(monkeypatch):
 		assert pool.slots[0].client is not client
 
 	asyncio.run(asyncio.wait_for(run(), timeout=2))
+
+
+def test_init_concurrency_limits_parallel_client_init(monkeypatch):
+	active = 0
+	max_seen = 0
+
+	class _SlowInitClient(_OkClient):
+		async def init(self, **kwargs):
+			nonlocal active, max_seen
+			active += 1
+			max_seen = max(max_seen, active)
+			await asyncio.sleep(0.05)
+			active -= 1
+
+	monkeypatch.setattr(cookie_pool, "GeminiClient", _SlowInitClient)
+	entries = [CookieEntry(f"psid-{i}", f"ts-{i}", f"acc-{i}") for i in range(5)]
+	pool = CookiePool(entries, init_timeout=1.0, init_concurrency=2)
+
+	async def run():
+		await asyncio.gather(*[pool._ensure_client(s) for s in pool.slots])
+
+	asyncio.run(asyncio.wait_for(run(), timeout=2))
+	assert max_seen == 2
+
+
+def test_warm_up_puts_failed_slot_into_cooldown(monkeypatch):
+	monkeypatch.setattr(cookie_pool, "GeminiClient", _HangingClient)
+	pool = CookiePool([CookieEntry("psid-a", "ts-a", "a")], init_timeout=0.05, cooldown_base=15.0)
+	asyncio.run(pool.warm_up())
+	assert pool.slots[0].failures == 1
+	assert not pool.slots[0].available()
+
+
+def test_429_refreshes_stale_quota_and_calibrates_cooldown(monkeypatch):
+	from datetime import datetime, timezone
+	import time
+
+	reset_ts = time.time() + 7200.0
+	reset_iso = datetime.fromtimestamp(reset_ts, tz=timezone.utc).isoformat()
+
+	class _QuotaRefreshClient(_OkClient):
+		def __init__(self, psid, psidts, *args, **kwargs):
+			super().__init__(psid, psidts, *args, **kwargs)
+			self.usage_info = {
+				"tier": {"label": "PRO"},
+				"current_5h": {"window": "5h", "remaining_credits": 530, "usage_percentage": 47, "reset_at": reset_iso},
+			}
+			self.quotas = {}
+
+		async def _fetch_usage_info(self):
+			self.usage_info = {
+				"tier": {"label": "PRO"},
+				"current_5h": {"window": "5h", "remaining_credits": 0, "usage_percentage": 100, "reset_at": reset_iso},
+			}
+
+	monkeypatch.setattr(cookie_pool, "GeminiClient", _QuotaRefreshClient)
+	pool = CookiePool([CookieEntry("psid-a", "ts-a", "a")], quota_cooldown_default=900.0)
+
+	async def run():
+		await pool._ensure_client(pool.slots[0])
+		pool.report_failure(pool.slots[0], RuntimeError("Task 通道返回状态 429: Resource has been exhausted (e.g. check quota)."), quota_bucket="flash")
+		# 触发时还是旧快照，先按默认 900s 冷却；异步刷新后立刻校正到真实 reset_at 并更新面板快照
+		assert pool.slots[0]._quota_refresh_task is not None
+		await pool.slots[0]._quota_refresh_task
+		assert pool.slots[0].quota_cache["windows"][0]["usage_percentage"] == 100
+		assert pool.slots[0].quota_cooldown_for("flash") >= reset_ts
+
+	asyncio.run(asyncio.wait_for(run(), timeout=2))
+
+
+def test_fetch_all_slot_quotas_reuses_online_client(monkeypatch):
+	import main
+
+	created = []
+
+	class _OnlineClient(_OkClient):
+		def __init__(self, psid, psidts, *args, **kwargs):
+			super().__init__(psid, psidts, *args, **kwargs)
+			created.append(psid)
+			self.usage_info = {"tier": {"label": "PRO"}, "current_5h": {"window": "5h", "remaining_credits": 100, "usage_percentage": 80}}
+			self.quotas = {}
+
+		async def _fetch_usage_info(self):
+			self.usage_info = {"tier": {"label": "PRO"}, "current_5h": {"window": "5h", "remaining_credits": 50, "usage_percentage": 90}}
+
+	monkeypatch.setattr(main, "GeminiClient", _OnlineClient)
+	pool = CookiePool([CookieEntry("psid-a", "ts-a", "a")], client_factory=_OnlineClient)
+
+	async def run():
+		await pool._ensure_client(pool.slots[0])
+		pool.slots[0].email = "a@example.com"
+		assert len(created) == 1
+		ok = await main.fetch_all_slot_quotas(pool)
+		assert ok == 1
+		assert len(created) == 1
+		assert pool.slots[0].quota_cache["windows"][0]["usage_percentage"] == 90
+
+	asyncio.run(asyncio.wait_for(run(), timeout=2))
+
+
+def test_slot_explicit_state_machine_and_snapshot(monkeypatch):
+	from cookie_pool import SlotState
+
+	monkeypatch.setattr(cookie_pool, "GeminiClient", _OkClient)
+	pool = CookiePool([CookieEntry("psid-a", "ts-a", "a")])
+	slot = pool.slots[0]
+
+	assert slot.state()[0] == SlotState.COLD
+	assert pool.snapshot()[0]["state"] == "cold"
+
+	asyncio.run(pool._ensure_client(slot))
+	assert slot.state()[0] == SlotState.READY
+	assert pool.snapshot()[0]["state"] == "ready"
+
+	pool.report_failure(slot, RuntimeError("Task 通道返回状态 429: RESOURCE_EXHAUSTED"), quota_bucket="flash")
+	assert slot.state(quota_bucket="flash")[0] == SlotState.QUOTA_EXHAUSTED
+	assert pool.snapshot()[0]["state"] == "quota_exhausted"
+	assert pool.snapshot()[0]["next_retry_at"] is not None
+
+	pool.report_success(slot, quota_bucket="flash")
+	assert slot.state()[0] == SlotState.READY
+	slot.keeper_excluded = True
+	assert slot.state()[0] == SlotState.DISABLED

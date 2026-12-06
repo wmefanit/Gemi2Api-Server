@@ -823,11 +823,11 @@ class QuotaTracker:
 		self._on_cooldown_updated = None
 
 	def effective_sync_interval(self, slot: "ClientSlot") -> float:
-		"""临近 5h 保护线时自动加密刷新，避免默认 300s 间隔内把最后余量打穿。"""
+		"""临近 5h 保护线（<=15% 或 3 倍阈值）时适度加密刷新，缩短盲区。"""
 		if self.reserve_5h_pct > 0:
 			rem_pct, _ = _extract_5h_window_status(slot.quota_cache)
-			if rem_pct is not None and rem_pct <= max(self.reserve_5h_pct * 3.0, 10.0):
-				return min(self.sync_interval, 30.0)
+			if rem_pct is not None and rem_pct <= max(self.reserve_5h_pct * 3.0, 15.0):
+				return min(self.sync_interval, 60.0)
 		return self.sync_interval
 
 	def enforce_5h_reserve(self, slot: "ClientSlot", *, now: Optional[float] = None) -> bool:
@@ -856,6 +856,10 @@ class QuotaTracker:
 				self.reserve_5h_pct,
 				max(0.0, until - ts),
 			)
+		elif rem_pct > 0.0:
+			existing_all = slot.quota_cooldown_until.get("all", 0.0)
+			if existing_all > ts and slot._quota_reserve_protected_until < existing_all:
+				slot._quota_reserve_protected_until = existing_all
 		return True
 
 	def set_reserve_5h_pct(self, value: Any, slots: Optional[List["ClientSlot"]] = None, *, now: Optional[float] = None) -> float:
@@ -903,6 +907,16 @@ class QuotaTracker:
 		slot.auth_failed = False
 		if self._on_cooldown_updated is not None:
 			self._on_cooldown_updated(slot, bucket, until)
+		cache_rem, _ = _extract_5h_window_status(slot.quota_cache)
+		sync_age = (ts - slot.last_quota_sync_at) if slot.last_quota_sync_at > 0 else -1.0
+		logger.info(
+			"账号 %s 触发 429 冷却（bucket=%s，缓存 5h 剩 %s，距上次刷新 %.0fs，%.0fs 后恢复）",
+			_slot_log_name(slot),
+			bucket,
+			f"{cache_rem:.1f}%" if cache_rem is not None else "未知",
+			sync_age,
+			max(0.0, until - ts),
+		)
 		self.schedule_refresh(slot, bucket=bucket, update_cooldown=True)
 		return until
 
@@ -952,7 +966,21 @@ class QuotaTracker:
 			now = time.time()
 			slot.last_quota_sync_at = now
 			if view:
+				prev_rem, _ = _extract_5h_window_status(slot.quota_cache)
+				new_rem, _ = _extract_5h_window_status(view)
 				slot.quota_cache = view
+				if new_rem is not None and (
+					prev_rem is None
+					or abs(new_rem - prev_rem) >= 0.5
+					or new_rem <= max(self.reserve_5h_pct * 3.0, 15.0)
+				):
+					logger.info(
+						"账号 %s 额度刷新：5h 剩 %.1f%%（此前 %s，保护阈值 %.1f%%）",
+						_slot_log_name(slot),
+						new_rem,
+						f"{prev_rem:.1f}%" if prev_rem is not None else "未知",
+						self.reserve_5h_pct,
+					)
 				self.enforce_5h_reserve(slot, now=now)
 				if self._on_tier_learned is not None:
 					self._on_tier_learned(slot, target_client)
@@ -1195,6 +1223,11 @@ class CookiePool:
 		scheduling_strategy: str = SCHEDULING_EXPIRY_FIRST,
 		recent_sessions_provider: Optional[Callable[[], Dict[str, int]]] = None,
 	):
+		try:
+			import pa_task_client
+			pa_task_client.install_gemini_init_bootstrap_hook()
+		except Exception:
+			pass
 		self.slots: List[ClientSlot] = [ClientSlot(entry, index) for index, entry in enumerate(entries)]
 		self.client_factory = client_factory
 		self.install_shim = install_shim
@@ -1341,6 +1374,12 @@ class CookiePool:
 				if until > now_ts and until > slot.quota_cooldown_until.get(bucket, 0.0):
 					slot.quota_cooldown_until[bucket] = until
 					slot.quota_cooldown_set_at[bucket] = now_ts
+					logger.info(
+						"账号 %s 从 Keeper 同步冷却（bucket=%s，%.0fs 后恢复）",
+						_slot_log_name(slot),
+						bucket,
+						max(0.0, until - now_ts),
+					)
 					updated += 1
 		return updated
 
@@ -1923,14 +1962,31 @@ class CookiePool:
 		if slot.email:
 			return
 		http_client = getattr(client, "client", None)
-		if http_client is None or not hasattr(http_client, "get"):
+		if http_client is None:
 			return
+		email = ""
 		try:
-			response = await http_client.get("https://gemini.google.com/app")
-			email = extract_email_from_html(getattr(response, "text", "") or "")
-		except Exception as e:
-			logger.debug("读取账号 %s 邮箱失败：%s", slot.entry.name, e)
-			return
+			import pa_task_client
+			cached_boot = pa_task_client.get_cached_bootstrap(http_client)
+			if cached_boot and cached_boot.get("email"):
+				email = str(cached_boot["email"]).strip()
+		except Exception:
+			pass
+		if not email:
+			if not hasattr(http_client, "get"):
+				return
+			try:
+				response = await http_client.get("https://gemini.google.com/app")
+				html = getattr(response, "text", "") or ""
+				email = extract_email_from_html(html)
+				try:
+					import pa_task_client
+					pa_task_client.seed_page_bootstrap(http_client, html)
+				except Exception:
+					pass
+			except Exception as e:
+				logger.debug("读取账号 %s 邮箱失败：%s", slot.entry.name, e)
+				return
 		if not email:
 			return
 		slot.email = email

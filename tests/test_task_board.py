@@ -426,3 +426,22 @@ def test_cookie_pool_expiry_priority_and_lru():
 	)()
 	pool.report_success(pool.slots[0])
 	assert pool.slots[0].quota_cache["windows"][0]["remaining"] == 550
+
+
+
+def test_mark_healthy_clears_failure_count_with_error_detail():
+	# 只清 last_error 不清 failures 会让面板留下「失败 N 次却无错误信息」的幽灵异常
+	from cookie_pool import CookieEntry, CookiePool
+
+	pool = CookiePool([CookieEntry(psid="psid-h", psidts="ts-h", label="acc_h")])
+	slot = pool.slots[0]
+	pool.report_failure(slot, RuntimeError("client.init 超过 45s 未完成"))
+	assert slot.failures == 1 and slot.last_error
+	assert slot.account_failures == 1 and slot.cooldown_until > 0
+
+	slot.mark_healthy()
+	assert slot.failures == 0
+	assert slot.account_failures == 0
+	assert slot.last_error == ""
+	assert slot.cooldown_until == 0.0
+	assert slot.quota_cooldown_until == {}

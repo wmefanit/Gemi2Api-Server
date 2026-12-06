@@ -249,3 +249,148 @@ def test_record_unparsed_tool_call_writes_jsonl(tmp_path, monkeypatch):
 	assert rows[0]["source"] == "unit_test"
 	assert rows[0]["raw_text"] == raw
 	assert rows[0]["failures"][0]["kind"] == "decode_failed"
+
+
+
+def test_balance_brackets_repairs_missing_outer_brace():
+	# 长参数收尾漏掉最外层 `}`：json 只报 "Expecting ',' delimiter" 指向末字符
+	body = '{"name": "write", "arguments": {"content": "a\\nb", "file_path": "/tmp/a.py"}'
+	assert body.count("{") == 2 and body.count("}") == 1
+	balanced = gt._balance_json_brackets(body)
+	assert balanced.count("{") == balanced.count("}")
+	objs, err = gt._decode_tool_objects(body)
+	assert err == ""
+	assert gt.tool_call_name(objs[0]) == "write"
+	assert json.loads(gt.tool_call_args(objs[0])) == {"content": "a\nb", "file_path": "/tmp/a.py"}
+
+
+def test_balance_brackets_closes_truncated_string_and_dangling_colon():
+	assert gt._balance_json_brackets('{"content": "abc') == '{"content": "abc"}'
+	assert gt._balance_json_brackets('{"content":') == '{"content": null}'
+	# 尾部半个转义序列要丢掉，不能补成合法转义
+	assert gt._balance_json_brackets('{"content": "abc\\') == '{"content": "abc"}'
+
+
+def test_balance_brackets_leaves_valid_json_untouched():
+	good = '{"name": "write", "arguments": {"content": "x"}}'
+	assert gt._balance_json_brackets(good) == good
+	assert gt._balance_json_brackets('{"a": "}"}') == '{"a": "}"}'
+
+
+def test_parse_long_write_call_missing_outer_brace():
+	content = "\n".join(f"line{i} = {i}" for i in range(400))
+	inner = json.dumps({"content": content, "file_path": "/tmp/big.py", "description": "d"})
+	fence = "```tool_call\n" + '{"name": "write", "arguments": ' + inner + "\n```"
+	clean, calls = gt.parse_tool_calls(fence)
+	assert clean == ""
+	assert len(calls) == 1 and calls[0]["function"]["name"] == "write"
+	args = json.loads(calls[0]["function"]["arguments"])
+	assert args["file_path"] == "/tmp/big.py"
+	assert args["content"] == content
+
+
+def test_parse_unclosed_fence_with_complete_tool_json():
+	patch_body = "*** Begin Patch\n*** Update File: model.go\n@@\n\tID int64 `json:\"id\"`\n*** End Patch"
+	payload = json.dumps({"id": "call_6", "name": "apply_patch", "arguments": {"input": patch_body}}, ensure_ascii=False)
+	for suffix in ("", "\n", "\n``"):
+		clean, calls, failures = gt.parse_tool_calls_with_diagnostics("```tool_call\n" + payload + suffix)
+		assert clean == ""
+		assert failures == []
+		assert len(calls) == 1
+		assert calls[0]["function"]["name"] == "apply_patch"
+		assert json.loads(calls[0]["function"]["arguments"]) == {"input": patch_body}
+
+
+def test_parse_unclosed_fence_rejects_truncated_json_or_trailing_prose():
+	_, calls1, failures1 = gt.parse_tool_calls_with_diagnostics('```tool_call\n{"name": "apply_patch", "arguments": {"input": "abc')
+	assert calls1 == []
+	assert len(failures1) == 1 and failures1[0]["kind"] == "unclosed_fence"
+
+	_, calls2, failures2 = gt.parse_tool_calls_with_diagnostics('```tool_call\n{"name": "write", "arguments": {}}\n后面还有普通正文')
+	assert calls2 == []
+	assert len(failures2) == 1 and failures2[0]["kind"] == "unclosed_fence"
+
+
+def test_parse_unescaped_quotes_with_comments_and_hex_escape():
+	"""代码内容含未转义双引号、// 注释与 \\x00 时，先修引号再修转义且不删注释。"""
+	fence = (
+		'```tool_call\n'
+		'{"name": "write", "arguments": {"content": "package main\n'
+		'import (\n\t"fmt"\n)\n'
+		'// keep comment\n'
+		'parts := strings.Split(s, "\\x00")\n", "file_path": "a.go"}}\n'
+		'```'
+	)
+	clean, calls, failures = gt.parse_tool_calls_with_diagnostics(fence)
+	assert clean == ""
+	assert failures == []
+	assert len(calls) == 1
+	args = json.loads(calls[0]["function"]["arguments"])
+	assert args["file_path"] == "a.go"
+	assert '"fmt"' in args["content"]
+	assert "// keep comment" in args["content"]
+	assert "\\x00" in args["content"]
+
+
+def test_parse_unescaped_quotes_comments_hex_and_missing_outer_brace():
+	"""未转义双引号 + // 注释 + \\x00 + 漏写外层 } 组合出现时也能智能恢复。"""
+	fence = (
+		'```tool_call\n'
+		'{"name": "write", "arguments": {"content": "package main\n'
+		'import (\n\t"fmt"\n)\n'
+		'// keep comment\n'
+		'parts := strings.Split(s, "\\x00")\n", "file_path": "a.go"}\n'
+		'```'
+	)
+	clean, calls, failures = gt.parse_tool_calls_with_diagnostics(fence)
+	assert clean == ""
+	assert failures == []
+	assert len(calls) == 1
+	args = json.loads(calls[0]["function"]["arguments"])
+	assert args["file_path"] == "a.go"
+	assert "// keep comment" in args["content"]
+	assert "\\x00" in args["content"]
+
+
+def test_replay_all_unparsed_tool_call_logs():
+	"""回放本地记录的所有真实 tool_call 解析失败样例，确保无回归。"""
+	from pathlib import Path
+
+	log_path = Path(__file__).resolve().parent.parent / "secrets" / "unparsed_tool_calls.jsonl"
+	if not log_path.exists():
+		return
+	replayed = 0
+	for idx, line in enumerate(log_path.read_text(encoding="utf-8").splitlines(), 1):
+		if not line.strip():
+			continue
+		entry = json.loads(line)
+		raw = entry.get("raw_text", "")
+		# 跳过普通说明文本里误触发的空反引号（里面没有 JSON 工具调用）
+		if "{" not in raw:
+			continue
+		replayed += 1
+		_clean, calls, failures = gt.parse_tool_calls_with_diagnostics(raw)
+		assert len(calls) >= 1, f"line {idx} failed to parse: {failures}"
+		assert failures == [], f"line {idx} had failures: {failures}"
+	assert replayed >= 1
+
+
+def test_parallel_tool_calls_instruction_and_multi_fence_parse():
+	top_on, bottom_on = gt.build_tools_instruction(TOOLS)
+	assert "multiple ```tool_call blocks" in top_on
+	assert "Call at most one tool per turn" not in top_on
+	assert "one or more independent blocks" in bottom_on
+
+	top_off, bottom_off = gt.build_tools_instruction(TOOLS, parallel_tool_calls=False)
+	assert "Call at most one tool per turn." in top_off
+	assert "exactly one marker" in bottom_off
+
+	reply = (
+		'```tool_call\n{"name": "read_file", "arguments": {"path": "a.py"}}\n```\n'
+		'```tool_call\n{"name": "read_file", "arguments": {"path": "b.py"}}\n```'
+	)
+	clean, calls, failures = gt.parse_tool_calls_with_diagnostics(reply)
+	assert clean == ""
+	assert failures == []
+	assert len(calls) == 2
+	assert [json.loads(c["function"]["arguments"])["path"] for c in calls] == ["a.py", "b.py"]

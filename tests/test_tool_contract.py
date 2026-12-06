@@ -94,7 +94,9 @@ def test_bottom_anchor_forbids_refusing_and_invented_quota():
 
 def test_bottom_anchor_demands_single_fence_and_warns_off_plain_code_block():
 	_top, bottom = gt.build_tools_instruction(TOOLS)
-	assert "exactly one marker" in bottom
+	assert "one or more independent blocks" in bottom
+	_top_single, bottom_single = gt.build_tools_instruction(TOOLS, parallel_tool_calls=False)
+	assert "exactly one marker" in bottom_single
 	assert "bash/python block" in bottom
 	assert "/etc/hostname" not in bottom
 	assert '"command": "ls -la"' in bottom

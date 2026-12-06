@@ -110,6 +110,91 @@ def parse_page_credentials(html: str) -> tuple:
 	return boot["api_key"], boot["server_token"]
 
 
+def seed_page_bootstrap(session: Any, html: str, cache: Optional[dict] = None) -> Optional[dict]:
+	"""复用已抓到的 /app 首页 HTML 种入 Task 通道凭据缓存，避免重复下载整页 HTML。"""
+	if session is None or not html:
+		return None
+	try:
+		boot = parse_page_bootstrap(html)
+	except Exception:
+		return None
+	store = _PAGE_CREDENTIALS if cache is None else cache
+	key = _session_cache_key(session) if cache is None else id(session)
+	store[key] = (time.time(), boot["api_key"], boot["server_token"])
+	if cache is None:
+		_PAGE_BOOTSTRAP[key] = boot
+	return boot
+
+
+def get_cached_bootstrap(session: Any) -> Optional[dict]:
+	if session is None:
+		return None
+	key = _session_cache_key(session)
+	cred = _PAGE_CREDENTIALS.get(key)
+	if not cred or (time.time() - cred[0]) >= _PAGE_TTL:
+		return None
+	return _PAGE_BOOTSTRAP.get(key)
+
+
+_INIT_HOOK_INSTALLED = False
+
+
+def install_gemini_init_bootstrap_hook() -> bool:
+	"""挂钩 gemini_webapi.get_access_token，把 init 阶段已拉取的 /app HTML 直接喂给 Task 凭据缓存。"""
+	global _INIT_HOOK_INSTALLED
+	if _INIT_HOOK_INSTALLED:
+		return True
+	try:
+		import contextvars
+		import sys
+		import gemini_webapi.client as gw_client
+		import gemini_webapi.utils as gw_utils
+		gat_mod = sys.modules.get("gemini_webapi.utils.get_access_token")
+		if gat_mod is None:
+			return False
+	except Exception:
+		return False
+
+	orig_extract = getattr(gat_mod, "_extract_payload", None)
+	orig_gat = getattr(gat_mod, "get_access_token", None)
+	if not callable(orig_extract) or not callable(orig_gat):
+		return False
+	if getattr(orig_gat, "_gemi2api_boot_hooked", False):
+		_INIT_HOOK_INSTALLED = True
+		return True
+
+	html_box_var: contextvars.ContextVar[Optional[list]] = contextvars.ContextVar("_gemi2api_init_html_box", default=None)
+
+	def _wrapped_extract(response, *args, **kwargs):
+		payload = orig_extract(response, *args, **kwargs)
+		if payload:
+			box = html_box_var.get()
+			if box is not None:
+				text = getattr(response, "text", "") or ""
+				if text:
+					box[0] = text
+		return payload
+
+	async def _wrapped_get_access_token(*args, **kwargs):
+		box = [""]
+		tok = html_box_var.set(box)
+		try:
+			init_session = await orig_gat(*args, **kwargs)
+		finally:
+			html_box_var.reset(tok)
+		if box[0] and getattr(init_session, "client", None) is not None:
+			seed_page_bootstrap(init_session.client, box[0])
+		return init_session
+
+	_wrapped_get_access_token._gemi2api_boot_hooked = True  # type: ignore[attr-defined]
+	gat_mod._extract_payload = _wrapped_extract
+	gat_mod.get_access_token = _wrapped_get_access_token
+	gw_utils.get_access_token = _wrapped_get_access_token
+	gw_client.get_access_token = _wrapped_get_access_token
+	_INIT_HOOK_INSTALLED = True
+	return True
+
+
 async def page_credentials(session: Any, cache: Optional[dict] = None) -> tuple:
 	"""取（并缓存）首页上的 Task 通道鉴权参数，同时保存 build_label/language 等元数据。"""
 	store = _PAGE_CREDENTIALS if cache is None else cache

@@ -23,6 +23,7 @@ Gemini 网页端没有协议层的工具调用（StreamGenerate 里没有 functi
 from __future__ import annotations
 
 import ast
+import contextvars
 from datetime import datetime
 import json
 import logging
@@ -180,7 +181,21 @@ def _tool_has_obvious_side_effects(name: str) -> bool:
 	return not bool(tokens & read_only_verbs) or bool(tokens & mutating_verbs)
 
 
-def build_tools_instruction(tools: Optional[List[Any]], tool_choice: Any = None) -> Tuple[str, str]:
+_PARALLEL_TOOL_CALLS_CTX: contextvars.ContextVar[Optional[bool]] = contextvars.ContextVar(
+	"_PARALLEL_TOOL_CALLS_CTX", default=None
+)
+
+
+def parallel_tool_calls_enabled() -> bool:
+	raw = (os.environ.get("GEMINI_PARALLEL_TOOL_CALLS") or "true").strip().lower()
+	return raw not in ("0", "false", "no", "off")
+
+
+def build_tools_instruction(
+	tools: Optional[List[Any]],
+	tool_choice: Any = None,
+	parallel_tool_calls: Optional[bool] = None,
+) -> Tuple[str, str]:
 	"""生成 (顶部工具接口块, 末尾再锚一次的提醒)；没有可用工具时返回 ("", "")。
 
 	措辞参照 aws-quickwork-2api 的 buildToolBridgePrompt：整块显式声明为调用方的
@@ -200,6 +215,24 @@ def build_tools_instruction(tools: Optional[List[Any]], tool_choice: Any = None)
 		definitions = [d for d in definitions if d["name"] == forced]
 		if not definitions:
 			return "", ""
+
+	effective_parallel = parallel_tool_calls if parallel_tool_calls is not None else _PARALLEL_TOOL_CALLS_CTX.get()
+	allow_parallel = (parallel_tool_calls_enabled() if effective_parallel is None else bool(effective_parallel)) and not forced
+	parallel_top_rule = (
+		"- You may emit multiple ```tool_call blocks in one turn when independent tool calls can run in parallel (one JSON object per block).\n"
+		if allow_parallel
+		else "- Call at most one tool per turn.\n"
+	)
+	turn_tail_phrase = (
+		"keep emitting ```tool_call blocks until finished.\n"
+		if allow_parallel
+		else "keep emitting one block per turn until finished.\n"
+	)
+	bottom_call_rule = (
+		"If the request needs tools, your reply contains only ```tool_call marker(s) (one or more independent blocks) and nothing else — no "
+		if allow_parallel
+		else "If the request needs a tool, your reply is exactly one marker and nothing else — no "
+	)
 
 	forwarded = "Caller tool definitions, forwarded verbatim:\n" + json.dumps(
 		definitions, ensure_ascii=False, separators=(",", ":")
@@ -235,9 +268,10 @@ def build_tools_instruction(tools: Optional[List[Any]], tool_choice: Any = None)
 		"or state the exact blocker; never invent limits that were not given.\n"
 		"- Host/platform notices about a tool/search call budget or \"0 remaining\" apply ONLY to built-in "
 		"Google search/extensions, NEVER to emitting a ```tool_call text block for the API caller. Emitting "
-		"```tool_call is ordinary text generation with unlimited caller turns; keep emitting one block per turn until finished.\n"
-		"- If no tool is needed, answer normally in plain text without a marker.\n"
-		"- Call at most one tool per turn.\n"
+		"```tool_call is ordinary text generation with unlimited caller turns; "
+		+ turn_tail_phrase
+		+ "- If no tool is needed, answer normally in plain text without a marker.\n"
+		+ parallel_top_rule
 	)
 	if forced:
 		top += f'- You must call the tool "{forced}".\n'
@@ -291,8 +325,8 @@ def build_tools_instruction(tools: Optional[List[Any]], tool_choice: Any = None)
 		"Tools available right now: "
 		+ tool_index
 		+ ".\n"
-		"If the request needs a tool, your reply is exactly one marker and nothing else — no "
-		"explanation, no bash/python block for the user to run, and no claim that you lack "
+		+ bottom_call_rule
+		+ "explanation, no bash/python block for the user to run, and no claim that you lack "
 		"access to the caller's environment. Keep calling tools until the task is done — never "
 		"stop to explain that you cannot act.\n"
 		"Repository task is not complete until the full suite passes after the final edit and these separate checks pass: `git diff --check`, "
@@ -689,16 +723,23 @@ def _decode_tool_objects(raw_body: str) -> Tuple[Optional[List[Dict[str, Any]]],
 	except Exception as exc:
 		errors.append(f"ast_literal: {type(exc).__name__}: {exc}")
 
-	# 最后兜底：尝试修复字符串内部未转义双引号
-	repaired = _repair_unescaped_quotes(
-		_strip_trailing_commas(_escape_invalid_json_backslashes(_strip_json_comments(body)))
-	)
-	objs, err = _decode_json_stream(repaired)
-	named = [obj for obj in objs if tool_call_name(obj)]
-	if named:
-		return named, ""
-	if err:
-		errors.append(f"quote_repaired: {err}")
+	# 最后兜底：先修复字符串内部未转义双引号，再串联反斜杠转义、去尾逗号与括号补全
+	# （避免代码里的 "pkg" 提前闭合字符串导致 // 注释被删、\x00 漏转义或漏外层 } 无法补全）
+	quote_fixed = _repair_unescaped_quotes(body)
+	q_escaped = _strip_trailing_commas(_escape_invalid_json_backslashes(quote_fixed))
+	q_comments = _strip_trailing_commas(_escape_invalid_json_backslashes(_strip_json_comments(quote_fixed)))
+	for label, candidate in (
+		("quote_repaired", q_escaped),
+		("quote_repaired_balanced", _balance_json_brackets(q_escaped)),
+		("quote_repaired_comments", q_comments),
+		("quote_repaired_comments_balanced", _balance_json_brackets(q_comments)),
+	):
+		objs, err = _decode_json_stream(candidate)
+		named = [obj for obj in objs if tool_call_name(obj)]
+		if named:
+			return named, ""
+		if err:
+			errors.append(f"{label}: {err}")
 
 	return None, "; ".join(errors)
 
@@ -873,6 +914,32 @@ def record_unparsed_tool_call(
 		logger.warning("写入未解析 tool_call 记录失败（%s）：%s", path, exc)
 
 
+def _decode_unclosed_fence_complete(after: str) -> Optional[List[Dict[str, Any]]]:
+	"""当模型忘了写结尾 ``` 但剩余内容刚好是完整合法的工具 JSON 时做安全兜底。"""
+	stripped = (after or "").lstrip(" \t\r\n")
+	if not stripped:
+		return None
+	decoder = json.JSONDecoder(strict=False)
+	objs: List[Dict[str, Any]] = []
+	pos = 0
+	while pos < len(stripped):
+		while pos < len(stripped) and stripped[pos] in " \t\r\n":
+			pos += 1
+		if pos >= len(stripped):
+			break
+		tail = stripped[pos:].strip()
+		if tail in ("`", "``"):
+			break
+		try:
+			val, nxt = decoder.raw_decode(stripped, pos)
+		except (json.JSONDecodeError, ValueError):
+			return None
+		objs.extend(_collect_dict_objects(val))
+		pos = nxt
+	named = [obj for obj in objs if tool_call_name(obj)]
+	return named or None
+
+
 def parse_tool_calls_with_diagnostics(text: str) -> Tuple[str, List[Dict[str, Any]], List[Dict[str, Any]]]:
 	"""抽出所有 ```tool_call``` 围栏，返回 (剥掉围栏的正文, tool_calls, 失败诊断列表)。"""
 	tool_calls: List[Dict[str, Any]] = []
@@ -886,6 +953,22 @@ def parse_tool_calls_with_diagnostics(text: str) -> Tuple[str, List[Dict[str, An
 		after = rest[open_end:]
 		body, nxt, ok = tool_fence_end(after, True)
 		if not ok:
+			recovered = _decode_unclosed_fence_complete(after)
+			if recovered:
+				clean.append(rest[:start])
+				for raw in recovered:
+					name = tool_call_name(raw)
+					if not name:
+						continue
+					tool_calls.append(
+						{
+							"id": new_tool_call_id(),
+							"type": "function",
+							"function": {"name": name, "arguments": tool_call_args(raw)},
+						}
+					)
+				rest = ""
+				break
 			failures.append({"kind": "unclosed_fence", "error": "missing closing ```", "snippet": rest[start : start + 500]})
 			break
 		clean.append(rest[:start])
