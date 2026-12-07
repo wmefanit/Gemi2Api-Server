@@ -1399,3 +1399,185 @@ def test_direct_stream_repairs_link_label_split_across_chunks(relay, monkeypatch
 	monkeypatch.setattr(upstream, 'generate_content_stream', generate_stream)
 	response = complete(client, [message('帮我找资料')], model='gemini-4-hydrogen', stream=True, tools=tools)
 	assert read_stream(response)['content'] == f'{prefix}[{label}]({url})。'
+
+
+def test_completed_turn_distinguishes_absent_vs_thinking():
+	import task_readback
+	from task_transcript import digest
+
+	assert main.ChatCatchupRequest is not None
+	import task_catchup
+	assert task_catchup.PENDING_STALE_SECONDS == 180.0
+
+	def _rpc_response(turns):
+		inner = json.dumps([turns])
+		outer = [["wrb.fr", "hNvQHb", inner]]
+		return SimpleNamespace(text=")]}'\n" + json.dumps(outer))
+
+	class _FakeClient:
+		def __init__(self, turns):
+			self._turns = turns
+
+		async def _batch_execute(self, *args, **kwargs):
+			return _rpc_response(self._turns)
+
+		def _parse_candidate(self, candidate, cid, rid, rcid):
+			return "done reply", []
+
+	prompt = "hello turn 2"
+	p_digest = digest(prompt)
+	prev = ["cid-1", "rid-1", "rcid-1"]
+
+	# 1) 最新一轮仍是旧 rid-1 -> 确认提问压根没送进去 -> ABSENT
+	old_turn = [["cid-1", "rid-1"], None, [["first"]], [[["rcid-1"]]]]
+	res_absent = asyncio.run(task_readback.completed_turn(_FakeClient([old_turn]), prev, p_digest))
+	assert res_absent is task_readback.ABSENT
+
+	# 2) 新提问已落进会话但候选尚未完结（正在思考） -> None
+	thinking_turn = [["cid-1", "rid-2"], None, [[prompt]], [[["rcid-2", None, None, None, None, None, None, None, [1]]]]]
+	res_thinking = asyncio.run(task_readback.completed_turn(_FakeClient([thinking_turn, old_turn]), prev, p_digest))
+	assert res_thinking is None
+
+	# 3) 候选已完结（status == 2） -> 返回结果
+	done_turn = [["cid-1", "rid-2"], None, [[prompt]], [[["rcid-2", None, None, None, None, None, None, None, [2]]]]]
+	res_done = asyncio.run(task_readback.completed_turn(_FakeClient([done_turn, old_turn]), prev, p_digest))
+	assert res_done == ([["cid-1", "rid-2", "rcid-2"][0], "rid-2", "rcid-2"], "done reply")
+
+
+def test_http_upstream_unconfirmed_absent_resends_immediately_on_same_session(relay, monkeypatch):
+	import task_catchup
+	import task_readback
+
+	client, upstream = relay
+	first = message("turn 1")
+	seed = complete(client, [first], model="gemini-4-hydrogen").json()["choices"][0]["message"]
+	turn2 = [first, seed, message("turn 2")]
+
+	original_generate = upstream.generate_content
+	fail_once = True
+
+	async def timeout_once(prompt, files=None, model=None, gem=None, chat=None,
+						 temporary=False, deep_research=False, extended_thinking=False, **kwargs):
+		nonlocal fail_once
+		if fail_once:
+			fail_once = False
+			inner = [None] * 81
+			inner[0], inner[2] = [prompt], list(chat.metadata)
+			upstream.client.stream(
+				"POST", "https://gemini.google.com/StreamGenerate",
+				data={"f.req": json.dumps([None, json.dumps(inner)])},
+				headers={MODEL_HEADER_KEY: model["model_header"][MODEL_HEADER_KEY]},
+			)
+			raise TimeoutError()
+		return await original_generate(
+			prompt, files=files, model=model, gem=gem, chat=chat,
+			temporary=temporary, deep_research=deep_research, extended_thinking=extended_thinking, **kwargs,
+		)
+
+	async def always_absent(client_obj, metadata, prompt_digest):
+		return task_readback.ABSENT
+
+	monkeypatch.setattr(upstream, "generate_content", timeout_once)
+	monkeypatch.setattr("task_catchup.completed_turn", always_absent)
+	monkeypatch.setattr(task_catchup, "PENDING_STALE_SECONDS", 180.0)
+
+	# 180s 未过期，但 completed_turn 明确返回 ABSENT -> 当场清掉挂账，重试直接在原 cid-1 重发
+	first_503 = complete(client, turn2, model="gemini-4-hydrogen")
+	assert first_503.status_code == 503
+	resent = complete(client, turn2, model="gemini-4-hydrogen")
+	assert resent.status_code == 200
+	assert len(upstream.calls) == 3
+	assert upstream.calls[-1][1][0] == "cid-1"
+
+
+def test_http_upstream_unconfirmed_stale_thinking_switches_account_and_rebuilds_session(monkeypatch, tmp_path):
+	import task_catchup
+
+	def _make_upstream(tag):
+		class _Upstream:
+			def __init__(self):
+				self.tag = tag
+				self.calls = []
+				self.client = SimpleNamespace(stream=self.send)
+				self.account_status = SimpleNamespace(name="AVAILABLE")
+				self.deleted = []
+
+			def start_chat(self, **kwargs):
+				return ChatSession(self, **kwargs)
+
+			def send(self, method, url, **kwargs):
+				inner = json.loads(json.loads(kwargs["data"]["f.req"])[1])
+				self.calls.append((inner[0][0], inner[2][:3]))
+
+			async def delete_chat(self, cid):
+				self.deleted.append(cid)
+
+			async def generate_content(self, prompt, files=None, model=None, gem=None, chat=None,
+									   temporary=False, deep_research=False, extended_thinking=False, **kwargs):
+				if chat is None:
+					chat = self.start_chat(model=model)
+				inner = [None] * 81
+				inner[0], inner[2] = [prompt], list(chat.metadata)
+				self.client.stream(
+					"POST", "https://gemini.google.com/StreamGenerate",
+					data={"f.req": json.dumps([None, json.dumps(inner)])},
+					headers={MODEL_HEADER_KEY: model["model_header"][MODEL_HEADER_KEY]},
+				)
+				if self.tag == "A" and len(self.calls) == 2:
+					raise TimeoutError()
+				number = len(self.calls)
+				chat.metadata = [chat.cid or f"cid-{self.tag}-{number}", f"rid-{self.tag}-{number}", f"rcid-{self.tag}-{number}"]
+				return SimpleNamespace(metadata=chat.metadata, text=f"reply-{self.tag}-{number}")
+		return _Upstream()
+
+	up_a = _make_upstream("A")
+	up_b = _make_upstream("B")
+	clients = {"account-A": up_a, "account-B": up_b}
+
+	async def acquire(exclude, requires_paid=False, requires_free=False):
+		for psid, up in clients.items():
+			if psid not in exclude:
+				return SimpleNamespace(
+					client=up, psid=psid, label=psid,
+					release=lambda: None, succeed=lambda: None, fail=lambda e: None,
+				)
+		raise task_catchup.CookiePoolUnavailable("none")
+
+	async def pool():
+		return SimpleNamespace(
+			slots=[SimpleNamespace(entry=SimpleNamespace(psid="account-A")),
+				   SimpleNamespace(entry=SimpleNamespace(psid="account-B"))],
+			acquire=acquire,
+			retry_budget=2,
+		)
+
+	async def always_none(client_obj, metadata, prompt_digest):
+		return None
+
+	monkeypatch.setattr(main, "API_KEY", "fake-test-key")
+	monkeypatch.setattr(main, "TEMPORARY_CHAT", False)
+	monkeypatch.setattr(main, "GEM_ID", "")
+	monkeypatch.setattr(main, "TASK_CATCHUP_DB", str(tmp_path / "chat.sqlite"))
+	monkeypatch.setattr(main, "get_gemini_pool", pool)
+	monkeypatch.setattr("task_catchup.completed_turn", always_none)
+	monkeypatch.setattr(main.ChatCatchupRequest, "readback_delays", (0.0, 0.01))
+	monkeypatch.setattr(task_catchup, "PENDING_STALE_SECONDS", 180.0)
+
+	client = TestClient(main.app, headers={"Authorization": "Bearer fake-test-key"})
+	first = message("turn 1")
+	seed = complete(client, [first], model="gemini-4-hydrogen").json()["choices"][0]["message"]
+	turn2 = [first, seed, message("turn 2")]
+
+	# account-A 的 turn 2 卡死超时（未满 180s）-> 保留挂账并返回 503
+	first_503 = complete(client, turn2, model="gemini-4-hydrogen")
+	assert first_503.status_code == 503
+
+	# 模拟经过 3 分钟（超过 stale TTL）后再重试 -> 避开 account-A、换 account-B 重建新会话（且不删旧会话）
+	monkeypatch.setattr(task_catchup, "PENDING_STALE_SECONDS", 0.0)
+	resent = complete(client, turn2, model="gemini-4-hydrogen")
+	assert resent.status_code == 200
+	assert resent.json()["choices"][0]["message"]["content"] == "reply-B-1"
+	assert len(up_a.calls) == 2
+	assert up_a.deleted == []
+	assert len(up_b.calls) == 1
+	assert up_b.calls[0][1] == ["", "", ""]

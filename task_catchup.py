@@ -16,7 +16,7 @@ from cookie_pool import (
 from gemini_models import BUILTIN_MODELS, FEATURE_TASK, build_model_arg, model_requires_free, model_requires_paid
 from gemini_tools import parse_tool_calls
 from pa_task_session import PaTaskSession
-from task_readback import ABSENT, completed_turn
+from task_readback import ABSENT, STALE_ABSENT, completed_turn
 from task_session_store import StoreBusy
 from task_transcript import MAX_STORED_MESSAGES, Stamp, Transcript, digest, is_client_rewind, locate_tail
 
@@ -41,7 +41,7 @@ MODELS = {name: BUILTIN_MODELS[name] for name in (
 )}
 MAX_REPLAY_BYTES = 16 * 1024
 MAX_REWIND_REPLAY_BYTES = 128 * 1024
-PENDING_STALE_SECONDS = float(os.getenv('GEMINI_PENDING_STALE_SECONDS', '600'))
+PENDING_STALE_SECONDS = float(os.getenv('GEMINI_PENDING_STALE_SECONDS', '180'))
 _DEFAULT_READBACK_DELAYS = (0.0, 2.0, 4.0)
 
 
@@ -276,6 +276,7 @@ class CatchupRequest:
         if not head['metadata']:
             return ABSENT
         saw_clean_none = False
+        saw_absent = False
         poll_delays = delays if delays is not None else self.readback_delays
         for delay in (poll_delays or (0.0,)):
             if delay > 0:
@@ -286,8 +287,12 @@ class CatchupRequest:
                 )
             except Exception:
                 continue
+            if result is ABSENT:
+                saw_absent = True
+                continue
             if result is None:
                 saw_clean_none = True
+                saw_absent = False
                 continue
             metadata, text = result
             try:
@@ -298,9 +303,12 @@ class CatchupRequest:
             self.stats.update(session_event='resumed', session_reason='reconciled',
                               metadata_after=[fp(value) for value in metadata])
             return reply
+        if saw_absent and not saw_clean_none:
+            # 整轮短轮询都确认上游最新一轮仍是旧 rid：本轮提问没送进去，可直接原会话重发
+            return ABSENT
         created_at = (head.get('pending') or {}).get('created_at') or head.get('updated_at')
         if saw_clean_none and created_at is not None and (time.time() - float(created_at)) >= PENDING_STALE_SECONDS:
-            return ABSENT
+            return STALE_ABSENT
         return None  # 上游可能仍在生成或尚未入库，保留挂账让客户端重试继续捞回
 
     def _rewind_reason(self, transcript, heads):
@@ -365,6 +373,7 @@ class CatchupRequest:
                     self.store.discard_pending(item)
             exact = [newest_exact]
         pending_head = exact[0] if exact else head if head and head['pending'] else None
+        stale_excluded = set()
         if pending_head:
             metadata = pending_head['metadata']
             self.stats.update(session_event='unconfirmed', session_reason='prior_request_unconfirmed',
@@ -395,7 +404,32 @@ class CatchupRequest:
                     raise RuntimeError('Original pending session is temporarily unavailable')
                 else:
                     recovered = None
-            if recovered is ABSENT:
+            if recovered is STALE_ABSENT:
+                # 超过 3 分钟仍卡在思考/未完结：弃用旧会话并避开刚卡死那个号，换号重建会话（不删旧会话便于排查）。
+                self.store.discard_pending(pending_head)
+                self._release()
+                pool = await self._pool()
+                stuck_owner = pending_head.get('account_fingerprint')
+                stale_excluded = {
+                    slot.entry.psid for slot in (getattr(pool, 'slots', None) or ())
+                    if stuck_owner and digest(slot.entry.psid) == stuck_owner
+                }
+                heads = self.store.list_scope(scope)
+                alt_heads = [
+                    item for item in heads
+                    if item['session_key'] != pending_head['session_key']
+                    and item.get('account_fingerprint') != stuck_owner
+                    and not item.get('pending')
+                ]
+                head, offset, count, reason = locate_tail(transcript, alt_heads)
+                if head is None or reason in {'ambiguous_anchor', 'history_conflict'}:
+                    head, offset, count = None, 0, 0
+                    reason = 'stale_pending_new_session'
+                self.stats.update(
+                    session_reason='stale_pending_new_session',
+                    fallback_trigger='stale_pending_timeout',
+                )
+            elif recovered is ABSENT:
                 # 没有 cid 或原账号已不在或确认上游未落地：作废卡点重发。
                 self.store.discard_pending(pending_head)
                 self._release()
@@ -504,7 +538,10 @@ class CatchupRequest:
             self.stats['session_reason'] = 'account_unavailable'
             if self.lease is None:
                 self._last_acquire_error = ''
-                failure = await self._acquire(extra_exclude=quota_excluded)
+                failure = await self._acquire(extra_exclude=quota_excluded | stale_excluded)
+                if failure and stale_excluded:
+                    # 池里只剩刚卡死那个号可用时，退回允许复用该号重建新会话，避免直接 503 死路。
+                    failure = await self._acquire(extra_exclude=quota_excluded)
                 if failure:
                     self.stats['session_reason'] = failure
                     if quota_excluded and failure == 'quota_exhausted':
@@ -594,7 +631,7 @@ class CatchupRequest:
                             self.store.discard_pending(head)
                             self.stats['pending_discarded'] = True
                             raise
-                        if recovered is ABSENT:
+                        if recovered in (ABSENT, STALE_ABSENT):
                             self.store.discard_pending(head)
                             self.stats['pending_discarded'] = True
                         elif recovered is not None:
