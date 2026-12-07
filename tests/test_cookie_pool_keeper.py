@@ -928,3 +928,37 @@ def test_init_bootstrap_hook_and_cold_quota_client_reuse(monkeypatch):
 	assert len(created) == 1
 	assert created[0].closed is False
 	assert pool.slots[0].client is created[0]
+
+
+def test_pool_excludes_restricted_account_until_reenabled():
+	# Keeper 判定账号被 Google 限制/停用：网关必须立刻停止向它派活
+	remote = {"psidts": "ts-1", "status": "restricted", "version": 2,
+			  "last_error": "Google 账号受限/停用：被重定向到 Google 账号限制页"}
+	keeper = CookieKeeperClient(
+		"http://127.0.0.1:18089",
+		http_client_factory=lambda: _FakeAsyncHttp(
+			lambda m, u, k: _MockResponse(200, {"accounts": [{"psid": "psid-1", **remote}]})
+		),
+	)
+	pool = CookiePool([CookieEntry("psid-1", "ts-1", "acc1")], keeper_client=keeper, cooldown_wait=0.0)
+	before = len(_KeeperFakeGeminiClient.instances)
+
+	with pytest.raises(CookiePoolUnauthenticated):
+		asyncio.run(pool.acquire())
+	assert len(_KeeperFakeGeminiClient.instances) == before
+	state, reason, _ = pool.slots[0].state()
+	assert state.value == "auth_failed"
+	assert reason == "restricted"
+
+	# 人工解锁后在 Keeper 侧启用，网关同步到 active 才重新出号
+	remote.update({"status": "active", "version": 3, "last_error": ""})
+
+	async def recover():
+		await pool.sync_from_keeper()
+		lease = await pool.acquire()
+		try:
+			return lease.client
+		finally:
+			lease.release()
+
+	assert asyncio.run(recover()).psid == "psid-1"

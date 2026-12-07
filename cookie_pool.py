@@ -1134,8 +1134,9 @@ class ClientSlot:
 		if quota_until > 0.0:
 			reason = "quota_reserve" if self._quota_reserve_protected_until >= quota_until else "quota_exhausted"
 			return SlotState.QUOTA_EXHAUSTED, reason, quota_until
-		if self.auth_failed or self.keeper_status == "auth_failed":
-			return SlotState.AUTH_FAILED, "auth_failed", (self.cooldown_until if self.cooldown_until > ts else 0.0)
+		if self.auth_failed or self.keeper_status in ("auth_failed", "restricted"):
+			# restricted 是 Keeper 判定的「Google 侧限制/停用」，和失效一样停止出号
+			return SlotState.AUTH_FAILED, self.keeper_status or "auth_failed", (self.cooldown_until if self.cooldown_until > ts else 0.0)
 		if self.cooldown_until > ts:
 			return SlotState.COOLING, "cooling", self.cooldown_until
 		if self.init_lock.locked():
@@ -1387,9 +1388,10 @@ class CookiePool:
 				slot.tier_label = acc.tier_label
 			if acc.email and acc.email != slot.email:
 				slot.email = acc.email
-			if acc.status == "auth_failed":
+			if acc.status in ("auth_failed", "restricted"):
 				slot.auth_failed = True
-				slot.last_error = acc.last_error or "Cookie Keeper 报告登录已失效"
+				slot.last_error = acc.last_error or (
+					"Cookie Keeper 报告账号受限/停用" if acc.status == "restricted" else "Cookie Keeper 报告登录已失效")
 				stale = slot.client
 				if stale is not None:
 					slot.client = None
@@ -1466,7 +1468,7 @@ class CookiePool:
 			rebuilt: List[str] = []
 			now = time.time()
 			for slot in self.slots:
-				if slot.keeper_status == "auth_failed":
+				if slot.keeper_status in ("auth_failed", "restricted"):
 					continue
 				client = slot.client
 				if client is not None:
@@ -1814,9 +1816,9 @@ class CookiePool:
 
 			if self.keeper_client is not None:
 				await self.sync_from_keeper()
-				if slot.keeper_status == "auth_failed":
+				if slot.keeper_status in ("auth_failed", "restricted"):
 					slot.auth_failed = True
-					raise CookiePoolUnauthenticated(slot.last_error or f"账号 {slot.entry.name} Cookie 已失效")
+					raise CookiePoolUnauthenticated(slot.last_error or f"账号 {slot.entry.name} 当前不可用")
 
 			attempts = await self._psidts_attempts(slot)
 			if not attempts:

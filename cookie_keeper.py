@@ -101,6 +101,14 @@ APP_PROBE_HEADERS = {
 }
 _SNLM0E_RE = re.compile(r'"SNlM0e":\s*"([^"]+)"')
 _ALLOWED_GOOGLE_DOMAINS = ("google.com", "gemini.google.com", "accounts.google.com")
+#: Google 账号被限制/停用时，/app 会跳到带这些标记的账号页面，而不是普通登录页
+_RESTRICTION_URL_MARKERS = ("/restrictions", "restricted", "disabled", "/appeal")
+
+
+def is_restriction_url(url: str) -> bool:
+	# 判断跳转目标是不是 Google 的「账号受限/停用」页面，而非普通登录页
+	low = (url or "").lower()
+	return any(marker in low for marker in _RESTRICTION_URL_MARKERS)
 
 
 def _env_float(name: str, default: float) -> float:
@@ -137,7 +145,7 @@ class AccountRecord:
 	tier: str = "unknown"  # free | paid | unknown，只记事实，不做取号策略
 	tier_label: str = ""
 	standby: bool = False  # True 时仅后台保鲜，不向网关出号
-	status: str = "active"  # active | cooldown | auth_failed
+	status: str = "active"  # active | cooldown | auth_failed | restricted（Google 侧限制/停用，需人工解锁后启用）
 	version: int = 1
 	consecutive_429: int = 0
 	consecutive_errors: int = 0
@@ -209,6 +217,7 @@ class ProbeResult:
 	redirected_login: bool = False
 	detail: str = ""
 	email: str = ""
+	final_url: str = ""
 	error: Optional[BaseException] = None
 
 
@@ -294,7 +303,8 @@ class CurlCffiKeeperTransport:
 				email = extract_email_from_html(text) if authenticated or not redirected_login else ""
 				detail = ""
 				if redirected_login:
-					detail = "被重定向到 accounts.google.com 登录页"
+					detail = ("被重定向到 Google 账号限制页（疑似停用/受限）" if is_restriction_url(final_url)
+							  else "被重定向到 accounts.google.com 登录页")
 				elif not has_snlm0e:
 					detail = f"页面缺少 SNlM0e（HTTP {response.status_code}）"
 				return ProbeResult(
@@ -304,6 +314,7 @@ class CurlCffiKeeperTransport:
 					redirected_login=redirected_login,
 					email=email,
 					detail=detail,
+					final_url=final_url,
 				)
 		except Exception as exc:
 			return ProbeResult(error=exc)
@@ -422,7 +433,7 @@ class CookieKeeperStore:
 			records = [
 				AccountRecord(**{**asdict(rec), "extras": dict(rec.extras), "bucket_cooldowns": dict(rec.bucket_cooldowns)})
 				for rec in self._accounts.values()
-				if (include_unhealthy or rec.status != "auth_failed") and (include_standby or not rec.standby)
+				if (include_unhealthy or rec.status not in ("auth_failed", "restricted")) and (include_standby or not rec.standby)
 			]
 		return records
 
@@ -697,6 +708,22 @@ class CookieKeeperStore:
 			self._save_locked()
 			return AccountRecord(**{**asdict(rec), "extras": dict(rec.extras)})
 
+	def record_restricted(self, psid: str, reason: str, now: Optional[float] = None) -> Optional[AccountRecord]:
+		"""账号被 Google 限制/停用：转入运维态，停止出号，等人工解锁后再启用。"""
+		ts = time.time() if now is None else now
+		with self._lock:
+			rec = self._accounts.get(psid)
+			if rec is None:
+				return None
+			rec.last_checked_at = ts
+			rec.status = "restricted"
+			rec.cooldown_until = 0.0
+			rec.last_error = reason[:300]
+			rec.version += 1
+			rec.updated_at = ts
+			self._save_locked()
+			return AccountRecord(**{**asdict(rec), "extras": dict(rec.extras)})
+
 	def record_recheck_inconclusive(self, psid: str, now: Optional[float] = None) -> Optional[AccountRecord]:
 		ts = time.time() if now is None else now
 		with self._lock:
@@ -816,6 +843,7 @@ class CookieKeeperService:
 		min_rotate_interval: float = 60.0,
 		jitter_seconds: float = 90.0,
 		recheck_interval: float = 1800.0,
+		app_probe_interval: float = 900.0,
 		confirm_probe_attempts: int = 3,
 		confirm_probe_delay: float = 3.0,
 		time_fn=time.time,
@@ -824,6 +852,7 @@ class CookieKeeperService:
 		self.store = store
 		self.transport = transport
 		self.recheck_interval = max(60.0, recheck_interval)
+		self.app_probe_interval = max(60.0, float(app_probe_interval))
 		self.rotate_interval = max(60.0, float(rotate_interval))
 		self.min_rotate_interval = max(1.0, float(min_rotate_interval))
 		self.jitter_seconds = max(0.0, float(jitter_seconds))
@@ -834,6 +863,7 @@ class CookieKeeperService:
 		self._account_locks: Dict[str, asyncio.Lock] = {}
 		self._next_rotate_at: Dict[str, float] = {}
 		self._recheck_failures: Dict[str, int] = {}
+		self._last_app_probe: Dict[str, float] = {}
 		self._bg_task: Optional[asyncio.Task] = None
 		self._stop_event = asyncio.Event()
 
@@ -938,6 +968,10 @@ class CookieKeeperService:
 			if res.new_psidts and res.new_psidts != rec.psidts:
 				updated = self.store.record_rotation_success(psid, res.new_psidts, now=now)
 				logger.info("账号 %s 1PSIDTS 轮换成功（version=%s）", rec.name, updated.version if updated else "?")
+				restricted = await self._detect_restriction(updated or rec, now=now)
+				if restricted is not None:
+					return {"psid_masked": mask_secret(psid), "action": "restricted",
+							"reason": restricted.last_error, "account": restricted}
 				return {"psid_masked": mask_secret(psid), "action": "rotated", "changed": True, "account": updated}
 			# 200 但没下发新值：会话可能已经死了（上游对失效会话也照回 200）。
 			# 必须探活复核，不能当成"轮换正常"，否则面板一直显示正常、网关却全是 401。
@@ -971,7 +1005,7 @@ class CookieKeeperService:
 				logger.warning("账号 %s %s", rec.name, reason)
 				return {"psid_masked": mask_secret(psid), "action": "unchanged", "reason": reason, "account": updated}
 			reason = f"1PSIDTS 未变化且 /app 确认未登录：{probe.detail}{osid_hint}"
-			updated = self.store.record_auth_failed(psid, reason, now=now)
+			updated = self._record_unusable(psid, probe, reason, now=now)
 			self._recheck_failures[psid] = 0
 			await self._alert(f"账号 {rec.name} 已停用", reason)
 			logger.error("账号 %s 登录已失效：%s", rec.name, reason)
@@ -1010,7 +1044,7 @@ class CookieKeeperService:
 			has_osid = bool(rec.extras.get("OSID") or rec.extras.get("__Secure-OSID"))
 			osid_hint = "" if has_osid else "（缺少 OSID，请导出完整 Cookie）"
 			reason = f"RotateCookies {res.status_code} 且 /app 确认未登录：{probe.detail}{osid_hint}"
-			updated = self.store.record_auth_failed(psid, reason, now=now)
+			updated = self._record_unusable(psid, probe, reason, now=now)
 			self._recheck_failures[psid] = 0
 			await self._alert(f"账号 {rec.name} 已停用", reason)
 			return {"psid_masked": mask_secret(psid), "action": "auth_failed", "reason": reason, "account": updated}
@@ -1020,6 +1054,52 @@ class CookieKeeperService:
 		updated = self.store.record_cooldown(psid, delay=delay, reason=reason, is_429=False, now=now)
 		logger.warning("账号 %s %s，冷却 %.0fs", rec.name, reason, delay)
 		return {"psid_masked": mask_secret(psid), "action": "cooldown", "reason": reason, "account": updated}
+
+	def _record_unusable(self, psid: str, probe: ProbeResult, reason: str, *, now: float) -> AccountRecord:
+		# 同样是「用不了」，被 Google 限制/停用和 Cookie 过期要分开：前者必须人工解锁
+		if is_restriction_url(probe.final_url):
+			return self.store.record_restricted(psid, f"Google 账号受限/停用：{reason}", now=now)
+		return self.store.record_auth_failed(psid, reason, now=now)
+
+	async def _detect_restriction(self, rec: AccountRecord, *, now: float) -> Optional[AccountRecord]:
+		# 轮换成功不代表账号可用：Google 停用/限制后 RotateCookies 照样回 200。
+		# 所以按间隔补一次 /app 探活，命中限制页就把账号转成运维态，停止出号。
+		last = self._last_app_probe.get(rec.psid, 0.0)
+		if now - last < self.app_probe_interval:
+			return None
+		self._last_app_probe[rec.psid] = now
+		probe = await self.transport.probe_app(rec.psid, rec.psidts, rec.extras)
+		if probe.email:
+			self.store.set_email(rec.psid, probe.email)
+		if probe.error is not None:
+			return None
+		if not is_restriction_url(probe.final_url):
+			return None
+		reason = f"Google 账号受限/停用：{probe.detail}"
+		updated = self.store.record_restricted(rec.psid, reason, now=now)
+		await self._alert(f"账号 {rec.name} 已转入运维态", reason)
+		logger.error("账号 %s %s，已停止出号，解锁后需手动启用", rec.name, reason)
+		return updated
+
+	async def enable_account(self, psid: str) -> Dict[str, Any]:
+		# 人工解锁后调用：只探活一次，通过就放回 active，否则保持运维态
+		async with self._lock_for(psid):
+			rec = self.store.get(psid)
+			if rec is None:
+				raise KeyError(f"账号不存在：{mask_secret(psid)}")
+			probe = await self.transport.probe_app(rec.psid, rec.psidts, rec.extras)
+			if probe.email:
+				self.store.set_email(psid, probe.email)
+			now = self._time_fn()
+			self._last_app_probe[psid] = now
+			if probe.authenticated:
+				updated = self.store.record_recovered(psid, "人工启用：探活通过", now=now)
+				self._recheck_failures.pop(psid, None)
+				await self._alert(f"账号 {rec.name} 已启用", "人工启用探活通过，重新参与轮换")
+				return {"psid_masked": mask_secret(psid), "action": "enabled", "account": updated}
+			reason = f"人工启用失败：{probe.detail or probe.error}"
+			updated = self.store.record_restricted(psid, reason, now=now)
+			return {"psid_masked": mask_secret(psid), "action": "restricted", "reason": reason, "account": updated}
 
 	async def probe_account(self, psid: str) -> ProbeResult:
 		rec = self.store.get(psid)
@@ -1032,6 +1112,9 @@ class CookieKeeperService:
 		now = self._time_fn()
 		results: List[Dict[str, Any]] = []
 		for rec in self.store.list_accounts(include_unhealthy=True):
+			if rec.status == "restricted":
+				# 被 Google 限制/停用的账号：不轮换、不自动恢复，等人工解锁后调 /enable
+				continue
 			if rec.status == "auth_failed":
 				# 单向状态会让一次误判永久废掉账号，所以失效号也要按间隔复查
 				if now - max(rec.last_checked_at, rec.last_alert_at) < self._recheck_interval_for(rec.psid):
@@ -1065,7 +1148,7 @@ class CookieKeeperService:
 				await self._alert(f"账号 {rec.name} 已恢复", "定期复核通过，重新参与轮换")
 				return {"psid_masked": mask_secret(psid), "action": "recovered", "account": updated}
 			if probe.error is None and (probe.redirected_login or probe.status_code in (401, 403)):
-				self.store.record_auth_failed(psid, f"复核仍未登录：{probe.detail}", now=now)
+				self._record_unusable(psid, probe, f"复核仍未登录：{probe.detail}", now=now)
 				self._recheck_failures[psid] = self._recheck_failures.get(psid, 0) + 1
 				return {"psid_masked": mask_secret(psid), "action": "auth_failed", "reason": probe.detail}
 			# 探活本身不可靠（网络/风控页）：保留原状态，等下一轮
@@ -1248,6 +1331,7 @@ def create_app(
 		rotate_interval = _env_float("COOKIE_ROTATE_INTERVAL", 570.0)
 		min_rotate = _env_float("COOKIE_MIN_ROTATE_INTERVAL", 60.0)
 		jitter_seconds = _env_float("COOKIE_ROTATE_JITTER", min(90.0, rotate_interval * 0.16))
+		app_probe_interval = _env_float("COOKIE_APP_PROBE_INTERVAL", 900.0)
 		store = CookieKeeperStore(default_state_file())
 		transport = CurlCffiKeeperTransport(proxy=proxy)
 		service = CookieKeeperService(
@@ -1256,6 +1340,7 @@ def create_app(
 			rotate_interval=rotate_interval,
 			min_rotate_interval=min_rotate,
 			jitter_seconds=jitter_seconds,
+			app_probe_interval=app_probe_interval,
 		)
 
 	@asynccontextmanager
@@ -1319,7 +1404,7 @@ button.primary{background:#1f4e8c;border-color:#2f6fc0}button.danger{background:
 table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:10px 8px;border-bottom:1px solid var(--line);vertical-align:top}
 th{color:var(--muted);font-weight:600;font-size:12px}
 .badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:12px;font-weight:600}
-.b-active{background:rgba(58,210,159,.15);color:var(--ok)}.b-cooldown{background:rgba(245,185,76,.15);color:var(--warn)}.b-auth_failed{background:rgba(255,107,120,.15);color:var(--err)}.b-standby{background:rgba(90,169,255,.15);color:var(--blue)}
+.b-active{background:rgba(58,210,159,.15);color:var(--ok)}.b-cooldown{background:rgba(245,185,76,.15);color:var(--warn)}.b-auth_failed{background:rgba(255,107,120,.15);color:var(--err)}.b-restricted{background:rgba(190,120,255,.18);color:#c79bff}.b-standby{background:rgba(90,169,255,.15);color:var(--blue)}
 .actions{display:flex;gap:6px;flex-wrap:wrap}.actions button{padding:4px 8px;font-size:12px}
 .msg{padding:8px 12px;border-radius:8px;display:none}.msg.show{display:block}.msg.ok{background:rgba(58,210,159,.15);color:var(--ok)}.msg.err{background:rgba(255,107,120,.15);color:var(--err)}
 .form-grid{display:grid;grid-template-columns:1fr 180px 150px;gap:8px;margin-top:8px}@media(max-width:720px){.form-grid{grid-template-columns:1fr}}
@@ -1391,7 +1476,7 @@ async function refreshAll(){
   const h = await fetch('/health').then(r=>r.json()).catch(()=>null);
   if(!h){ showMsg('无法连接 /health', false); return; }
   document.getElementById('stats').innerHTML = [
-    ['总账号', h.total], ['正常 active', h.active], ['冷却 cooldown', h.cooldown], ['已失效 auth_failed', h.auth_failed], ['纯挂机 standby', h.standby||0]
+    ['总账号', h.total], ['正常 active', h.active], ['冷却 cooldown', h.cooldown], ['已失效 auth_failed', h.auth_failed], ['运维中 restricted', h.restricted||0], ['纯挂机 standby', h.standby||0]
   ].map(([k,v])=>'<div class="stat"><span class="muted">'+k+'</span><b>'+v+'</b></div>').join('');
   let list = h.accounts || [];
   const full = await fetch('/v1/cookies?include_unhealthy=true&include_standby=true', {headers: hdrs()}).then(r=>r.ok?r.json():null).catch(()=>null);
@@ -1411,6 +1496,7 @@ async function refreshAll(){
       '<div class="actions">'
       +'<button onclick="act(\''+esc(ps)+'\',\'/rotate?force=true\')">立即轮换</button>'
       +'<button onclick="act(\''+esc(ps)+'\',\'/recheck\')">重新探活</button>'
+      +'<button onclick="act(\''+esc(ps)+'\',\'/enable\')">启用</button>'
       +'<button onclick="act(\''+esc(ps)+'\',\'/standby\',{standby:'+(a.standby?'false':'true')+'})">'+(a.standby?'恢复出号':'设纯挂机')+'</button>'
       +'<button onclick="renameLabel(\''+esc(ps)+'\',\''+esc(a.label)+'\')">改备注</button>'
       +'<button class="danger" onclick="if(confirm(\'确定删除？\'))act(\''+esc(ps)+'\',\'\')">删除</button>'
@@ -1450,6 +1536,7 @@ refreshAll(); setInterval(refreshAll, 15000);
 			"active": sum(1 for a in accounts if a.status == "active"),
 			"cooldown": sum(1 for a in accounts if a.status == "cooldown"),
 			"auth_failed": sum(1 for a in accounts if a.status == "auth_failed"),
+			"restricted": sum(1 for a in accounts if a.status == "restricted"),
 			"standby": sum(1 for a in accounts if a.standby),
 			"state_file": str(service.store.state_file),
 			"accounts": [_serialize_account(a, include_secrets=False) for a in accounts],
@@ -1582,6 +1669,18 @@ refreshAll(); setInterval(refreshAll, 15000);
 		account = result.pop("account", None)
 		if account is not None:
 			result["account"] = account.to_public_dict(include_secrets=False)
+		return result
+
+	@app.post("/v1/cookies/{psid}/enable", dependencies=[Depends(_verify_token)])
+	async def enable_cookie(psid: str):
+		# 人工解锁后启用：探活通过就恢复出号，否则继续保持运维态
+		try:
+			result = await service.enable_account(psid)
+		except KeyError as exc:
+			raise HTTPException(status_code=404, detail=str(exc)) from exc
+		account = result.pop("account", None)
+		if account is not None:
+			result["account"] = account.to_public_dict(include_secrets=True)
 		return result
 
 	@app.post("/v1/cookies/{psid}/recheck", dependencies=[Depends(_verify_token)])

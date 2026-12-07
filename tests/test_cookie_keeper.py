@@ -644,3 +644,53 @@ def test_upsert_cookie_only_touches_target_slot():
 		assert slot_c.client.closed is False
 
 	asyncio.run(_run())
+
+
+def test_rotation_success_detects_google_restriction_and_enters_maintenance(tmp_path):
+	now = [1000.0]
+	store = CookieKeeperStore(str(tmp_path / "state.json"))
+	store.upsert(psid="psid-1", psidts="ts-1", extras={"OSID": "osid-1"}, label="a")
+	transport = _FakeTransport()
+	svc = CookieKeeperService(store, transport, time_fn=lambda: now[0], app_probe_interval=0.0)
+
+	# RotateCookies 成功下发新 1PSIDTS，但 /app 跳到了 Google 账号限制页
+	transport.rotate_results = [RotateHttpResult(status_code=200, new_psidts="ts-2")]
+	transport.probe_results = [ProbeResult(
+		status_code=200, authenticated=False, has_snlm0e=True, redirected_login=True,
+		detail="被重定向到 Google 账号限制页（疑似停用/受限）",
+		final_url="https://accounts.google.com/v3/signin/identifier?continue=https://myaccount.google.com/restrictions/280",
+	)]
+	res = asyncio.run(svc.rotate_account("psid-1"))
+	assert res["action"] == "restricted"
+	rec = store.get("psid-1")
+	assert rec.status == "restricted"
+	assert "受限/停用" in rec.last_error
+
+	# 运维态不再参与轮换，也不会被巡检自动恢复
+	now[0] += 10_000
+	assert asyncio.run(svc.tick_once()) == []
+	assert store.get("psid-1").status == "restricted"
+
+
+def test_enable_after_unlock_restores_account_only_when_probe_passes(tmp_path):
+	now = [1000.0]
+	store = CookieKeeperStore(str(tmp_path / "state.json"))
+	store.upsert(psid="psid-1", psidts="ts-1", extras={}, label="a")
+	store.record_restricted("psid-1", "Google 账号受限/停用", now=now[0])
+	transport = _FakeTransport()
+	svc = CookieKeeperService(store, transport, time_fn=lambda: now[0])
+
+	# 还没解锁：启用失败，保持运维态
+	transport.probe_results = [ProbeResult(
+		status_code=200, authenticated=False, redirected_login=True, detail="被重定向到 Google 账号限制页",
+		final_url="https://accounts.google.com/v3/signin/identifier?continue=https://myaccount.google.com/restrictions/280",
+	)]
+	still = asyncio.run(svc.enable_account("psid-1"))
+	assert still["action"] == "restricted"
+	assert store.get("psid-1").status == "restricted"
+
+	# 人工解锁后：探活通过 -> 恢复 active
+	transport.probe_results = [ProbeResult(status_code=200, authenticated=True, has_snlm0e=True)]
+	ok = asyncio.run(svc.enable_account("psid-1"))
+	assert ok["action"] == "enabled"
+	assert store.get("psid-1").status == "active"
