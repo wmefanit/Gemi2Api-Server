@@ -278,6 +278,33 @@ def load_extra_cookies() -> dict:
 	return extras
 
 
+_GEMINI_HOST_ONLY_COOKIES = frozenset({"OSID", "__Secure-OSID", "COMPASS"})
+
+
+def cookie_domain_for_name(name: str) -> str:
+	"""OSID/__Secure-OSID/COMPASS 是 gemini.google.com 专属 Cookie；若挂在 .google.com 下，
+	上游下发新的 gemini.google.com Set-Cookie 时 jar 会同时保留新旧两份，触发 401。
+	"""
+	return "gemini.google.com" if name in _GEMINI_HOST_ONLY_COOKIES else ".google.com"
+
+
+def apply_extra_cookies(client: Any, extras: Optional[Dict[str, str]]) -> None:
+	"""按正确作用域把额外 cookie 写入 GeminiClient（兼容真实 Cookies jar 与测试假对象）。"""
+	cleaned = {str(k): str(v) for k, v in (extras or {}).items() if k and v}
+	if not cleaned:
+		return
+	jar = getattr(client, "cookies", None)
+	setter = getattr(jar, "set", None)
+	if callable(setter):
+		try:
+			for name, value in cleaned.items():
+				setter(name, value, domain=cookie_domain_for_name(name), path="/", secure=True)
+			return
+		except TypeError:
+			pass
+	client.cookies = cleaned
+
+
 def quota_view(client: Any) -> Optional[Dict[str, Any]]:
 	"""把 gemini-webapi 客户端的额度/套餐信息压成管理面板能直接渲染的结构。
 
@@ -1813,7 +1840,7 @@ class CookiePool:
 							merged_extras.update(slot.extras)
 						if merged_extras:
 							# 整段 Cookie 里的 OSID / __Secure-OSID / SID 等：多账号会话靠它们选中登录态
-							client.cookies = merged_extras
+							apply_extra_cookies(client, merged_extras)
 						# gemini_webapi 只在 init 成功后才使用 timeout，init 本身卡住（如握手/重定向挂起）时会无限等待，
 						# 这里在外层兜一个总超时，超时按普通初始化失败处理，继续尝试下一个 1PSIDTS 来源。
 						# 注意不能把短 init_timeout 直接传给 client.init(timeout=...)，否则 curl_cffi 的

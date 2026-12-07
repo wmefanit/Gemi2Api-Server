@@ -280,7 +280,8 @@ class CurlCffiKeeperTransport:
 		jar.set("__Secure-1PSIDTS", psidts, domain=".google.com", path="/", secure=True)
 		for key, val in (extras or {}).items():
 			if key and val and key not in ("__Secure-1PSID", "__Secure-1PSIDTS"):
-				jar.set(key, val, domain=".google.com", path="/", secure=True)
+				dom = "gemini.google.com" if key in ("OSID", "__Secure-OSID", "COMPASS") else ".google.com"
+				jar.set(key, val, domain=dom, path="/", secure=True)
 		try:
 			async with self._build_session() as session:
 				session.cookies.update(jar)

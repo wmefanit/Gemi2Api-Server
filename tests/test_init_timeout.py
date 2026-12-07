@@ -277,3 +277,36 @@ def test_slot_explicit_state_machine_and_snapshot(monkeypatch):
 	assert slot.state()[0] == SlotState.READY
 	slot.keeper_excluded = True
 	assert slot.state()[0] == SlotState.DISABLED
+
+
+def test_apply_extra_cookies_routes_host_only_gemini_cookies():
+	from curl_cffi.requests import Cookies
+	from cookie_pool import apply_extra_cookies
+
+	class _JarClient:
+		def __init__(self):
+			self.cookies = Cookies()
+			self.cookies.set("__Secure-1PSID", "psid-1", domain=".google.com", secure=True)
+
+	client = _JarClient()
+	apply_extra_cookies(
+		client,
+		{
+			"OSID": "osid-old",
+			"__Secure-OSID": "sosid-old",
+			"COMPASS": "compass-old",
+			"SID": "sid-1",
+			"SIDCC": "sidcc-1",
+		},
+	)
+	by_name = {c.name: (c.domain, c.value) for c in client.cookies.jar}
+	assert by_name["OSID"] == ("gemini.google.com", "osid-old")
+	assert by_name["__Secure-OSID"] == ("gemini.google.com", "sosid-old")
+	assert by_name["COMPASS"] == ("gemini.google.com", "compass-old")
+	assert by_name["SID"] == (".google.com", "sid-1")
+	assert by_name["SIDCC"] == (".google.com", "sidcc-1")
+
+	# 上游 Set-Cookie: OSID=...; Domain=gemini.google.com 应原地覆盖，不能留下新旧两份
+	client.cookies.set("OSID", "osid-new", domain="gemini.google.com", path="/", secure=True)
+	osids = [c.value for c in client.cookies.jar if c.name == "OSID"]
+	assert osids == ["osid-new"]

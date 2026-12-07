@@ -1442,7 +1442,7 @@ async def _fetch_quota_for_credentials(
 	if not psid or not psidts:
 		return None
 
-	from cookie_pool import load_extra_cookies
+	from cookie_pool import apply_extra_cookies, load_extra_cookies
 
 	drop_sdk_cookie_cache(psid)
 	reuse_target = _QUOTA_REUSE_SLOT.get()
@@ -1455,7 +1455,7 @@ async def _fetch_quota_for_credentials(
 		if slot_extras:
 			extras.update(slot_extras)
 		if extras:
-			client.cookies = extras
+			apply_extra_cookies(client, extras)
 		use_auto_refresh = bool(reuse_pool is not None and getattr(reuse_pool, "keeper_client", None) is None)
 		req_timeout = (
 			max(float(getattr(reuse_pool, "init_timeout", 45.0)), float(getattr(reuse_pool, "stall_timeout", 45.0)) * 3.0, 180.0)
