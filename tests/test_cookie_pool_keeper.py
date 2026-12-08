@@ -962,3 +962,114 @@ def test_pool_excludes_restricted_account_until_reenabled():
 			lease.release()
 
 	assert asyncio.run(recover()).psid == "psid-1"
+
+
+def test_unauthenticated_probe_success_resets_account_status_to_available():
+	pool = CookiePool([CookieEntry("psid-1", "ts-1", "acc1")])
+
+	class _Client:
+		account_status = type("S", (), {"name": "UNAUTHENTICATED"})()
+
+		async def _fetch_quota(self):
+			return None
+
+	client = _Client()
+	assert asyncio.run(pool._session_dead(client)) is False
+	assert client.account_status.name == "AVAILABLE"
+
+
+def test_pool_init_timeout_detects_restriction_and_reports_to_keeper():
+	calls = []
+	remote = {"psid": "psid-1", "psidts": "ts-1", "label": "a1", "status": "active", "version": 1}
+
+	def handler(method, url, kwargs):
+		calls.append((method, url, kwargs.get("json")))
+		if method == "GET" and url.endswith("/v1/cookies"):
+			return _MockResponse(200, {"accounts": [dict(remote)]})
+		if url.endswith("/report_restricted"):
+			remote.update({"status": "restricted", "version": 2, "last_error": "Google 账号受限/停用"})
+			return _MockResponse(200, {
+				"action": "restricted",
+				"account": dict(remote),
+			})
+		return _MockResponse(404, {})
+
+	class _TimeoutClient:
+		def __init__(self, psid, psidts, proxy=None):
+			self.cookies = {}
+
+		async def init(self, **kw):
+			raise TimeoutError("client.init 超过 90s 未完成")
+
+		async def close(self):
+			return None
+
+	keeper = CookieKeeperClient("http://127.0.0.1:18089", http_client_factory=lambda: _FakeAsyncHttp(handler))
+	pool = CookiePool([CookieEntry("psid-1", "ts-1", "a1")], keeper_client=keeper, client_factory=_TimeoutClient, cooldown_wait=0.0)
+
+	async def _probe(slot, psidts):
+		return "被重定向到 Google 账号限制页（疑似停用/受限）"
+
+	pool._restriction_probe = _probe
+
+	async def run():
+		with pytest.raises(CookiePoolUnauthenticated):
+			await pool.acquire()
+		await asyncio.sleep(0.05)
+
+	asyncio.run(run())
+	assert any(u.endswith("/psid-1/report_restricted") for _, u, _ in calls)
+	assert pool.slots[0].keeper_status == "restricted"
+	assert pool.slots[0].auth_failed is True
+
+
+def test_slot_apply_keeper_account_blocks_stale_version_rollback():
+	from cookie_keeper_client import KeeperAccount
+	from cookie_pool import ClientSlot
+
+	slot = ClientSlot(CookieEntry("psid-1", "ts-1", "a1"), 0)
+	slot.apply_keeper_account(KeeperAccount(psid="psid-1", psidts="ts-2", status="restricted", version=5, last_error="受限"))
+	assert slot.is_restricted() is True
+	assert slot.is_probe_eligible() is False
+
+	# 低版本或同版本 active 快照不得回滚 restricted
+	changed, _, _ = slot.apply_keeper_account(KeeperAccount(psid="psid-1", psidts="ts-1", status="active", version=4))
+	assert changed is False
+	assert slot.is_restricted() is True
+	assert slot.auth_failed is True
+
+	changed_eq, _, _ = slot.apply_keeper_account(KeeperAccount(psid="psid-1", psidts="ts-2", status="active", version=5))
+	assert changed_eq is False
+	assert slot.is_restricted() is True
+
+	# 严格更高版本（人工启用后 version 递增）才可恢复
+	slot.apply_keeper_account(KeeperAccount(psid="psid-1", psidts="ts-2", status="active", version=6))
+	assert slot.is_restricted() is False
+	assert slot.auth_failed is False
+	assert slot.is_probe_eligible() is True
+
+
+def test_fetch_all_slot_quotas_skips_restricted_and_excluded_slots(monkeypatch):
+	import main as gw_main
+
+	pool = CookiePool([
+		CookieEntry("psid-ok", "ts-1", "ok"),
+		CookieEntry("psid-res", "ts-2", "res"),
+		CookieEntry("psid-auth", "ts-3", "auth"),
+		CookieEntry("psid-std", "ts-4", "std"),
+	])
+	pool.slots[1].mark_restricted("Google 账号受限")
+	pool.slots[2].keeper_status = "auth_failed"
+	pool.slots[2].auth_failed = True
+	pool.slots[3].keeper_excluded = True
+
+	probed = []
+
+	async def _fake_fetch(psid, psidts, extras=None):
+		probed.append(psid)
+		return {"tier": "Free", "windows": []}
+
+	monkeypatch.setattr(gw_main, "_fetch_quota_for_credentials", _fake_fetch)
+	ok_count = asyncio.run(gw_main.fetch_all_slot_quotas(pool))
+	assert ok_count == 1
+	assert probed == ["psid-ok"]

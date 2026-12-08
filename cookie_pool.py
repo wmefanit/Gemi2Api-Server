@@ -42,7 +42,13 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set
 
 from gemini_webapi import GeminiClient
+from gemini_webapi.constants import AccountStatus
 from gemini_webapi.exceptions import AuthError, TemporarilyBlockedError, UsageLimitExceededError
+from google_session import (
+	cookie_domain_for_name,
+	is_restriction_url,
+	probe_gemini_app,
+)
 
 try:
 	from curl_cffi.curl import CurlError as CurlError
@@ -278,14 +284,7 @@ def load_extra_cookies() -> dict:
 	return extras
 
 
-_GEMINI_HOST_ONLY_COOKIES = frozenset({"OSID", "__Secure-OSID", "COMPASS"})
-
-
-def cookie_domain_for_name(name: str) -> str:
-	"""OSID/__Secure-OSID/COMPASS 是 gemini.google.com 专属 Cookie；若挂在 .google.com 下，
-	上游下发新的 gemini.google.com Set-Cookie 时 jar 会同时保留新旧两份，触发 401。
-	"""
-	return "gemini.google.com" if name in _GEMINI_HOST_ONLY_COOKIES else ".google.com"
+KEEPER_UNUSABLE_STATUSES = frozenset({"auth_failed", "restricted"})
 
 
 def apply_extra_cookies(client: Any, extras: Optional[Dict[str, str]]) -> None:
@@ -394,6 +393,10 @@ class QuotaExhaustedError(RuntimeError):
 
 def _is_unauthenticated(client: Any) -> bool:
 	return getattr(getattr(client, "account_status", None), "name", None) == "UNAUTHENTICATED"
+
+
+def _is_restriction_url(url: str) -> bool:
+	return is_restriction_url(url)
 
 
 def mask_secret(value: str, keep: int = 4) -> str:
@@ -1134,7 +1137,7 @@ class ClientSlot:
 		if quota_until > 0.0:
 			reason = "quota_reserve" if self._quota_reserve_protected_until >= quota_until else "quota_exhausted"
 			return SlotState.QUOTA_EXHAUSTED, reason, quota_until
-		if self.auth_failed or self.keeper_status in ("auth_failed", "restricted"):
+		if self.is_unusable():
 			# restricted 是 Keeper 判定的「Google 侧限制/停用」，和失效一样停止出号
 			return SlotState.AUTH_FAILED, self.keeper_status or "auth_failed", (self.cooldown_until if self.cooldown_until > ts else 0.0)
 		if self.cooldown_until > ts:
@@ -1144,6 +1147,86 @@ class ClientSlot:
 		if self.client is not None:
 			return SlotState.READY, "ready", 0.0
 		return SlotState.COLD, "cold", 0.0
+
+	def is_restricted(self) -> bool:
+		return self.keeper_status == "restricted"
+
+	def is_unusable(self) -> bool:
+		return self.auth_failed or self.keeper_status in KEEPER_UNUSABLE_STATUSES
+
+	def is_probe_eligible(self) -> bool:
+		"""是否允许参与主动拉额度、保活等后台探测。"""
+		return not self.keeper_excluded and not self.is_unusable()
+
+	def mark_restricted(self, reason: str, *, cooldown_until: float = 0.0, version: Optional[int] = None) -> None:
+		self.keeper_status = "restricted"
+		self.auth_failed = True
+		if cooldown_until > self.cooldown_until:
+			self.cooldown_until = cooldown_until
+		if version is not None and version > self.keeper_version:
+			self.keeper_version = version
+		if reason:
+			self.last_error = reason
+
+	def apply_keeper_account(self, acc: Any, now: Optional[float] = None) -> tuple[bool, bool, bool]:
+		"""应用 Keeper 账号快照（带单调版本防旧快照回滚）。
+
+		返回 ``(changed, cred_changed, became_unusable)``。
+		"""
+		now_ts = time.time() if now is None else float(now)
+		incoming_version = int(getattr(acc, "version", 0) or 0)
+		# 旧快照不得覆盖新状态（特别是刚转入 restricted 运维态后，异步回落的旧 active 响应）
+		if incoming_version < self.keeper_version:
+			return False, False, False
+		if self.is_restricted() and acc.status != "restricted" and incoming_version <= self.keeper_version:
+			return False, False, False
+
+		changed = False
+		new_label = acc.label or self.entry.label
+		cred_changed = (
+			acc.psidts != self.entry.psidts
+			or dict(acc.extras or {}) != self.extras
+			or new_label != self.entry.label
+		)
+		if cred_changed:
+			old_psidts = self.entry.psidts
+			self.entry = CookieEntry(acc.psid, acc.psidts, new_label)
+			self.extras = dict(acc.extras or {})
+			if acc.psidts != old_psidts and self.client is not None and not _is_unauthenticated(self.client):
+				_update_client_psidts(self.client, acc.psidts)
+			changed = True
+
+		self.keeper_version = incoming_version
+		self.keeper_status = acc.status
+		if acc.tier and acc.tier != self.tier:
+			self.tier = acc.tier
+		if acc.tier_label and acc.tier_label != self.tier_label:
+			self.tier_label = acc.tier_label
+		if acc.email and acc.email != self.email:
+			self.email = acc.email
+
+		became_unusable = False
+		if acc.status in KEEPER_UNUSABLE_STATUSES:
+			self.auth_failed = True
+			self.last_error = acc.last_error or (
+				"Cookie Keeper 报告账号受限/停用" if acc.status == "restricted" else "Cookie Keeper 报告登录已失效"
+			)
+			became_unusable = True
+		elif acc.status == "active" and (self.auth_failed or cred_changed):
+			self.mark_healthy()
+
+		for bucket, until in (getattr(acc, "bucket_cooldowns", None) or {}).items():
+			if until > now_ts and until > self.quota_cooldown_until.get(bucket, 0.0):
+				self.quota_cooldown_until[bucket] = until
+				self.quota_cooldown_set_at[bucket] = now_ts
+				logger.info(
+					"账号 %s 从 Keeper 同步冷却（bucket=%s，%.0fs 后恢复）",
+					_slot_log_name(self),
+					bucket,
+					max(0.0, until - now_ts),
+				)
+				changed = True
+		return changed, cred_changed, became_unusable
 
 	def available(self, now: Optional[float] = None, quota_bucket: Optional[str] = None) -> bool:
 		ts = time.time() if now is None else float(now)
@@ -1366,50 +1449,14 @@ class CookiePool:
 					slot.last_error = ""
 				updated += 1
 
-			new_label = acc.label or slot.entry.label
-			cred_changed = (
-				acc.psidts != slot.entry.psidts
-				or dict(acc.extras or {}) != slot.extras
-				or new_label != slot.entry.label
-			)
-			if cred_changed:
-				old_psidts = slot.entry.psidts
-				slot.entry = CookieEntry(acc.psid, acc.psidts, new_label)
-				slot.extras = dict(acc.extras or {})
-				if acc.psidts != old_psidts and slot.client is not None and not _is_unauthenticated(slot.client):
-					_update_client_psidts(slot.client, acc.psidts)
+			changed, _, became_unusable = slot.apply_keeper_account(acc)
+			if changed:
 				updated += 1
-
-			slot.keeper_version = acc.version
-			slot.keeper_status = acc.status
-			if acc.tier and acc.tier != slot.tier:
-				slot.tier = acc.tier
-			if acc.tier_label and acc.tier_label != slot.tier_label:
-				slot.tier_label = acc.tier_label
-			if acc.email and acc.email != slot.email:
-				slot.email = acc.email
-			if acc.status in ("auth_failed", "restricted"):
-				slot.auth_failed = True
-				slot.last_error = acc.last_error or (
-					"Cookie Keeper 报告账号受限/停用" if acc.status == "restricted" else "Cookie Keeper 报告登录已失效")
+			if became_unusable:
 				stale = slot.client
 				if stale is not None:
 					slot.client = None
 					_schedule_close(stale)
-			elif acc.status == "active" and (slot.auth_failed or cred_changed):
-				slot.mark_healthy()
-			now_ts = time.time()
-			for bucket, until in (getattr(acc, "bucket_cooldowns", None) or {}).items():
-				if until > now_ts and until > slot.quota_cooldown_until.get(bucket, 0.0):
-					slot.quota_cooldown_until[bucket] = until
-					slot.quota_cooldown_set_at[bucket] = now_ts
-					logger.info(
-						"账号 %s 从 Keeper 同步冷却（bucket=%s，%.0fs 后恢复）",
-						_slot_log_name(slot),
-						bucket,
-						max(0.0, until - now_ts),
-					)
-					updated += 1
 		return updated
 
 	async def upsert_cookie(
@@ -1468,7 +1515,7 @@ class CookiePool:
 			rebuilt: List[str] = []
 			now = time.time()
 			for slot in self.slots:
-				if slot.keeper_status in ("auth_failed", "restricted"):
+				if not slot.is_probe_eligible():
 					continue
 				client = slot.client
 				if client is not None:
@@ -1816,7 +1863,7 @@ class CookiePool:
 
 			if self.keeper_client is not None:
 				await self.sync_from_keeper()
-				if slot.keeper_status in ("auth_failed", "restricted"):
+				if slot.is_unusable():
 					slot.auth_failed = True
 					raise CookiePoolUnauthenticated(slot.last_error or f"账号 {slot.entry.name} 当前不可用")
 
@@ -1894,6 +1941,13 @@ class CookiePool:
 						logger.warning("账号 %s 用 %s 1PSIDTS 初始化失败：%s", _slot_log_name(slot), source, e)
 						if client is not None:
 							await _safe_close(client)
+						if isinstance(e, (TimeoutError, AuthError)):
+							restricted_detail = await self._probe_restriction_on_app(slot, psidts)
+							if restricted_detail:
+								reason = f"Google 账号受限/停用：{restricted_detail}"
+								slot.mark_restricted(reason, cooldown_until=time.time() + self.cooldown_max)
+								await self._report_restricted_to_keeper(slot, reason)
+								raise CookiePoolUnauthenticated(reason) from e
 
 			error_type = CookiePoolUnauthenticated if isinstance(last_error, AuthError) else CookiePoolUnavailable
 			raise error_type(f"账号 {slot.entry.name} 初始化失败：{last_error}") from last_error
@@ -1926,6 +1980,8 @@ class CookiePool:
 			return True
 		try:
 			await asyncio.wait_for(probe(), timeout=20)
+			if hasattr(client, "account_status"):
+				client.account_status = AccountStatus.AVAILABLE
 			logger.info("账号状态显示未登录，但鉴权调用成功，按会话有效处理")
 			return False
 		except AuthError:
@@ -2037,7 +2093,7 @@ class CookiePool:
 		now = time.time()
 		gaps = []
 		for slot in self.slots:
-			if slot.entry.psid in exclude or not slot.can_serve(requires_paid, requires_free=requires_free):
+			if slot.entry.psid in exclude or slot.keeper_excluded or slot.is_unusable() or not slot.can_serve(requires_paid, requires_free=requires_free):
 				continue
 			until = max(slot.cooldown_until, slot.quota_cooldown_for(quota_bucket, now))
 			gaps.append(until - now)
@@ -2120,7 +2176,8 @@ class CookiePool:
 			dropped = "，已丢弃会话待重建"
 			_schedule_close(client)
 		if slot.auth_failed and self.keeper_client is not None and getattr(slot, "slot_kind", "gemini_web") == "gemini_web":
-			self._schedule_keeper_auth_report(slot, slot.last_error)
+			if not slot.is_restricted():
+				self._schedule_keeper_auth_report(slot, slot.last_error)
 
 		logger.warning(
 			"账号 %s 失败第 %s 次，%s%s（%s）",
@@ -2168,18 +2225,41 @@ class CookiePool:
 				return
 			if updated_acc is None:
 				return
-			slot.keeper_version = updated_acc.version
-			slot.keeper_status = updated_acc.status
-			if updated_acc.status == "active" and updated_acc.psidts and updated_acc.psidts != slot.entry.psidts:
-				slot.entry = CookieEntry(updated_acc.psid, updated_acc.psidts, updated_acc.label or slot.entry.label)
-				slot.extras = dict(updated_acc.extras or {})
-				slot.mark_healthy()
-			elif updated_acc.status == "auth_failed":
-				slot.auth_failed = True
-				if updated_acc.last_error:
-					slot.last_error = updated_acc.last_error
+			slot.apply_keeper_account(updated_acc)
 
 		loop.create_task(_notify())
+
+	async def _probe_restriction_on_app(self, slot: ClientSlot, psidts: str) -> Optional[str]:
+		"""init 超时或鉴权失败时，快速探测 /app 是否跳往 Google 账号限制页。"""
+		custom_probe = getattr(self, "_restriction_probe", None)
+		if custom_probe is not None:
+			try:
+				return await custom_probe(slot, psidts)
+			except Exception:
+				return None
+		if self.client_factory is not None or self.keeper_client is None:
+			return None
+		merged_extras = dict(self.extra_cookies)
+		if slot.extras:
+			merged_extras.update(slot.extras)
+		res = await probe_gemini_app(slot.entry.psid, psidts, merged_extras, proxy=self.proxy, timeout=10.0)
+		if res.error is None and res.restricted:
+			return res.detail or "被重定向到 Google 账号限制页（疑似停用/受限）"
+		return None
+
+	async def _report_restricted_to_keeper(self, slot: ClientSlot, reason: str) -> None:
+		if self.keeper_client is None or getattr(slot, "slot_kind", "gemini_web") != "gemini_web":
+			return
+		reporter = getattr(self.keeper_client, "report_restricted", None)
+		if reporter is None:
+			return
+		try:
+			updated_acc = await reporter(slot.entry.psid, reason=reason)
+		except Exception:
+			return
+		if updated_acc is None:
+			return
+		slot.apply_keeper_account(updated_acc)
 
 	def snapshot(self, recent_sessions: Optional[Dict[str, int]] = None) -> List[Dict[str, Any]]:
 		"""给管理面板用的账号状态快照。"""

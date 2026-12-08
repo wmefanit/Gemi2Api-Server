@@ -694,3 +694,70 @@ def test_enable_after_unlock_restores_account_only_when_probe_passes(tmp_path):
 	ok = asyncio.run(svc.enable_account("psid-1"))
 	assert ok["action"] == "enabled"
 	assert store.get("psid-1").status == "active"
+
+
+def test_restricted_cannot_be_washed_back_by_report_auth_failed_or_force_rotate(tmp_path):
+	now = [1000.0]
+	store = CookieKeeperStore(str(tmp_path / "state.json"))
+	store.upsert(psid="psid-1", psidts="ts-1", extras={"OSID": "osid-1"}, label="a")
+	store.record_restricted("psid-1", "Google 账号受限/停用：被重定向到 Google 账号限制页", now=now[0])
+	transport = _FakeTransport()
+	svc = CookieKeeperService(store, transport, time_fn=lambda: now[0])
+
+	r1 = asyncio.run(svc.report_auth_failed("psid-1", "401"))
+	assert r1["action"] == "restricted"
+	assert store.get("psid-1").status == "restricted"
+	assert transport.rotate_calls == []
+
+	r2 = asyncio.run(svc.rotate_account("psid-1", force=True))
+	assert r2["action"] == "restricted"
+	assert store.get("psid-1").status == "restricted"
+	assert transport.rotate_calls == []
+
+
+def test_report_restricted_endpoint_marks_restricted_immediately(tmp_path, monkeypatch):
+	monkeypatch.setenv("COOKIE_SERVICE_TOKEN", "secret")
+	store = CookieKeeperStore(str(tmp_path / "state.json"))
+	store.upsert(psid="psid-1", psidts="ts-1", extras={}, label="a")
+	transport = _FakeTransport()
+	svc = CookieKeeperService(store, transport)
+	app = create_app(svc, enable_background=False, seed_on_startup=False)
+	client = TestClient(app)
+
+	resp = client.post(
+		"/v1/cookies/psid-1/report_restricted",
+		headers={"Authorization": "Bearer secret"},
+		json={"reason": "被重定向到 Google 账号限制页"},
+	)
+	assert resp.status_code == 200
+	data = resp.json()
+	assert data["action"] == "restricted"
+	assert data["account"]["status"] == "restricted"
+	assert store.get("psid-1").status == "restricted"
+
+
+def test_store_state_matrix_protects_restricted_from_non_manual_writes(tmp_path):
+	store = CookieKeeperStore(str(tmp_path / "state.json"))
+	store.upsert(psid="psid-1", psidts="ts-1", extras={}, label="a")
+	restricted = store.record_restricted("psid-1", "Google 账号受限/停用：/restrictions", now=100.0)
+	assert restricted.status == "restricted"
+	v_restricted = restricted.version
+
+	# 所有后台写回路径都不得冲掉 restricted 状态或错误信息
+	for fn in (
+		lambda: store.record_rotation_success("psid-1", "ts-new", now=110.0),
+		lambda: store.record_rotation_unchanged("psid-1", "unchanged", now=120.0),
+		lambda: store.record_cooldown("psid-1", delay=60.0, reason="429", is_429=True, now=130.0),
+		lambda: store.record_auth_failed("psid-1", "401", now=140.0),
+		lambda: store.record_recovered("psid-1", "auto recheck", now=150.0),
+	):
+		rec = fn()
+		assert rec.status == "restricted"
+		assert rec.psidts == "ts-1"
+		assert "restrictions" in rec.last_error
+		assert rec.version == v_restricted
+
+	# 只有显式 allow_from_restricted=True（人工启用）才可恢复并递增 version
+	enabled = store.record_recovered("psid-1", "人工启用：探活通过", now=160.0, allow_from_restricted=True)
+	assert enabled.status == "active"
+	assert enabled.version > v_restricted

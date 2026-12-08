@@ -355,3 +355,23 @@ class CookieKeeperClient:
 		except Exception as exc:
 			self.last_error = str(exc)[:300]
 			return None
+
+	async def report_restricted(self, psid: str, reason: str = "") -> Optional[KeeperAccount]:
+		"""通知 Cookie Keeper 账号被 Google 限制/停用，立即转入运维态。"""
+		if not psid:
+			return None
+		try:
+			async with self._make_http_client() as client:
+				resp = await client.post(
+					f"{self.base_url}/v1/cookies/{quote(psid, safe='')}/report_restricted",
+					headers=self._headers(),
+					json={"reason": (reason or "")[:300]},
+				)
+				resp.raise_for_status()
+				data = resp.json()
+			self.reachable = True
+			raw_acc = data.get("account") if isinstance(data, dict) else None
+			return KeeperAccount.from_dict(raw_acc) if isinstance(raw_acc, dict) else None
+		except Exception as exc:
+			self.last_error = str(exc)[:300]
+			return None

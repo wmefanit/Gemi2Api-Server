@@ -27,9 +27,9 @@ from dotenv import load_dotenv
 # 加载 .env 文件
 load_dotenv(Path(__file__).parent / ".env")
 
-import httpx
 import numpy as np
 import yaml
+from curl_cffi.requests.exceptions import HTTPError as CurlHTTPError
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
@@ -54,6 +54,11 @@ from cookie_pool import (
 	load_extra_cookies,
 	mask_secret,
 	quota_bucket_for_spec,
+)
+from google_session import (
+	CHROME_145_USER_AGENT,
+	build_chrome_session,
+	build_google_cookie_jar,
 )
 from gemini_markdown import LinkLabelStream, repair_link_labels
 from gemini_models import (
@@ -368,7 +373,6 @@ AUTH_FAILURE_TEXT_PATTERNS = (
 	"log in",
 	"logged in",
 )
-DEFAULT_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36 Edg/144.0.0.0"
 
 os.environ.setdefault("GEMINI_COOKIE_PATH", GEMINI_COOKIE_PATH)
 
@@ -1262,11 +1266,7 @@ async def get_gemini_pool() -> CookiePool:
 				acc = by_psid.get(slot.entry.psid)
 				if acc is None:
 					continue
-				slot.tier = acc.tier or slot.tier
-				slot.tier_label = acc.tier_label or slot.tier_label
-				slot.email = acc.email or slot.email
-				slot.keeper_version = acc.version
-				slot.keeper_status = acc.status
+				slot.apply_keeper_account(acc)
 				if acc.standby:
 					slot.keeper_excluded = True
 					slot.last_error = "账号在 Cookie Keeper 中已设为 standby 或已移除"
@@ -1501,7 +1501,11 @@ async def fetch_all_slot_quotas(pool: Optional[CookiePool]) -> int:
 		return 0
 	ok_count = 0
 	keeper = getattr(pool, "keeper_client", None)
-	active_slots = [s for s in list(pool.slots) if s.keeper_status != "auth_failed"]
+	active_slots = [
+		s for s in list(pool.slots)
+		if (s.is_probe_eligible() if hasattr(s, "is_probe_eligible")
+			else (not getattr(s, "keeper_excluded", False) and getattr(s, "keeper_status", "active") not in ("auth_failed", "restricted")))
+	]
 	if not active_slots:
 		return 0
 	from cookie_pool import InitGate, mask_email
@@ -2805,19 +2809,19 @@ async def proxy_image(url: str, sig: str):
 		logger.warning(f"Malformed URL in proxy request: {url}")
 		raise HTTPException(status_code=400, detail="Invalid URL")
 
-	# Minimal browser-like headers
+	# 浏览器图片请求头：UA 必须与 curl_cffi 的 chrome145 TLS 指纹一致，不能手搓成别的版本
 	headers = {
-		"User-Agent": DEFAULT_USER_AGENT,
+		"User-Agent": CHROME_145_USER_AGENT,
 		"Accept": "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
 		"Accept-Language": "en-US,en;q=0.9",
 		"Referer": "https://gemini.google.com/",
+		"Sec-Fetch-Dest": "image",
+		"Sec-Fetch-Mode": "no-cors",
+		"Sec-Fetch-Site": "cross-site",
 	}
 
 	# 10MB limit
 	MAX_BYTES = 10 * 1024 * 1024
-
-	# Use scoped cookies to prevent leakage during redirects
-	jar = httpx.Cookies()
 
 	# 多 Cookie：优先用池里现成的账号（主账号可能已经掉线），拿不到再退回环境变量
 	cookie_client = gemini_pool.primary_client() if gemini_pool is not None else None
@@ -2825,12 +2829,14 @@ async def proxy_image(url: str, sig: str):
 	psid = get_cookie_value(getattr(cookie_client, "cookies", None), "__Secure-1PSID") or SECURE_1PSID
 	psidts = get_cookie_value(getattr(cookie_client, "cookies", None), "__Secure-1PSIDTS") or load_cached_1psidts(psid) or SECURE_1PSIDTS
 
-	jar.set("__Secure-1PSID", psid, domain=".google.com")
-	jar.set("__Secure-1PSIDTS", psidts, domain=".google.com")
-	jar.set("__Secure-1PSID", psid, domain=".googleusercontent.com")
-	jar.set("__Secure-1PSIDTS", psidts, domain=".googleusercontent.com")
+	jar = build_google_cookie_jar(psid, psidts, include_googleusercontent=True)
 
-	async with httpx.AsyncClient(http2=True, cookies=jar, follow_redirects=True) as client:
+	# 与问答 / Cookie 轮换同一条出口：Chrome 145 TLS 指纹 + 同一个代理，避免图片请求成为指纹与 IP 的破绽
+	async with build_chrome_session(
+		proxy=GEMINI_PROXY,
+		timeout=15.0,
+		cookies=jar,
+	) as client:
 		try:
 			# Fetch original resolution to keep watermark at expected size/position
 			fetch_url = re.sub(r"=s\d+$", "=s0", url) if re.search(r"=s\d+$", url) else url + "=s0"
@@ -2871,11 +2877,12 @@ async def proxy_image(url: str, sig: str):
 						"X-Content-Type-Options": "nosniff",
 					},
 				)
-		except httpx.HTTPStatusError as e:
-			logger.error(f"Failed to fetch image: {e.response.status_code} for {url}")
+		except CurlHTTPError as e:
+			status_code = int(getattr(getattr(e, "response", None), "status_code", 0) or 502)
+			logger.error(f"Failed to fetch image: {status_code} for {url}")
 			raise HTTPException(
-				status_code=e.response.status_code,
-				detail=f"Failed to fetch image: Google returned {e.response.status_code}",
+				status_code=status_code,
+				detail=f"Failed to fetch image: Google returned {status_code}",
 			)
 		except HTTPException:
 			raise

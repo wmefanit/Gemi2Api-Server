@@ -47,6 +47,12 @@ from cookie_pool import (
 	mask_secret,
 	split_cookie_bundle,
 )
+from google_session import (
+	build_chrome_session,
+	build_google_cookie_jar,
+	is_restriction_url,
+	probe_gemini_app,
+)
 
 load_dotenv(override=False)
 
@@ -95,20 +101,18 @@ ROTATE_HEADERS = {
 	"Content-Type": "application/json",
 	"Origin": "https://accounts.google.com",
 }
-APP_PROBE_HEADERS = {
-	"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-	"Referer": "https://gemini.google.com/",
-}
 _SNLM0E_RE = re.compile(r'"SNlM0e":\s*"([^"]+)"')
 _ALLOWED_GOOGLE_DOMAINS = ("google.com", "gemini.google.com", "accounts.google.com")
-#: Google 账号被限制/停用时，/app 会跳到带这些标记的账号页面，而不是普通登录页
-_RESTRICTION_URL_MARKERS = ("/restrictions", "restricted", "disabled", "/appeal")
+
+STATUS_ACTIVE = "active"
+STATUS_COOLDOWN = "cooldown"
+STATUS_AUTH_FAILED = "auth_failed"
+STATUS_RESTRICTED = "restricted"
+UNUSABLE_STATUSES = frozenset({STATUS_AUTH_FAILED, STATUS_RESTRICTED})
 
 
-def is_restriction_url(url: str) -> bool:
-	# 判断跳转目标是不是 Google 的「账号受限/停用」页面，而非普通登录页
-	low = (url or "").lower()
-	return any(marker in low for marker in _RESTRICTION_URL_MARKERS)
+def _clone_record(rec: "AccountRecord") -> "AccountRecord":
+	return AccountRecord(**{**asdict(rec), "extras": dict(rec.extras), "bucket_cooldowns": dict(rec.bucket_cooldowns)})
 
 
 def _env_float(name: str, default: float) -> float:
@@ -161,6 +165,12 @@ class AccountRecord:
 	@property
 	def name(self) -> str:
 		return self.label or mask_secret(self.psid)
+
+	def is_restricted(self) -> bool:
+		return self.status == STATUS_RESTRICTED
+
+	def is_unusable(self) -> bool:
+		return self.status in UNUSABLE_STATUSES
 
 	def to_public_dict(self, include_secrets: bool = True) -> Dict[str, Any]:
 		now = time.time()
@@ -237,26 +247,11 @@ class CurlCffiKeeperTransport:
 		self.timeout = float(timeout)
 
 	def _build_session(self):
-		from curl_cffi import CurlFollow, CurlHttpVersion
-		from curl_cffi.requests import AsyncSession
-		from gemini_webapi.constants import BROWSER_TYPE
-
-		follow = CurlFollow.ALL if self.proxy else CurlFollow.SAFE
-		return AsyncSession(
-			impersonate=BROWSER_TYPE,
-			proxy=self.proxy,
-			allow_redirects=follow,
-			http_version=CurlHttpVersion.NONE,
-			timeout=self.timeout,
-		)
+		return build_chrome_session(proxy=self.proxy, timeout=self.timeout)
 
 	async def post_rotate(self, psid: str, psidts: str) -> RotateHttpResult:
-		from curl_cffi.requests import Cookies
-
-		jar = Cookies()
 		# 关键：RotateCookies 只能携带 1PSID + 1PSIDTS，混入其它 Cookie 容易 401
-		jar.set("__Secure-1PSID", psid, domain=".google.com", path="/", secure=True)
-		jar.set("__Secure-1PSIDTS", psidts, domain=".google.com", path="/", secure=True)
+		jar = build_google_cookie_jar(psid, psidts)
 		try:
 			async with self._build_session() as session:
 				session.cookies.update(jar)
@@ -282,42 +277,19 @@ class CurlCffiKeeperTransport:
 			return RotateHttpResult(error=exc)
 
 	async def probe_app(self, psid: str, psidts: str, extras: Dict[str, str]) -> ProbeResult:
-		from curl_cffi.requests import Cookies
-
-		jar = Cookies()
-		jar.set("__Secure-1PSID", psid, domain=".google.com", path="/", secure=True)
-		jar.set("__Secure-1PSIDTS", psidts, domain=".google.com", path="/", secure=True)
-		for key, val in (extras or {}).items():
-			if key and val and key not in ("__Secure-1PSID", "__Secure-1PSIDTS"):
-				dom = "gemini.google.com" if key in ("OSID", "__Secure-OSID", "COMPASS") else ".google.com"
-				jar.set(key, val, domain=dom, path="/", secure=True)
-		try:
-			async with self._build_session() as session:
-				session.cookies.update(jar)
-				response = await session.get(GEMINI_APP_URL, headers=APP_PROBE_HEADERS)
-				final_url = str(getattr(response, "url", "") or "")
-				text = getattr(response, "text", "") or ""
-				redirected_login = "accounts.google.com" in final_url
-				has_snlm0e = bool(_SNLM0E_RE.search(text))
-				authenticated = response.status_code == 200 and not redirected_login and has_snlm0e
-				email = extract_email_from_html(text) if authenticated or not redirected_login else ""
-				detail = ""
-				if redirected_login:
-					detail = ("被重定向到 Google 账号限制页（疑似停用/受限）" if is_restriction_url(final_url)
-							  else "被重定向到 accounts.google.com 登录页")
-				elif not has_snlm0e:
-					detail = f"页面缺少 SNlM0e（HTTP {response.status_code}）"
-				return ProbeResult(
-					status_code=int(response.status_code),
-					authenticated=authenticated,
-					has_snlm0e=has_snlm0e,
-					redirected_login=redirected_login,
-					email=email,
-					detail=detail,
-					final_url=final_url,
-				)
-		except Exception as exc:
-			return ProbeResult(error=exc)
+		res = await probe_gemini_app(psid, psidts, extras, proxy=self.proxy, timeout=self.timeout)
+		if res.error is not None:
+			return ProbeResult(error=res.error)
+		email = extract_email_from_html(res.html) if res.authenticated or not res.redirected_login else ""
+		return ProbeResult(
+			status_code=res.status_code,
+			authenticated=res.authenticated,
+			has_snlm0e=res.has_snlm0e,
+			redirected_login=res.redirected_login,
+			email=email,
+			detail=res.detail,
+			final_url=res.final_url,
+		)
 
 	async def close(self) -> None:
 		return None
@@ -431,9 +403,9 @@ class CookieKeeperStore:
 		with self._lock:
 			# 用 asdict 复制：手写字段列表漏掉过 tier，导致 /health 显示档位永远是 unknown
 			records = [
-				AccountRecord(**{**asdict(rec), "extras": dict(rec.extras), "bucket_cooldowns": dict(rec.bucket_cooldowns)})
+				_clone_record(rec)
 				for rec in self._accounts.values()
-				if (include_unhealthy or rec.status not in ("auth_failed", "restricted")) and (include_standby or not rec.standby)
+				if (include_unhealthy or not rec.is_unusable()) and (include_standby or not rec.standby)
 			]
 		return records
 
@@ -442,7 +414,7 @@ class CookieKeeperStore:
 			rec = self._accounts.get(psid)
 			if rec is None:
 				return None
-			return AccountRecord(**{**asdict(rec), "extras": dict(rec.extras), "bucket_cooldowns": dict(rec.bucket_cooldowns)})
+			return _clone_record(rec)
 
 	def seed_entry(
 		self,
@@ -574,12 +546,13 @@ class CookieKeeperStore:
 				existing.tier_label = tier_label
 			if standby is not None:
 				existing.standby = bool(standby)
-			existing.status = "active"
+			status_changed = existing.status != STATUS_ACTIVE
+			existing.status = STATUS_ACTIVE
 			existing.consecutive_429 = 0
 			existing.consecutive_errors = 0
 			existing.cooldown_until = 0.0
 			existing.last_error = ""
-			if cred_changed:
+			if cred_changed or status_changed:
 				existing.version += 1
 				existing.updated_at = now
 			self._save_locked()
@@ -612,9 +585,12 @@ class CookieKeeperStore:
 			rec = self._accounts.get(psid)
 			if rec is None:
 				return None
+			if rec.is_restricted():
+				# 存储层硬守卫：restricted 运维态禁止被任何轮换路径洗白成 active
+				return _clone_record(rec)
 			rec.last_checked_at = ts
 			rec.last_rotated_at = ts
-			rec.status = "active"
+			rec.status = STATUS_ACTIVE
 			rec.consecutive_429 = 0
 			rec.consecutive_errors = 0
 			rec.cooldown_until = 0.0
@@ -626,7 +602,7 @@ class CookieKeeperStore:
 				rec.updated_at = ts
 			rec.unchanged_streak = 0
 			self._save_locked()
-			return AccountRecord(**{**asdict(rec), "extras": dict(rec.extras)})
+			return _clone_record(rec)
 
 	def record_rotation_unchanged(self, psid: str, note: str, now: Optional[float] = None) -> Optional[AccountRecord]:
 		ts = time.time() if now is None else now
@@ -634,6 +610,8 @@ class CookieKeeperStore:
 			rec = self._accounts.get(psid)
 			if rec is None:
 				return None
+			if rec.is_restricted():
+				return _clone_record(rec)
 			rec.last_checked_at = ts
 			rec.last_rotated_at = ts
 			rec.last_error = note
@@ -645,7 +623,7 @@ class CookieKeeperStore:
 					rec.name, rec.unchanged_streak,
 				)
 			self._save_locked()
-			return AccountRecord(**{**asdict(rec), "extras": dict(rec.extras)})
+			return _clone_record(rec)
 
 	def record_cooldown(
 		self,
@@ -661,37 +639,52 @@ class CookieKeeperStore:
 			rec = self._accounts.get(psid)
 			if rec is None:
 				return None
+			if rec.is_restricted():
+				return _clone_record(rec)
 			rec.last_checked_at = ts
 			if is_429:
 				rec.consecutive_429 += 1
 			else:
 				rec.consecutive_errors += 1
-			rec.status = "cooldown"
+			rec.status = STATUS_COOLDOWN
 			rec.cooldown_until = ts + max(1.0, delay)
 			rec.last_error = reason[:300]
 			self._save_locked()
-			return AccountRecord(**{**asdict(rec), "extras": dict(rec.extras)})
+			return _clone_record(rec)
 
-	def record_recovered(self, psid: str, note: str = "", now: Optional[float] = None) -> Optional[AccountRecord]:
+	def record_recovered(
+		self,
+		psid: str,
+		note: str = "",
+		now: Optional[float] = None,
+		*,
+		allow_from_restricted: bool = False,
+	) -> Optional[AccountRecord]:
 		"""判活通过后把账号放回 active。
 
 		之前 auth_failed 是单向状态：一旦误判就再也不会被巡检到，只能人工重导。
+		restricted 必须由人工解锁后通过 allow_from_restricted=True 显式放行，禁止自动恢复。
 		"""
 		ts = time.time() if now is None else now
 		with self._lock:
 			rec = self._accounts.get(psid)
 			if rec is None:
 				return None
-			rec.status = "active"
+			if rec.is_restricted() and not allow_from_restricted:
+				return _clone_record(rec)
+			status_changed = rec.status != STATUS_ACTIVE
+			rec.status = STATUS_ACTIVE
 			rec.cooldown_until = 0.0
 			rec.consecutive_429 = 0
 			rec.consecutive_errors = 0
 			rec.unchanged_streak = 0
 			rec.last_checked_at = ts
 			rec.last_error = note[:300]
+			if status_changed:
+				rec.version += 1
 			rec.updated_at = ts
 			self._save_locked()
-			return AccountRecord(**{**asdict(rec), "extras": dict(rec.extras)})
+			return _clone_record(rec)
 
 	def record_auth_failed(self, psid: str, reason: str, now: Optional[float] = None) -> Optional[AccountRecord]:
 		ts = time.time() if now is None else now
@@ -699,14 +692,16 @@ class CookieKeeperStore:
 			rec = self._accounts.get(psid)
 			if rec is None:
 				return None
+			if rec.is_restricted():
+				return _clone_record(rec)
 			rec.last_checked_at = ts
-			rec.status = "auth_failed"
+			rec.status = STATUS_AUTH_FAILED
 			rec.cooldown_until = 0.0
 			rec.last_error = reason[:300]
 			rec.version += 1
 			rec.updated_at = ts
 			self._save_locked()
-			return AccountRecord(**{**asdict(rec), "extras": dict(rec.extras)})
+			return _clone_record(rec)
 
 	def record_restricted(self, psid: str, reason: str, now: Optional[float] = None) -> Optional[AccountRecord]:
 		"""账号被 Google 限制/停用：转入运维态，停止出号，等人工解锁后再启用。"""
@@ -716,13 +711,13 @@ class CookieKeeperStore:
 			if rec is None:
 				return None
 			rec.last_checked_at = ts
-			rec.status = "restricted"
+			rec.status = STATUS_RESTRICTED
 			rec.cooldown_until = 0.0
 			rec.last_error = reason[:300]
 			rec.version += 1
 			rec.updated_at = ts
 			self._save_locked()
-			return AccountRecord(**{**asdict(rec), "extras": dict(rec.extras)})
+			return _clone_record(rec)
 
 	def record_recheck_inconclusive(self, psid: str, now: Optional[float] = None) -> Optional[AccountRecord]:
 		ts = time.time() if now is None else now
@@ -942,6 +937,9 @@ class CookieKeeperService:
 			raise KeyError(f"账号不存在：{mask_secret(psid)}")
 
 		now = self._time_fn()
+		if rec.status == "restricted":
+			# 被 Google 限制/停用的账号严禁通过轮换洗白回 active，必须人工解锁后调 /enable
+			return {"psid_masked": mask_secret(psid), "action": "restricted", "reason": rec.last_error or "restricted", "account": rec}
 		if not force:
 			if rec.status == "auth_failed":
 				return {"psid_masked": mask_secret(psid), "action": "skipped", "reason": "auth_failed", "account": rec}
@@ -1093,7 +1091,7 @@ class CookieKeeperService:
 			now = self._time_fn()
 			self._last_app_probe[psid] = now
 			if probe.authenticated:
-				updated = self.store.record_recovered(psid, "人工启用：探活通过", now=now)
+				updated = self.store.record_recovered(psid, "人工启用：探活通过", now=now, allow_from_restricted=True)
 				self._recheck_failures.pop(psid, None)
 				await self._alert(f"账号 {rec.name} 已启用", "人工启用探活通过，重新参与轮换")
 				return {"psid_masked": mask_secret(psid), "action": "enabled", "account": updated}
@@ -1164,11 +1162,30 @@ class CookieKeeperService:
 			if rec is None:
 				raise KeyError(f"账号不存在：{mask_secret(psid)}")
 			now = self._time_fn()
+			if rec.status == "restricted":
+				return {"psid_masked": mask_secret(psid), "action": "restricted", "reason": rec.last_error, "account": rec}
 			if rec.status == "auth_failed":
 				return {"psid_masked": mask_secret(psid), "action": "auth_failed", "reason": rec.last_error, "account": rec}
 			if rec.last_rotated_at > 0 and (now - rec.last_rotated_at) < 15.0:
 				return {"psid_masked": mask_secret(psid), "action": "recent_rotation", "account": rec}
 			return await self._rotate_account_locked(psid, force=True)
+
+	async def report_restricted(self, psid: str, reason: str = "") -> Dict[str, Any]:
+		"""网关检测到账号被 Google 限制/停用时即时上报，立即转入运维态停止出号。"""
+		async with self._lock_for(psid):
+			rec = self.store.get(psid)
+			if rec is None:
+				raise KeyError(f"账号不存在：{mask_secret(psid)}")
+			if rec.status == "restricted":
+				return {"psid_masked": mask_secret(psid), "action": "restricted", "reason": rec.last_error, "account": rec}
+			now = self._time_fn()
+			text = (reason or "").strip() or "网关检测到 Google 账号受限/停用"
+			if not text.startswith("Google 账号受限/停用"):
+				text = f"Google 账号受限/停用：{text}"
+			updated = self.store.record_restricted(psid, text, now=now)
+			await self._alert(f"账号 {rec.name} 已转入运维态", text)
+			logger.error("账号 %s %s，已停止出号，解锁后需手动启用", rec.name, text)
+			return {"psid_masked": mask_secret(psid), "action": "restricted", "reason": text, "account": updated}
 
 	async def _alert(self, title: str, text: str) -> None:
 		"""账号状态变化告警一次：写日志 + 落文件 + 可选 webhook。"""
@@ -1596,6 +1613,17 @@ refreshAll(); setInterval(refreshAll, 15000);
 	async def report_cookie_auth_failed(psid: str, body: CookieAuthFailedRequest):
 		try:
 			result = await service.report_auth_failed(psid, reason=body.reason)
+		except KeyError as exc:
+			raise HTTPException(status_code=404, detail=str(exc)) from exc
+		account = result.pop("account", None)
+		if account is not None:
+			result["account"] = account.to_public_dict(include_secrets=True)
+		return result
+
+	@app.post("/v1/cookies/{psid}/report_restricted", dependencies=[Depends(_verify_token)])
+	async def report_cookie_restricted(psid: str, body: CookieAuthFailedRequest):
+		try:
+			result = await service.report_restricted(psid, reason=body.reason)
 		except KeyError as exc:
 			raise HTTPException(status_code=404, detail=str(exc)) from exc
 		account = result.pop("account", None)
