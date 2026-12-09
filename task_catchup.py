@@ -18,7 +18,8 @@ from gemini_tools import parse_tool_calls
 from pa_task_session import PaTaskSession
 from task_readback import ABSENT, STALE_ABSENT, completed_turn
 from task_session_store import StoreBusy
-from task_transcript import MAX_STORED_MESSAGES, Stamp, Transcript, digest, is_client_rewind, locate_tail
+from task_transcript import (MAX_STORED_MESSAGES, Stamp, Transcript, digest, is_client_rewind, locate_tail,
+                             normalize_messages_for_hash)
 
 logger = logging.getLogger(__name__)
 
@@ -96,8 +97,36 @@ class CatchupRequest:
     def _cleanup_replay_files(self):
         pass
 
+    def _mark_pending_sent(self):
+        checkpoint, pending = self._pending_send
+        pending['sent'] = True
+        self.store.save(**self._fields(checkpoint), pending=pending)
+
+    def _pending_may_be_sent(self, pending):
+        # 老版 Task pending 没有 sent 字段，提交状态未知时也必须 fail-closed。
+        if getattr(self.spec, 'feature', 0) == FEATURE_TASK:
+            options = pending.get('reply_options') or {}
+            pending_spec = BUILTIN_MODELS.get(pending.get('model'))
+            if options.get('task') is False or (
+                    pending_spec is not None and pending_spec.feature != FEATURE_TASK):
+                return False
+            return pending.get('sent') is not False
+        return bool(pending.get('sent'))
+
+    def _pending_matches_feature(self, pending):
+        options = pending.get('reply_options') or {}
+        if 'task' in options:
+            return bool(options['task']) == (getattr(self.spec, 'feature', 0) == FEATURE_TASK)
+        pending_spec = BUILTIN_MODELS.get(pending.get('model'))
+        if pending_spec is not None:
+            return (pending_spec.feature == FEATURE_TASK) == (getattr(self.spec, 'feature', 0) == FEATURE_TASK)
+        return False
+
     def _prepare_replay_files(self, transcript, overlay, limit):
         return None
+
+    def _prepare_attachments(self, transcript, offset):
+        return []
 
     def _inline_replay_limit(self, reason):
         return self._replay_limit(reason)
@@ -272,9 +301,14 @@ class CatchupRequest:
     def _reply_parts(self, text, pending, metadata):
         return (*parse_tool_calls(text), '')
 
-    async def _recover(self, head, *, delays=None):
+    async def _recover(self, head, *, delays=None, allow_exact_attachment_retry=False):
+        pending = head.get('pending') or {}
         if not head['metadata']:
-            return ABSENT
+            return None if self._pending_may_be_sent(pending) else ABSENT
+        if pending.get('attachment_fingerprints') and not allow_exact_attachment_retry:
+            # PA 的读回候选目前只暴露提示词文本，不能证明收到的是同一组附件；
+            # 保留挂账让客户端重试，绝不把同文本、不同图片的答复认领过来。
+            return None
         saw_clean_none = False
         saw_absent = False
         poll_delays = delays if delays is not None else self.readback_delays
@@ -333,7 +367,7 @@ class CatchupRequest:
         messages = transcript.messages
         reply_options = self._reply_options(tools, choice)
         request_hash = digest([self.model, self.spec.hex_id, self.spec.mode, self.spec.feature, self.spec.think_wire,
-                               messages, tools, choice, reply_options])
+                               normalize_messages_for_hash(messages), tools, choice, reply_options])
         # 临时挂账仍按旧版输入指纹识别。链接别名仅用于确认续接位置。
         input_hash = digest([stamp.to_json(include_link_label=False) for stamp in transcript.stamps])
         heads = self.store.list_scope(scope)
@@ -345,6 +379,8 @@ class CatchupRequest:
         receipts = [item for item in heads if len(transcript.stamps) >= 2 and item['receipt']
                     and item['receipt']['request_hash'] == request_hash]
         stale = [item for item in heads if item['pending'] and item['metadata'] is None
+                 and self._pending_matches_feature(item['pending'])
+                 and not self._pending_may_be_sent(item['pending'])
                  and item['pending'].get('input_hash') == input_hash]
         if not exact and stale:
             # 这轮从没拿到过 cid，上游没有可核对的会话，留着它只会让同一句话永久 409。
@@ -372,14 +408,19 @@ class CatchupRequest:
                 if item['session_key'] != newest_exact['session_key']:
                     self.store.discard_pending(item)
             exact = [newest_exact]
-        pending_head = exact[0] if exact else head if head and head['pending'] else None
+        unidentified_sent = [item for item in heads if item['pending'] and item['metadata'] is None
+                             and self._pending_may_be_sent(item['pending'])]
+        pending_head = exact[0] if exact else (
+            max(unidentified_sent, key=lambda item: item.get('updated_at') or 0)
+            if unidentified_sent else head if head and head['pending'] else None
+        )
         stale_excluded = set()
         if pending_head:
             metadata = pending_head['metadata']
             self.stats.update(session_event='unconfirmed', session_reason='prior_request_unconfirmed',
                               previous_cid=fp(metadata[0]) if metadata else None)
             if metadata is None:
-                recovered = ABSENT
+                recovered = None if self._pending_may_be_sent(pending_head['pending']) else ABSENT
             else:
                 owner_failure = await self._acquire(pending_head['account_fingerprint'])
                 if owner_failure is None:
@@ -390,14 +431,20 @@ class CatchupRequest:
                         else self.readback_delays
                     )
                     try:
-                        recovered = await self._recover(pending_head, delays=retry_delays)
+                        recovered = await self._recover(
+                            pending_head,
+                            delays=retry_delays,
+                            allow_exact_attachment_retry=bool(
+                                exact and exact[0]['pending']['request_hash'] == request_hash
+                            ),
+                        )
                     except EmptyResponseError:
                         # 上游这轮已完结但物理为空：清掉挂账并直接返回 502，避免死循环卡在 prior_request_unconfirmed。
                         self.store.discard_pending(pending_head)
                         self.stats['pending_discarded'] = True
                         raise
                 elif owner_failure in ('original_account_missing', 'upstream_unauthenticated'):
-                    recovered = ABSENT
+                    recovered = None if self._pending_may_be_sent(pending_head['pending']) else ABSENT
                 elif exact:
                     # 原号只是临时不可用：保留 pending 让客户端 503 重试，等原号恢复后捞回，不重复发。
                     self.stats.update(session_event='unconfirmed', session_reason=owner_failure)
@@ -441,6 +488,10 @@ class CatchupRequest:
                     # 同一请求重发且读回失败：保留 pending 等客户端 503 重试再捞，不盲目重发。
                     self.stats.update(session_event='unconfirmed', session_reason='upstream_unconfirmed')
                     raise RuntimeError('Upstream turn is still unconfirmed')
+                if self._pending_may_be_sent(pending_head['pending']) and self.spec.feature == FEATURE_TASK:
+                    # 已发送但无可核验 metadata 的 Task 不能确认结果，也不能接续或重发。
+                    self.stats.update(session_event='unconfirmed', session_reason='upstream_unconfirmed')
+                    raise RuntimeError('A sent Task turn without metadata is still unconfirmed')
                 # 客户端已经带着新消息继续往下走了。按现有断点继续，最坏情况是上游多留
                 # 一句没被回答的用户消息。
                 self.stats.update(unconfirmed_continued=True)
@@ -535,6 +586,8 @@ class CatchupRequest:
                     elif full_bytes > limit:
                         self.stats['session_reason'] = 'replay_limit'
                         raise RuntimeError('Refusing to automatically replay a long transcript without a usable checkpoint')
+            attachment_files = self._prepare_attachments(transcript, offset)
+            self.replay_files.extend(attachment_files)
             self.stats['session_reason'] = 'account_unavailable'
             if self.lease is None:
                 self._last_acquire_error = ''
@@ -556,8 +609,13 @@ class CatchupRequest:
             pending = {'request_hash': request_hash, 'input_hash': input_hash,
                        'prompt_digest': digest(sent), 'model': self.model,
                        'created_at': time.time(),
+                       'sent': False,
                        'reply_options': reply_options,
                        'configuration': configuration,
+                       'attachment_fingerprints': [
+                           stamp.attachment for index, stamp in zip(transcript.message_indices, transcript.stamps)
+                           if index >= offset and stamp.attachment
+                       ],
                        'tail': [stamp.to_json() for stamp in [*head['tail'], *(
                            stamp for index, stamp in zip(transcript.message_indices, transcript.stamps)
                            if index >= offset)][-MAX_STORED_MESSAGES:]]}
@@ -573,6 +631,7 @@ class CatchupRequest:
                 )
             else:
                 self.chat = self.lease.client.start_chat(model=build_model_arg(self.spec), metadata=head['metadata'])
+            self._pending_send = (head, pending)
             self.store.save(**self._fields(head), pending=pending)
             start = self._wire_count()
             self.stats.update(session_event='unconfirmed', session_reason=reason,

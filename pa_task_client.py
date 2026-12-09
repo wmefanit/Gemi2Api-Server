@@ -588,17 +588,18 @@ async def _generate_task_once(
 	completed = False
 	try:
 		inner = pa.build_task_inner(lang, mode, think, request_id, context_id, gem, metadata, files=uploaded_files)
-		await asyncio.wait_for(
-			channel.send(
-				[
-					pa.build_session_message(model_hash, lang, request_id, inner),
-					pa.build_prompt_message(prompt),
-				]
-			),
-			timeout=30.0,
-		)
+		messages = [
+			pa.build_session_message(model_hash, lang, request_id, inner),
+			pa.build_prompt_message(prompt),
+		]
+		# 从发起提交起即视为“可能送达”：HTTP 连接若在写入部分请求后断开，
+		# 客户端无法证明上游没收到；上层应保留 pending，不能盲目重跑 Task。
 		if on_sent is not None:
 			on_sent()
+		await asyncio.wait_for(
+			channel.send(messages),
+			timeout=30.0,
+		)
 
 		while not completed:
 			remaining = deadline - time.monotonic()

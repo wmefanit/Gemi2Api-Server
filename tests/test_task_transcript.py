@@ -1,5 +1,5 @@
 """锚点匹配：工具轮之后的续接判定。"""
-from task_transcript import Transcript, locate_tail
+from task_transcript import Transcript, digest, locate_tail, normalize_messages_for_hash
 
 
 def session(tail, key='s1'):
@@ -69,3 +69,68 @@ def test_link_alias_cannot_replace_a_tool_result_or_change_tool_arguments():
 	assert not Transcript([assistant]).stamps[0].agrees(Transcript([{**repaired, 'tool_calls': []}]).stamps[0])
 	changed_call = {**repaired['tool_calls'][0], 'function': {'name': 'Bash', 'arguments': '{"command": "pytest -q"}'}}
 	assert not Transcript([assistant]).stamps[0].agrees(Transcript([{**repaired, 'tool_calls': [changed_call]}]).stamps[0])
+
+
+def test_inline_image_is_part_of_anchor_and_same_bytes_match():
+	def user(data_url):
+		return {'role': 'user', 'content': [
+			{'type': 'text', 'text': '看这张图'},
+			{'type': 'image_url', 'image_url': {'url': data_url, 'filename': 'screen.png'}},
+		]}
+
+	first = Transcript([user('data:image/png;base64,ZmFrZQ=='),
+		{'role': 'assistant', 'content': '图里有一个按钮'}])
+	reencoded = Transcript([user('data:image/png;base64,ZmFr\nZQ=='),
+		{'role': 'assistant', 'content': '图里有一个按钮'}])
+	different = Transcript([user('data:image/png;base64,b3RoZXI='),
+		{'role': 'assistant', 'content': '图里有一个按钮'}])
+
+	assert first.stamps[0].agrees(reencoded.stamps[0])
+	assert not first.stamps[0].agrees(different.stamps[0])
+
+	old = session(first.stamps, 'image-session')
+	followup = {'role': 'user', 'content': '左下角是什么？'}
+	matched, offset, _, reason = locate_tail(Transcript([user('data:image/png;base64,ZmFrZQ=='),
+		{'role': 'assistant', 'content': '图里有一个按钮'}, followup]), [old])
+	assert matched == old and offset == 2 and reason == 'tail_match'
+	changed, _, _, _ = locate_tail(Transcript([user('data:image/png;base64,b3RoZXI='),
+		{'role': 'assistant', 'content': '图里有一个按钮'}, followup]), [old])
+	assert changed is None
+
+
+def test_inline_attachment_request_hash_uses_decoded_bytes_not_url_spelling():
+	def message(data_url):
+		return {'role': 'user', 'content': [
+			{'type': 'text', 'text': '看这张图'},
+			{'type': 'image_url', 'image_url': {'url': data_url, 'filename': 'screen.png'}},
+		]}
+
+	compact = message('data:image/png;base64,ZmFrZQ==')
+	wrapped = message('data:image/png;base64,ZmFr\nZQ==')
+	unpadded = message('data:image/png;base64,ZmFrZQ')
+	other = message('data:image/png;base64,b3RoZXI=')
+	assert digest(normalize_messages_for_hash([compact])) == digest(normalize_messages_for_hash([wrapped]))
+	assert digest(normalize_messages_for_hash([compact])) == digest(normalize_messages_for_hash([unpadded]))
+	assert digest(normalize_messages_for_hash([compact])) != digest(normalize_messages_for_hash([other]))
+	assert 'ZmFr' not in str(Transcript([compact]).stamps[0].to_json())
+	renamed = message('data:image/png;base64,ZmFrZQ==')
+	renamed['content'][1]['image_url']['filename'] = 'different.png'
+	assert digest(normalize_messages_for_hash([compact])) != digest(normalize_messages_for_hash([renamed]))
+	assert not Transcript([compact]).stamps[0].agrees(Transcript([renamed]).stamps[0])
+
+
+def test_attachment_order_and_mime_are_part_of_anchor_identity():
+	first = {
+		'role': 'user',
+		'content': [
+			{'type': 'text', 'text': 'compare'},
+			{'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,YQ=='}},
+			{'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,Yg=='}},
+		],
+	}
+	reversed_images = {**first, 'content': [*first['content'][:1], *reversed(first['content'][1:])]}
+	different_mime = {**first, 'content': [*first['content'][:1],
+		{'type': 'image_url', 'image_url': {'url': 'data:image/jpeg;base64,YQ=='}}, first['content'][2]]}
+	stamp = Transcript([first]).stamps[0]
+	assert not stamp.agrees(Transcript([reversed_images]).stamps[0])
+	assert not stamp.agrees(Transcript([different_mime]).stamps[0])

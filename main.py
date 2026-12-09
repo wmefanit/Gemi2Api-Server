@@ -6,6 +6,7 @@ import importlib.metadata
 import io
 import json
 import logging
+import mimetypes
 import os
 import re
 import secrets
@@ -95,7 +96,8 @@ from request_cache import RequestRegistry
 from request_cache import fingerprint as request_fingerprint
 from pa_task_session import PaTaskSession
 from task_catchup import MAX_REPLAY_BYTES, MODELS as CATCHUP_MODELS, CatchupRequest, UpstreamSoftError
-from task_transcript import digest as transcript_digest
+from task_transcript import (digest as transcript_digest, extract_attachments,
+							 normalize_messages_for_hash)
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
@@ -116,7 +118,6 @@ _INFLIGHT_CATCHUP: Dict[tuple, asyncio.Task] = {}
 REQUEST_ID: ContextVar[str] = ContextVar("request_id", default="-")
 MAX_HTTP_FRESH_REPLAY_BYTES = 256 * 1024
 MAX_HTTP_INLINE_REPLAY_BYTES = 64 * 1024
-
 _UPSTREAM_SOFT_ERROR_PREFIXES = (
 	"I seem to be encountering an error",
 	"Sorry, something went wrong",
@@ -138,6 +139,27 @@ def _is_upstream_soft_error(text: str, has_tools: bool) -> bool:
 	if has_tools and any(t.startswith(p) for p in _UPSTREAM_TOOL_REFUSAL_PREFIXES):
 		return True
 	return False
+
+
+def _parse_tool_reply(text: str, *, enabled: bool, source: str, model: str, cid: str = ""):
+	"""统一解析 tool_call 围栏；畸形围栏保留原文并记录复盘。"""
+	if not enabled:
+		return text or "", [], []
+	raw_text = text or ""
+	clean_text, calls, failures = parse_tool_calls_with_diagnostics(raw_text)
+	if failures:
+		record_unparsed_tool_call(
+			source=source,
+			request_id=REQUEST_ID.get() or "",
+			model=model,
+			cid=cid or "",
+			reason="unparseable_tool_call_fence",
+			failures=failures,
+			raw_text=raw_text,
+		)
+	if not calls and failures and raw_text.strip():
+		return raw_text, calls, failures
+	return clean_text, calls, failures
 
 
 def _env_number(name: str, default, cast=float):
@@ -1706,11 +1728,22 @@ def use_chat_catchup(request: ChatCompletionRequest, spec: ModelSpec, api_key: s
 		return False
 	if any(
 		isinstance(message.content, list) and any(
-			item.type not in {"text", "input_text", "output_text"} or item.text is None for item in message.content
+			item.type not in {"text", "input_text", "output_text", "image_url", "file", "input_file", "document"}
+			or (item.type in {"text", "input_text", "output_text"} and item.text is None)
+			for item in message.content
 		) for message in request.messages
 	):
-		logger.info("gemini_catchup bypass reason=non_text_content request_id=%r", REQUEST_ID.get())
+		logger.info("gemini_catchup bypass reason=unsupported_content request_id=%r", REQUEST_ID.get())
 		return False
+	if spec.feature == FEATURE_TASK:
+		try:
+			for message in request.messages:
+				payload = message.model_dump(mode="json", exclude_none=True)
+				attachments = extract_attachments(payload)
+				if message.role in {"system", "developer"} and attachments:
+					raise ValueError("attachments are supported only in user messages")
+		except ValueError as error:
+			raise HTTPException(status_code=400, detail=f"Invalid inline attachment: {error}") from error
 	return True
 
 
@@ -1736,13 +1769,34 @@ class ChatCatchupRequest(CatchupRequest):
 		self.output = None
 		self.replay_files = []
 		self._replay_tmpdir = None
+		self._attachment_tmpdir = None
 		self._has_tools = False
 
 	def _cleanup_replay_files(self):
 		if self._replay_tmpdir:
 			shutil.rmtree(self._replay_tmpdir, ignore_errors=True)
 			self._replay_tmpdir = None
+		if self._attachment_tmpdir:
+			shutil.rmtree(self._attachment_tmpdir, ignore_errors=True)
+			self._attachment_tmpdir = None
 		self.replay_files = []
+
+	def _prepare_attachments(self, transcript, offset):
+		attachments = [item for item in transcript.attachments if item['message_index'] >= offset]
+		if not attachments:
+			return []
+		if self._attachment_tmpdir is None:
+			self._attachment_tmpdir = tempfile.mkdtemp(prefix="catchup_attachments_")
+		paths = []
+		for index, attachment in enumerate(attachments):
+			suffix = Path(attachment['filename']).suffix or mimetypes.guess_extension(attachment['mime']) or ".bin"
+			name = Path(attachment['filename']).name or f"attachment_{index}{suffix}"
+			item_dir = Path(self._attachment_tmpdir) / str(index)
+			item_dir.mkdir(parents=True, exist_ok=True)
+			path = item_dir / name
+			path.write_bytes(attachment['data'])
+			paths.append(str(path))
+		return paths
 
 	def _inline_replay_limit(self, reason):
 		limit = self._replay_limit(reason)
@@ -1835,23 +1889,10 @@ class ChatCatchupRequest(CatchupRequest):
 		options = pending['reply_options']
 		if options['task'] and text:
 			text = render_task_file_links(text, metadata[0])
-		if options['tool_calls']:
-			raw_before_parse = text
-			clean_text, calls, failures = parse_tool_calls_with_diagnostics(text)
-			if failures:
-				record_unparsed_tool_call(
-					source="catchup",
-					request_id=REQUEST_ID.get() or "",
-					model=pending.get("model", ""),
-					cid=metadata[0] if metadata else "",
-					reason="unparseable_tool_call_fence",
-					failures=failures,
-					raw_text=raw_before_parse,
-				)
-			# 没能解出任何工具调用但原文有内容：保留原文返回客户端，同时把这一轮写入断点，保证后续能继续续接
-			text = raw_before_parse if (not calls and failures and raw_before_parse.strip()) else clean_text
-		else:
-			calls = []
+		text, calls, _ = _parse_tool_reply(
+			text, enabled=options['tool_calls'], source="catchup",
+			model=pending.get("model", ""), cid=metadata[0] if metadata else "",
+		)
 		thoughts = ''
 		if self.output is not None and list(self.output.metadata[:3]) == metadata:
 			# 思考走 reasoning_content，不拼进正文：_commit 会把它单独挂到 reply 上
@@ -1869,6 +1910,7 @@ class ChatCatchupRequest(CatchupRequest):
 			start = self.wire_count
 			files = list(getattr(self, "replay_files", None) or ())
 			def _mark_sent():
+				self._mark_pending_sent()
 				self.wire_count += 1
 			try:
 				with active_model_spec(self.spec):
@@ -2120,7 +2162,7 @@ async def _create_catchup_completion_inner(request, spec, api_key, completion_id
 					 "task": spec.feature == FEATURE_TASK}
 	request_hash = transcript_digest([
 		request.model, spec.hex_id, spec.mode, spec.feature, spec.think_wire,
-		messages_payload, request.tools, request.tool_choice, reply_options,
+		normalize_messages_for_hash(messages_payload), request.tools, request.tool_choice, reply_options,
 	])
 	inflight_key = (str(TASK_CATCHUP_DB), scope, request_hash)
 	req_id = REQUEST_ID.get()
@@ -2332,6 +2374,12 @@ async def create_chat_completion(
 			model_spec = model_spec.with_tier(effort_think, "")
 
 		model_debug_info = get_effective_model_debug_info(model_spec)
+		if model_spec.feature == FEATURE_TASK:
+			try:
+				for message in request.messages:
+					extract_attachments(message.model_dump(mode="json", exclude_none=True))
+			except ValueError as error:
+				raise HTTPException(status_code=400, detail=f"Invalid inline attachment: {error}") from error
 		logger.info(
 			"Resolved Gemini model: requested=%s effective=%s hex=%s mode=%s think=%s",
 			request.model,
@@ -2456,11 +2504,18 @@ async def create_chat_completion(
 								task_text = recovered.text
 						if task_cid:
 							task_text = render_task_file_links(task_text, task_cid)
+						task_text, task_tool_calls, _ = _parse_tool_reply(
+							task_text, enabled=tools_active, source="stream_buffered",
+							model=request.model, cid=task_cid or "",
+						)
 						if ENABLE_THINKING and task_thoughts:
 							yield make_chunk({"content": f"<think>\n{task_thoughts}\n</think>\n\n", "reasoning_content": task_thoughts})
 						if task_text:
 							yield make_chunk({"content": postprocess_text(task_text)})
-						yield make_chunk({}, finish_reason="stop")
+						if task_tool_calls:
+							yield make_chunk({"tool_calls": tool_calls_for_stream(task_tool_calls)}, finish_reason="tool_calls")
+						else:
+							yield make_chunk({}, finish_reason="stop")
 						yield "data: [DONE]\n\n"
 						logger.info("Task streaming completed via buffered response: cid=%s text_len=%s", task_cid, len(task_text))
 						if task_cid and not AUTO_DELETE_CHAT:
@@ -2563,17 +2618,9 @@ async def create_chat_completion(
 					missing_tool_text = False
 					if gate is not None:
 						# 围栏剥掉后的正文才是最终文本；尾巴按「已发内容」对齐补发
-						clean_text, stream_tool_calls, failures = parse_tool_calls_with_diagnostics(full_text)
-						if failures:
-							record_unparsed_tool_call(
-								source="stream",
-								request_id=REQUEST_ID.get() or "",
-								model=request.model,
-								cid=captured_cid or "",
-								reason="unparseable_tool_call_fence",
-								failures=failures,
-								raw_text=full_text,
-							)
+						clean_text, stream_tool_calls, failures = _parse_tool_reply(
+							full_text, enabled=True, source="stream", model=request.model, cid=captured_cid or "",
+						)
 						if not stream_tool_calls and failures and full_text.strip():
 							# 没解析成 tool_calls：把扣住的原始文本（或未发出部分）原样补发给客户端，不吞掉也不报错
 							final_text = gate.remaining(full_text) or (full_text if not gate.sent else "")
@@ -2690,18 +2737,12 @@ async def create_chat_completion(
 
 			# tools：把 ```tool_call``` 围栏解析成 OpenAI 的 tool_calls
 			tool_calls: List[Dict[str, Any]] = []
+			failures = []
 			if tools_active:
-				clean_text, tool_calls, failures = parse_tool_calls_with_diagnostics(raw_text)
-				if failures:
-					record_unparsed_tool_call(
-						source="non_stream",
-						request_id=REQUEST_ID.get() or "",
-						model=request.model,
-						cid=response.metadata[0] if getattr(response, "metadata", None) else "",
-						reason="unparseable_tool_call_fence",
-						failures=failures,
-						raw_text=raw_text,
-					)
+				clean_text, tool_calls, failures = _parse_tool_reply(
+					raw_text, enabled=True, source="non_stream", model=request.model,
+					cid=response.metadata[0] if getattr(response, "metadata", None) else "",
+				)
 				if not tool_calls and failures and raw_text.strip():
 					# 无法解析成工具调用时把原始输出返回给客户端，不截断不报 502
 					raw_text = raw_text

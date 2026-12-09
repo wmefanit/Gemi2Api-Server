@@ -84,7 +84,10 @@ def relay(monkeypatch, tmp_path):
 		# 和 StreamGenerate 的记录格式对齐：新建会话时 metadata 是空的
 		upstream.calls.append((prompt, list(self.metadata) or ["", "", ""], 40))
 		if files:
-			upstream.uploaded_files.append([(Path(f).name, Path(f).read_text(encoding="utf-8"), str(f)) for f in files])
+			upstream.uploaded_files.append([
+				(Path(f).name, Path(f).read_bytes().decode("utf-8", errors="replace"), str(f))
+				for f in files
+			])
 		self._metadata = [self.cid or f"cid-{number}", f"rid-{number}", f"rcid-{number}"]
 		if upstream.replies:
 			return SimpleNamespace(metadata=self.metadata, **upstream.replies.pop(0))
@@ -515,11 +518,14 @@ def test_http_self_heals_divergence_conflict_ambiguous_pending_and_missing_histo
 
 def test_http_pa_task_post_send_timeout_preserves_pending_and_reports_cause(relay, monkeypatch):
 	client, upstream = relay
+	monkeypatch.setattr(main, "COOKIE_STALL_TIMEOUT", 120.0)
 	first = message("task step 1")
 	r1 = complete(client, [first], model="gemini-4-hydrogen-task")
 	assert r1.status_code == 200
 
 	async def pa_timeout_after_send(self, prompt, **kwargs):
+		assert max(120, main.COOKIE_STALL_TIMEOUT + 45) == 165
+		assert kwargs.get("timeout") == 160.0
 		upstream.calls.append((prompt, list(self.metadata) or ["", "", ""], 40))
 		if kwargs.get("on_sent"):
 			kwargs["on_sent"]()
@@ -576,6 +582,200 @@ def test_http_pa_task_replays_oversized_history_via_file(relay):
 	assert "rewritten task" in body and "latest task step" not in body
 	assert "latest task step" in upstream.calls[-1][0]
 	assert not Path(raw_path).exists()
+
+
+def test_http_task_catchup_routes_inline_image_to_pa(monkeypatch, tmp_path):
+	monkeypatch.setattr(main, "TASK_CATCHUP_DB", str(tmp_path / "chat.sqlite"))
+	monkeypatch.setattr(main, "API_KEY", "test-key")
+	monkeypatch.setattr(main, "TEMPORARY_CHAT", False)
+	monkeypatch.setattr(main, "GEM_ID", "")
+	request = main.ChatCompletionRequest.model_validate({
+		"model": "gemini-4-hydrogen-task",
+		"messages": [{"role": "user", "content": [
+			{"type": "text", "text": "这张图里有什么？"},
+			{"type": "image_url", "image_url": {"url": "data:image/png;base64,aW1hZ2U="}},
+		]}],
+	})
+	spec = main.resolve_model_spec(request.model)
+	assert spec is not None
+	assert main.use_chat_catchup(request, spec, "test-key") is True
+
+	bad_request = main.ChatCompletionRequest.model_validate({
+		"model": "gemini-4-hydrogen-task",
+		"messages": [{"role": "user", "content": [
+			{"type": "image_url", "image_url": {"url": "https://example.invalid/image.png"}},
+		]}],
+	})
+	with pytest.raises(main.HTTPException) as error:
+		main.use_chat_catchup(bad_request, spec, "test-key")
+	assert error.value.status_code == 400
+
+	system_attachment = main.ChatCompletionRequest.model_validate({
+		"model": "gemini-4-hydrogen-task",
+		"messages": [
+			{"role": "system", "content": [
+				{"type": "image_url", "image_url": {"url": "data:image/png;base64,aW1hZ2U="}},
+			]},
+			message("看图"),
+		],
+	})
+	with pytest.raises(main.HTTPException) as error:
+		main.use_chat_catchup(system_attachment, spec, "test-key")
+	assert error.value.status_code == 400
+
+
+def test_http_task_catchup_uploads_only_new_inline_attachments(relay):
+	client, upstream = relay
+	old_image = {
+		"role": "user",
+		"content": [
+			{"type": "text", "text": "这张图里有什么？"},
+			{"type": "image_url", "image_url": {
+				"url": "data:image/png;base64,b2xkLWltYWdl", "filename": "old.png"}},
+		],
+	}
+	first_messages = [message("下面会附一张图"), old_image]
+	first = complete(client, first_messages)
+	assert first.status_code == 200, first.text
+	first_answer = first.json()["choices"][0]["message"]
+	assert len(upstream.uploaded_files) == 1
+	assert upstream.uploaded_files[0][0][0] == "old.png"
+	assert "old-image" in upstream.uploaded_files[0][0][1]
+	assert not Path(upstream.uploaded_files[0][0][2]).exists()
+	assert upstream.calls[-1][1] == ["", "", ""]
+
+	# 完全相同的图文重试命中 receipt，不重新上传或生成。
+	first_replay = complete(client, first_messages)
+	assert first_replay.status_code == 200
+	assert first_replay.json()["choices"][0]["message"] == first_answer
+	assert len(upstream.uploaded_files) == 1 and len(upstream.calls) == 1
+
+	# 客户端继续回传整段历史（包括旧图），但这轮只问文字：旧图不应再次上传。
+	second = complete(client, [*first_messages, first_answer, message("左下角是什么？")])
+	assert second.status_code == 200, second.text
+	assert upstream.calls[-1][1][0] == "cid-1"
+	assert len(upstream.uploaded_files) == 1
+
+	new_image = {
+		"role": "user",
+		"content": [
+			{"type": "text", "text": "再看这张图"},
+			{"type": "image_url", "image_url": {
+				"url": "data:image/png;base64,bmV3LWltYWdl", "filename": "new.png"}},
+		],
+	}
+	third = complete(client, [*first_messages, first_answer, message("左下角是什么？"),
+		second.json()["choices"][0]["message"], new_image])
+	assert third.status_code == 200, third.text
+	assert upstream.calls[-1][1][0] == "cid-1"
+	assert len(upstream.uploaded_files) == 2
+	assert upstream.uploaded_files[-1][0][0] == "new.png"
+	assert "new-image" in upstream.uploaded_files[-1][0][1]
+
+
+def test_pa_task_post_send_failure_keeps_pending_and_never_resends(relay, monkeypatch):
+	client, upstream = relay
+	sent = []
+
+	async def fail_after_send(self, prompt, files=None, **kwargs):
+		on_sent = kwargs.get("on_sent")
+		assert callable(on_sent)
+		on_sent()
+		sent.append(prompt)
+		upstream.calls.append((prompt, list(self.metadata), 40))
+		raise ConnectionError("PA response disconnected after submit")
+
+	monkeypatch.setattr(main.PaTaskSession, "send_message", fail_after_send)
+	request_messages = [message("提交后断开只允许挂起，不可重复执行")]
+	first = complete(client, request_messages)
+	assert first.status_code == 503, first.text
+	store = main.get_task_session_store(main.TASK_CATCHUP_DB)
+	rows = store.list_scope(main.hmac.new(b"fake-test-key", b"gemi2api/task-catchup/v1", main.hashlib.sha256).hexdigest())
+	assert len(rows) == 1
+	assert rows[0]["pending"].get("sent") is True
+	assert len(sent) == 1
+
+	second = complete(client, request_messages)
+	assert second.status_code == 503, second.text
+	assert len(sent) == 1
+	assert len(upstream.calls) == 1
+
+	# Metadata 未到手的已发 Task 会挡住新追问，不能悄悄绕开 pending 再执行。
+	third = complete(client, [message("另一个追问不能重复或并发启动")])
+	assert third.status_code == 503, third.text
+	assert len(sent) == 1
+
+
+def test_task_request_ignores_unrelated_legacy_qa_pending(relay):
+	client, upstream = relay
+	store = main.get_task_session_store(main.TASK_CATCHUP_DB)
+	scope = main.hmac.new(b"fake-test-key", b"gemi2api/task-catchup/v1", main.hashlib.sha256).hexdigest()
+	request_messages = [message("当前 Task 应正常发出")]
+	from task_transcript import Transcript
+	input_hash = main.transcript_digest([
+		stamp.to_json(include_link_label=False) for stamp in Transcript(request_messages).stamps
+	])
+	store.save(
+		session_key="legacy-qa-without-metadata",
+		pool_scope=scope,
+		account_fingerprint=main.transcript_digest("account-A"),
+		metadata=None,
+		tail=[],
+		configuration={},
+		pending={
+			"request_hash": "legacy-qa-request",
+			"input_hash": input_hash,
+			"prompt_digest": "legacy-qa-prompt",
+			"model": "gemini-4-hydrogen",
+			"created_at": 1,
+			"reply_options": {"tool_calls": False, "task": False},
+			"configuration": {},
+			"tail": [],
+		},
+	)
+
+	response = complete(client, request_messages)
+	assert response.status_code == 200, response.text
+	assert len(upstream.calls) == 1
+	assert store.list_scope(scope)[0]["pending"]["model"] == "gemini-4-hydrogen"
+
+
+@pytest.mark.parametrize("raw, expect_tool_call", [
+	(TOOL_REPLY["text"], True),
+	("尝试调用工具：\n```tool_call\n{broken json\n```", False),
+])
+def test_task_stream_buffered_reply_parses_or_records_tool_fence(
+		relay, monkeypatch, tmp_path, raw, expect_tool_call):
+	client, upstream = relay
+	# 关闭 catchup，直接覆盖 Task + stream 的一次性回包路径。
+	monkeypatch.setattr(main, "TASK_CATCHUP_DB", "")
+	monkeypatch.setattr(main, "API_KEY", "")
+	monkeypatch.setattr(main, "TEMPORARY_CHAT", False)
+	monkeypatch.setattr(main, "GEM_ID", "")
+	monkeypatch.setenv("GEMINI_UNPARSED_TOOL_CALL_LOG", str(tmp_path / "unparsed.jsonl"))
+
+	async def fake_task(client_obj, prompt, model_spec, *, files=None, gem=""):
+		if files:
+			upstream.uploaded_files.append([
+				(Path(f).name, Path(f).read_bytes().decode("utf-8", errors="replace"), str(f))
+				for f in files
+			])
+		return SimpleNamespace(text=raw, thoughts="", metadata=["buffered-cid"], images=[])
+
+	monkeypatch.setattr(main, "_generate_task_for_client", fake_task)
+	upstream.replies.clear()
+	response = complete(client, [message(f"请执行工具-{expect_tool_call}")], tools=TOOLS, stream=True)
+	result = read_stream(response)
+	if expect_tool_call:
+		assert result.get("tool_calls")
+		assert result["tool_calls"][0]["function"]["name"] == "bash"
+		assert "```tool_call" not in result["content"]
+	else:
+		log_file = tmp_path / "unparsed.jsonl"
+		assert log_file.exists()
+		entry = json.loads(log_file.read_text(encoding="utf-8").splitlines()[-1])
+		assert entry["source"] == "stream_buffered"
+		assert raw in entry["raw_text"]
 
 
 def test_pa_transport_repeated_files_and_session_forwarding(tmp_path, monkeypatch):

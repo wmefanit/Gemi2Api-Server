@@ -2,6 +2,7 @@
 import hashlib
 import json
 import re
+import base64
 from collections import defaultdict
 from dataclasses import dataclass
 from itertools import product
@@ -70,10 +71,95 @@ def _text(content):
         return ''
     if isinstance(content, str):
         return content
-    if isinstance(content, list) and all(isinstance(part, dict) and part.get('type') in {
-            'text', 'input_text', 'output_text'} and isinstance(part.get('text'), str) for part in content):
-        return '\n'.join(part['text'] for part in content)
+    if isinstance(content, list):
+        text = []
+        for part in content:
+            if not isinstance(part, dict):
+                raise ValueError('Invalid message content part')
+            if part.get('type') in {'text', 'input_text', 'output_text'} and isinstance(part.get('text'), str):
+                text.append(part['text'])
+            elif part.get('type') in {'image_url', 'file', 'input_file', 'document'}:
+                continue
+            else:
+                raise ValueError('Unsupported cross-gateway message content part')
+        return '\n'.join(text)
     raise ValueError('Cross-gateway matching currently requires text-only messages')
+
+
+def extract_attachments(message):
+    """Decode supported inline data-URL attachments without persisting their bytes."""
+    content = message.get('content')
+    if not isinstance(content, list):
+        return []
+    attachments = []
+    for part in content:
+        if not isinstance(part, dict):
+            continue
+        kind = part.get('type')
+        if kind == 'image_url':
+            descriptor = part.get('image_url') or {}
+            data_url = descriptor.get('url') if isinstance(descriptor, dict) else None
+            filename = descriptor.get('filename') if isinstance(descriptor, dict) else None
+            attachment_type = 'image'
+        elif kind in {'file', 'input_file', 'document'}:
+            descriptor = part.get(kind) or {}
+            data_url = (descriptor.get('file_data') or descriptor.get('data') or descriptor.get('content')
+                        if isinstance(descriptor, dict) else None)
+            filename = (descriptor.get('filename') or descriptor.get('name')
+                        if isinstance(descriptor, dict) else None)
+            attachment_type = 'file'
+        else:
+            continue
+        if not isinstance(data_url, str) or not data_url.startswith('data:') or ',' not in data_url:
+            raise ValueError('Inline attachment must include a data URL with file contents')
+        header, payload = data_url.split(',', 1)
+        if ';base64' not in header.lower():
+            raise ValueError('Inline attachment data URL must use base64 encoding')
+        mime = header[5:].split(';', 1)[0].strip().lower()
+        if not mime or '/' not in mime:
+            raise ValueError('Inline attachment data URL has no valid MIME type')
+        if attachment_type == 'image' and not mime.startswith('image/'):
+            raise ValueError('image_url attachment must use an image MIME type')
+        try:
+            encoded = re.sub(r'\s+', '', payload)
+            if len(encoded) % 4 == 1:
+                raise ValueError('invalid base64 length')
+            data = base64.b64decode(encoded + '=' * (-len(encoded) % 4), altchars=b'-_', validate=True)
+        except (ValueError, base64.binascii.Error) as error:
+            raise ValueError('Inline attachment contains invalid base64 data') from error
+        filename = str(filename or ('image' if attachment_type == 'image' else 'attachment'))
+        filename = filename.replace('\\', '/').rsplit('/', 1)[-1].strip() or 'attachment'
+        content_hash = hashlib.sha256(data).hexdigest()
+        identity = digest([attachment_type, mime, filename, content_hash])
+        attachments.append({
+            'type': attachment_type,
+            'mime': mime,
+            'filename': filename,
+            'data': data,
+            'content_hash': content_hash,
+            'identity': identity,
+        })
+    return attachments
+
+
+def normalize_messages_for_hash(messages):
+    """Hash attachment bytes by identity, not by their data-URL serialization."""
+    normalized = []
+    for message in messages:
+        item = dict(message)
+        content = item.get('content')
+        if isinstance(content, list):
+            attachments = iter(extract_attachments(message))
+            normalized_parts = []
+            for part in content:
+                if isinstance(part, dict) and part.get('type') in {'image_url', 'file', 'input_file', 'document'}:
+                    attachment = next(attachments)
+                    normalized_parts.append({'type': part.get('type'), 'attachment_identity': attachment['identity']})
+                else:
+                    normalized_parts.append(part)
+            item['content'] = normalized_parts
+        normalized.append(item)
+    return normalized
 
 
 @dataclass(frozen=True)
@@ -87,8 +173,11 @@ class Stamp:
     tool_turn: bool = False
     #: 只允许占位链接标题变化，URL、其余正文和工具参数仍参与匹配。
     link_aliases: tuple[str, ...] = ()
+    attachment: str = ''
 
     def agrees(self, other, *, allow_link_label=True):
+        if self.attachment != other.attachment:
+            return False
         if self.semantic and other.semantic:
             if (self.semantic == other.semantic or self.legacy == other.semantic
                     or other.legacy == self.semantic):
@@ -105,13 +194,16 @@ class Stamp:
         return bool(self.fallback and self.fallback == other.fallback)
 
     def keys(self):
-        return tuple(key for key in (self.semantic, self.fallback, self.legacy, self.head, *self.link_aliases) if key)
+        return tuple(key for key in (self.semantic, self.fallback, self.legacy, self.head,
+                                     self.attachment, *self.link_aliases) if key)
 
     def to_json(self, *, include_link_label=True):
         value = {'semantic': self.semantic, 'fallback': self.fallback, 'head': self.head,
                  'tool_turn': self.tool_turn}
         if include_link_label and self.link_aliases:
             value['link_aliases'] = self.link_aliases
+        if self.attachment:
+            value['attachment'] = self.attachment
         return value
 
     @classmethod
@@ -120,7 +212,7 @@ class Stamp:
         if value.get('link_label'):
             aliases += (value['link_label'],)
         return cls(value['semantic'], value['fallback'], '', value.get('head', ''),
-                   bool(value.get('tool_turn')), aliases)
+                   bool(value.get('tool_turn')), aliases, value.get('attachment', ''))
 
 
 def _tool_calls(message):
@@ -148,17 +240,24 @@ class Transcript:
         self.stamps = []
         self.message_indices = []
         self.blocks = []
+        self.attachments = []
         self.instructions = []
         self.unpaired = set()
         calls_by_id = {}
         for index, message in enumerate(messages):
             role = message['role']
             text = _text(message.get('content'))
+            attachments = extract_attachments(message)
+            for attachment in attachments:
+                self.attachments.append({'message_index': index, **attachment})
+            attachment_identity = digest([item['identity'] for item in attachments]) if attachments else ''
             if role in INSTRUCTION_ROLES:
                 self.blocks.append(f'{role.capitalize()}: {text}')
                 self.instructions.append((index, self.blocks[-1]))
                 continue
             speaker = [role, message.get('name'), text]
+            if attachment_identity:
+                speaker.append(attachment_identity)
             fallback = ''
             legacy = ''
             head = ''
@@ -168,6 +267,8 @@ class Transcript:
                 semantic = speaker
                 head = digest(_stable_head(text))
                 block = f'Human: {text}'
+                if attachments:
+                    block += '\n' + '\n'.join(f"[Attachment: {item['filename']}]" for item in attachments)
             elif role == 'assistant':
                 calls = _tool_calls(message)
                 calls_by_id = dict(calls)
@@ -204,7 +305,8 @@ class Transcript:
             else:
                 raise ValueError(f'Unsupported cross-gateway message role: {role}')
             self.stamps.append(Stamp(digest(semantic) if semantic is not None else '', fallback, legacy,
-                                     head, bool(role == 'assistant' and calls), link_aliases))
+                                     head, bool(role == 'assistant' and calls), link_aliases,
+                                     attachment_identity))
             self.message_indices.append(index)
             self.blocks.append(block)
 
