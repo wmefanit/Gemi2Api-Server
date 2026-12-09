@@ -2154,7 +2154,7 @@
                 const data = await res.json();
                 if (res.ok && data.success) {
                     alert(data.message || '会话策略已保存');
-                    fetchTasks();
+                    refreshTasks();
                 } else {
                     alert(data.detail || data.message || '保存失败');
                 }
