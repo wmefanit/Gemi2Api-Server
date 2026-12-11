@@ -43,6 +43,8 @@ MODELS = {name: BUILTIN_MODELS[name] for name in (
 MAX_REPLAY_BYTES = 16 * 1024
 MAX_REWIND_REPLAY_BYTES = 128 * 1024
 PENDING_STALE_SECONDS = float(os.getenv('GEMINI_PENDING_STALE_SECONDS', '180'))
+UNKNOWN_CID_RETRY_SECONDS = float(os.getenv('GEMINI_UNKNOWN_CID_RETRY_SECONDS', '180'))
+UNKNOWN_CID_RETRY_BUDGET = 1
 _DEFAULT_READBACK_DELAYS = (0.0, 2.0, 4.0)
 
 
@@ -385,6 +387,7 @@ class CatchupRequest:
         stale = [item for item in heads if item['pending'] and item['metadata'] is None
                  and self._pending_matches_feature(item['pending'])
                  and not self._pending_may_be_sent(item['pending'])
+                 and not item['pending'].get('new_session_retry_count')
                  and item['pending'].get('input_hash') == input_hash]
         if not exact and stale:
             # 这轮从没拿到过 cid，上游没有可核对的会话，留着它只会让同一句话永久 409。
@@ -420,6 +423,8 @@ class CatchupRequest:
             head if head and head['pending'] and head['metadata'] else None
         )
         stale_excluded = set()
+        force_new_session = False
+        unknown_cid_retry_count = 0
         if pending_head:
             metadata = pending_head['metadata']
             self.stats.update(session_event='unconfirmed', session_reason='prior_request_unconfirmed',
@@ -481,6 +486,64 @@ class CatchupRequest:
                     session_reason='stale_pending_new_session',
                     fallback_trigger='stale_pending_timeout',
                 )
+            elif (metadata is None and self.spec.feature == FEATURE_TASK
+                    and self._pending_may_be_sent(pending_head['pending'])):
+                retry_count = int(pending_head['pending'].get('new_session_retry_count', 0) or 0)
+                if retry_count >= UNKNOWN_CID_RETRY_BUDGET:
+                    self.stats.update(session_event='blocked', session_reason='unknown_cid_retry_exhausted')
+                    raise RuntimeError('Sent Task without conversation ID already used its one fresh-session retry')
+                age = max(0.0, time.time() - float(
+                    pending_head['pending'].get('created_at') or pending_head.get('updated_at') or time.time()))
+                if age < UNKNOWN_CID_RETRY_SECONDS:
+                    retry_after = max(1, int(UNKNOWN_CID_RETRY_SECONDS - age + 0.999))
+                    self.stats.update(session_event='unconfirmed', session_reason='upstream_unconfirmed_no_cid',
+                                      retry_after_seconds=retry_after)
+                    raise RuntimeError('Sent Task has no conversation ID yet; wait before one fresh-session retry')
+
+                # Reserve the sole retry before doing any I/O. Reuse the local checkpoint
+                # key and atomically replace its pending record, so a crash cannot erase
+                # the retry budget and permit unlimited duplicate submissions.
+                retry_pending = dict(pending_head['pending'])
+                retry_pending['new_session_retry_count'] = retry_count + 1
+                retry_pending['new_session_retry_at'] = time.time()
+                retry_pending['sent'] = False
+                fresh_head = {
+                    **pending_head,
+                    'metadata': None,
+                    'tail': [],
+                    'configuration': {},
+                    'receipt': None,
+                    '_unknown_cid_retry_count': retry_count + 1,
+                }
+                self.store.save(**self._fields(fresh_head), pending=retry_pending)
+                unknown_cid_retry_count = retry_count + 1
+                self._release()
+                reason = 'unknown_cid_new_session_retry'
+                head, offset, count = fresh_head, 0, 0
+                force_new_session = True
+                self.stats.update(
+                    session_event='restarting', session_reason=reason,
+                    previous_cid=None, anchor_messages=0,
+                    unknown_cid_age_seconds=int(age),
+                    unknown_cid_retry_count=retry_count + 1,
+                )
+                logger.warning(
+                    'gemini_catchup event=unknown_cid_new_session_retry age_seconds=%d retry=%d',
+                    int(age), retry_count + 1,
+                )
+            elif (metadata is None and self.spec.feature == FEATURE_TASK
+                    and not self._pending_may_be_sent(pending_head['pending'])
+                    and int(pending_head['pending'].get('new_session_retry_count', 0) or 0) > 0):
+                # Retry reservation survived, but the new request was not submitted yet.
+                # Resume that same one-time attempt instead of consuming another retry.
+                unknown_cid_retry_count = int(pending_head['pending']['new_session_retry_count'])
+                fresh_head = {**pending_head, '_unknown_cid_retry_count': unknown_cid_retry_count}
+                head, offset, count = fresh_head, 0, 0
+                reason = 'unknown_cid_new_session_retry'
+                force_new_session = True
+                self.stats.update(session_event='restarting', session_reason=reason,
+                                  previous_cid=None, anchor_messages=0,
+                                  unknown_cid_retry_count=unknown_cid_retry_count)
             elif recovered is ABSENT:
                 # 没有 cid 或原账号已不在或确认上游未落地：作废卡点重发。
                 self.store.discard_pending(pending_head)
@@ -526,7 +589,9 @@ class CatchupRequest:
         if head is None and requires_history and len(transcript.stamps) < 2:
             self.stats['session_reason'] = 'missing_history'
             raise RuntimeError('An external response ID alone cannot restore the dialogue')
-        self.stats['previous_cid'] = fp(head['metadata'][0]) if head else None
+        self.stats['previous_cid'] = (
+            fp(head['metadata'][0]) if head and head['metadata'] else None
+        )
         prior_feature = (head['configuration'] or {}).get('feature') if head else None
         if head is not None and prior_feature is not None and prior_feature != self.spec.feature:
             # 问答和 Task 的上下文存在不同链路，串过去只会按旧模式回答
@@ -536,7 +601,9 @@ class CatchupRequest:
                               anchor_messages=count)
             head, offset, count = None, 0, 0
             reason = 'feature_changed'
-        if reason == 'anchor_miss':
+        if force_new_session:
+            pass
+        elif reason == 'anchor_miss':
             reason = self._rewind_reason(transcript, heads)
         elif reason == 'history_conflict' and head is not None and is_client_rewind(transcript, head['tail']):
             # 客户端丢弃了未完成的工具轮次又重问：上游那条会话里已经有这次调用，
@@ -554,7 +621,8 @@ class CatchupRequest:
         full_bytes = self.stats['full_prompt_bytes'] = len(full.encode())
         estimated_tokens = self.stats['estimated_context_tokens'] = estimate_context_tokens(full)
         max_context_tokens = max_context_tokens_limit()
-        if head is not None and max_context_tokens > 0 and estimated_tokens > max_context_tokens:
+        if (head is not None and not force_new_session
+                and max_context_tokens > 0 and estimated_tokens > max_context_tokens):
             logger.info(
                 "gemini_catchup event=context_token_limit previous_cid=%s estimated_tokens=%d limit=%d",
                 fp(head['metadata'][0]) if head.get('metadata') else None,
@@ -564,12 +632,18 @@ class CatchupRequest:
             head, offset, count = None, 0, 0
             reason = 'context_token_limit'
             self.stats.update(routing_decision=reason, session_reason=reason, anchor_messages=0)
-        head, offset, reason = await self._select_lease(transcript, heads, head, offset, reason)
+        if force_new_session:
+            failure = await self._acquire()
+            if failure:
+                self.stats['session_reason'] = failure
+                raise CookiePoolUnavailable(self._last_acquire_error or '没有可用的 Gemini 账号')
+        else:
+            head, offset, reason = await self._select_lease(transcript, heads, head, offset, reason)
         quota_excluded = set()
         pool = await self._pool()
         max_switches = max(1, len(getattr(pool, 'slots', None) or ()))
         for attempt in range(max_switches):
-            previous = head['metadata'][0] if head else None
+            previous = head['metadata'][0] if head and head.get('metadata') else None
             prior_config = head['configuration'] if head else {}
             configuration, overlay = self._configuration(transcript, offset, prior_config, tools, choice)
             # 会话记住自己的模式：Task 请求和普通问答的上下文存在完全不同的链路上，
@@ -607,6 +681,8 @@ class CatchupRequest:
                             f"可用账号额度已满，且池中暂无其他可切换账号（{self._last_acquire_error or '无其他可用账号'}）"
                         )
                     raise CookiePoolUnavailable(self._last_acquire_error or '没有可用的 Gemini 账号')
+            if unknown_cid_retry_count:
+                head['account_fingerprint'] = digest(self.lease.psid)
             if head is None:
                 head = {'session_key': uuid.uuid4().hex, 'pool_scope': scope,
                         'account_fingerprint': digest(self.lease.psid), 'metadata': None,
@@ -624,6 +700,8 @@ class CatchupRequest:
                        'tail': [stamp.to_json() for stamp in [*head['tail'], *(
                            stamp for index, stamp in zip(transcript.message_indices, transcript.stamps)
                            if index >= offset)][-MAX_STORED_MESSAGES:]]}
+            if unknown_cid_retry_count:
+                pending['new_session_retry_count'] = unknown_cid_retry_count
             if getattr(self.spec, 'feature', 0) == FEATURE_TASK:
                 # Task 走 PA 通道，但会话编排（续聊/补聊/切聊）仍由 catchup 管，
                 # 这里只把发送层换成 PA 适配器，其余逻辑一行不动。
@@ -681,13 +759,30 @@ class CatchupRequest:
                     self.store.discard_pending(head)
                     self.stats.update(session_event='blocked', session_reason='upstream_soft_error', pending_discarded=True)
                 elif self._wire_count() == start:
-                    self.store.discard_pending(head)
-                    self.stats.update(session_event='blocked', session_reason='not_sent', pending_discarded=True)
+                    if pending.get('new_session_retry_count'):
+                        # A reserved fresh-session retry that failed before submit remains
+                        # resumable; it has not consumed the upstream-side retry yet.
+                        pending['sent'] = False
+                        self.store.save(**self._fields(head), pending=pending)
+                        self.stats.update(session_event='blocked', session_reason='not_sent',
+                                          pending_discarded=False)
+                    else:
+                        self.store.discard_pending(head)
+                        self.stats.update(session_event='blocked', session_reason='not_sent', pending_discarded=True)
                 else:
                     self.stats['session_reason'] = 'upstream_unconfirmed'
                     observed_cid = self.chat.cid
                     if previous and observed_cid and observed_cid != previous:
                         self.stats.update(session_reason='upstream_changed_cid', observed_cid=fp(observed_cid))
+                    elif not observed_cid and pending.get('sent') is True and self.spec.feature == FEATURE_TASK:
+                        age = max(0.0, time.time() - float(pending.get('created_at') or time.time()))
+                        retry_count = int(pending.get('new_session_retry_count', 0) or 0)
+                        if retry_count >= UNKNOWN_CID_RETRY_BUDGET:
+                            self.stats.update(session_reason='unknown_cid_retry_exhausted',
+                                              unknown_cid_retry_count=retry_count)
+                        else:
+                            self.stats.update(session_reason='upstream_unconfirmed_no_cid',
+                                              retry_after_seconds=max(1, int(UNKNOWN_CID_RETRY_SECONDS - age + 0.999)))
                     if not isinstance(error, asyncio.CancelledError):
                         try:
                             recovered = await self._recover({**head, 'pending': pending})

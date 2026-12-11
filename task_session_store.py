@@ -184,6 +184,7 @@ class TaskSessionStore:
                  pending_json,receipt_json,updated_at)
                 VALUES (?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(session_key) DO UPDATE SET
+                    account_fingerprint=excluded.account_fingerprint,
                     metadata_json=excluded.metadata_json,
                     tail_json=excluded.tail_json,
                     configuration_json=excluded.configuration_json,

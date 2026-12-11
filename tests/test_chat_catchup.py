@@ -673,7 +673,9 @@ def test_http_task_catchup_uploads_only_new_inline_attachments(relay):
 	assert "new-image" in upstream.uploaded_files[-1][0][1]
 
 
-def test_pa_task_post_send_failure_keeps_pending_and_never_resends(relay, monkeypatch):
+def test_pa_task_post_send_failure_waits_then_replays_once_in_fresh_session(relay, monkeypatch):
+	import task_catchup
+
 	client, upstream = relay
 	sent = []
 	original_send = main.PaTaskSession.send_message
@@ -700,14 +702,78 @@ def test_pa_task_post_send_failure_keeps_pending_and_never_resends(relay, monkey
 
 	second = complete(client, request_messages)
 	assert second.status_code == 503, second.text
+	assert second.json()["detail"]["code"] == "upstream_unconfirmed_no_cid"
+	assert second.json()["detail"]["retry_after_seconds"] > 0
+	assert second.headers["retry-after"] == str(second.json()["detail"]["retry_after_seconds"])
 	assert len(sent) == 1
 	assert len(upstream.calls) == 1
+
+	# Treat the wait window as elapsed: reserve one retry and submit the same history
+	# into a fresh chat. Its uncertain result exhausts the one-shot retry budget.
+	monkeypatch.setattr(task_catchup, "UNKNOWN_CID_RETRY_SECONDS", 0)
+	retry = complete(client, request_messages)
+	assert retry.status_code == 502, retry.text
+	assert retry.json()["detail"]["code"] == "unknown_cid_retry_exhausted"
+	assert len(sent) == 2
+	assert len(upstream.calls) == 2
+	assert all(not call[1] for call in upstream.calls)
+
+	final = complete(client, request_messages)
+	assert final.status_code == 502, final.text
+	assert final.json()["detail"]["code"] == "unknown_cid_retry_exhausted"
+	assert len(sent) == 2
+	assert len(upstream.calls) == 2
 
 	# 相同请求仍被保护；不同请求使用独立会话，不被这条未知结果挂账挡住。
 	third = complete(client, [message("这是另一个独立请求")])
 	assert third.status_code == 200, third.text
-	assert len(sent) == 1
-	assert len(upstream.calls) == 2
+	assert len(sent) == 2
+	assert len(upstream.calls) == 3
+
+
+def test_reserved_unknown_cid_retry_survives_pre_submit_failure(relay, monkeypatch):
+	import task_catchup
+
+	client, upstream = relay
+	original_send = main.PaTaskSession.send_message
+	phase = {"value": "initial"}
+	actual_submissions = []
+
+	async def fail_at_phase(self, prompt, files=None, **kwargs):
+		on_sent = kwargs["on_sent"]
+		if phase["value"] == "pre_submit":
+			phase["value"] = "post_submit"
+			raise ConnectionError("failed before Task submit")
+		on_sent()
+		actual_submissions.append(list(self.metadata))
+		upstream.calls.append((prompt, list(self.metadata), 40))
+		raise ConnectionError("Task response disconnected after submit")
+
+	monkeypatch.setattr(main.PaTaskSession, "send_message", fail_at_phase)
+	monkeypatch.setattr(task_catchup, "UNKNOWN_CID_RETRY_SECONDS", 0)
+	request_messages = [message("恢复重试预留后仍只允许提交一次")]
+	first = complete(client, request_messages)
+	assert first.status_code == 503
+	assert first.json()["detail"]["code"] == "upstream_unconfirmed_no_cid"
+	assert len(actual_submissions) == 1
+
+	phase["value"] = "pre_submit"
+	second = complete(client, request_messages)
+	assert second.status_code == 502
+	assert second.json()["detail"]["code"] == "not_sent"
+	store = main.get_task_session_store(main.TASK_CATCHUP_DB)
+	scope = main.hmac.new(b"fake-test-key", b"gemi2api/task-catchup/v1", main.hashlib.sha256).hexdigest()
+	pending = next(row["pending"] for row in store.list_scope(scope) if row["pending"])
+	assert pending["sent"] is False
+	assert pending["new_session_retry_count"] == 1
+	assert len(actual_submissions) == 1
+
+	phase["value"] = "post_submit"
+	third = complete(client, request_messages)
+	assert third.status_code == 502
+	assert third.json()["detail"]["code"] == "unknown_cid_retry_exhausted"
+	assert len(actual_submissions) == 2
+	assert all(not metadata for metadata in actual_submissions)
 
 
 def test_task_request_ignores_unrelated_legacy_qa_pending(relay):

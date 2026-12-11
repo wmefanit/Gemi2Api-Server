@@ -1833,6 +1833,7 @@ class ChatCatchupRequest(CatchupRequest):
 			'ambiguous_anchor_new_session', 'feature_changed',
 			'reconciled_new_session', 'original_account_missing',
 			'original_account_quota_exhausted', 'quota_exhausted_switch',
+			'unknown_cid_new_session_retry',
 		}:
 			return MAX_HTTP_FRESH_REPLAY_BYTES
 		return super()._replay_limit(reason)
@@ -2062,7 +2063,9 @@ _CATCHUP_ERROR_MESSAGES = {
 	"account_unavailable": "当前没有可用的 Gemini 账号，请稍后重试。",
 	"original_account_unavailable": "原会话所属账号暂时冷却或不可用，已保留断点，请稍后重试以继续原会话。",
 	"upstream_unauthenticated": "账号登录态已失效或未通过鉴权，请检查 Cookie Keeper 或重新导入 Cookie。",
-	"upstream_unconfirmed": "请求已发往 Gemini 但等回复超时/断流且暂未捞回，已保留挂账，重试同一请求即可继续捞回。",
+	"upstream_unconfirmed": "请求结果暂时未确认，网关正在保留状态；请按 Retry-After 等待后重试同一请求。",
+	"upstream_unconfirmed_no_cid": "Gemini 连接中断且未取得会话编号。请等待 Retry-After 秒后重试；网关只会用新会话补发一次，可能重复执行。",
+	"unknown_cid_retry_exhausted": "新会话补发仍未确认；为避免重复执行，网关已停止自动重发。请新开会话或人工确认上游结果后再试。",
 	"prior_request_unconfirmed": "上一轮请求尚未确认且原账号暂时不可用，已保留挂账，请稍后重试。",
 	"invalid_request": "请求消息格式无效（消息不能为空且必须以 user 或 tool 消息结尾）。",
 	"missing_tool_context": "工具结果缺少配对的工具调用上下文（tool_call_id 不匹配或前序调用已丢失）。",
@@ -2245,20 +2248,27 @@ async def _create_catchup_completion_inner(request, spec, api_key, completion_id
 		_INFLIGHT_CATCHUP[inflight_key] = new_task
 		return new_task, worker
 
-	def _build_error_detail(reason, outcome):
+	def _build_error_detail(reason, outcome, stats=None):
 		if reason in {
 			'store_busy', 'account_unavailable', 'original_account_unavailable',
 			'upstream_unauthenticated', 'upstream_unconfirmed', 'prior_request_unconfirmed',
-			'upstream_soft_error', 'quota_exhausted',
+			'upstream_unconfirmed_no_cid', 'upstream_soft_error', 'quota_exhausted',
 		}:
 			status = 503
-			retry_after = "1" if reason == 'store_busy' else "2"
+			retry_after = (
+				str(max(1, int((stats or {}).get('retry_after_seconds', 2))))
+				if reason == 'upstream_unconfirmed_no_cid'
+				else ("1" if reason == 'store_busy' else "2")
+			)
 			headers = {"Retry-After": retry_after}
 		elif reason in {'invalid_request', 'missing_tool_context', 'missing_history'}:
 			status = 400
 			headers = None
 		elif reason == 'replay_limit':
 			status = 413
+			headers = None
+		elif reason == 'unknown_cid_retry_exhausted':
+			status = 502
 			headers = None
 		else:
 			status = 502
@@ -2268,6 +2278,8 @@ async def _create_catchup_completion_inner(request, spec, api_key, completion_id
 			"message": _CATCHUP_ERROR_MESSAGES.get(reason, f"网关处理失败（{reason}），请查看日志 request_id={req_id}。"),
 			"request_id": req_id,
 		}
+		if reason == 'upstream_unconfirmed_no_cid':
+			detail['retry_after_seconds'] = max(1, int((stats or {}).get('retry_after_seconds', 1)))
 		outcome_text = str(outcome).strip()
 		detail["cause"] = (
 			f"{type(outcome).__name__}: {outcome_text[:200]}" if outcome_text else type(outcome).__name__
@@ -2280,7 +2292,7 @@ async def _create_catchup_completion_inner(request, spec, api_key, completion_id
 		# 非流式：客户端超时/断连时仅取消当前协程等待，后台任务继续把上游生成和回读捞取跑完落库。
 		outcome, stats, reason = await asyncio.shield(task)
 		if reason is not None:
-			status, headers, detail = _build_error_detail(reason, outcome)
+			status, headers, detail = _build_error_detail(reason, outcome, stats)
 			raise HTTPException(status_code=status, detail=detail, headers=headers) from outcome
 		result = outcome
 		choice = _render_catchup_choice(result['choices'][0])
@@ -2311,7 +2323,7 @@ async def _create_catchup_completion_inner(request, spec, api_key, completion_id
 	if task.done():
 		outcome, stats, reason = task.result()
 		if reason is not None:
-			status, headers, detail = _build_error_detail(reason, outcome)
+			status, headers, detail = _build_error_detail(reason, outcome, stats)
 			raise HTTPException(status_code=status, detail=detail, headers=headers) from outcome
 
 	response = {"id": completion_id, "created": created_time, "model": request.model}
@@ -2337,15 +2349,15 @@ async def _create_catchup_completion_inner(request, spec, api_key, completion_id
 				break
 			# 首轮等待超时且挂账仍在库：流本身还活着，就继续一边发心跳一边原连接捞回，不甩 503 折腾客户端重发；
 			# 若挂账已明确作废（如从未拿到 cid），不再在流内盲目重发整轮长历史。
-			if reason == 'upstream_unconfirmed' and not stats.get('pending_discarded') and time.monotonic() < recovery_deadline:
+			if reason in {'upstream_unconfirmed', 'upstream_unconfirmed_no_cid'} and not stats.get('pending_discarded') and time.monotonic() < recovery_deadline:
 				sleep_left = min(3.0, max(0.0, recovery_deadline - time.monotonic()))
 				if sleep_left > 0:
 					await asyncio.sleep(sleep_left)
 				yield ": keepalive\n\n"
 				cur_task, _ = _get_or_start_task()
 				continue
-			_, _, detail = _build_error_detail(reason, outcome)
-			yield f"data: {json.dumps({'error': {'message': detail['message'], 'type': 'server_error', 'code': reason, 'request_id': req_id, 'cause': detail.get('cause')}}, ensure_ascii=False)}\n\n"
+			_, _, detail = _build_error_detail(reason, outcome, stats)
+			yield f"data: {json.dumps({'error': {'message': detail['message'], 'type': 'server_error', 'code': reason, 'request_id': req_id, 'cause': detail.get('cause'), 'retry_after_seconds': detail.get('retry_after_seconds')}}, ensure_ascii=False)}\n\n"
 			yield "data: [DONE]\n\n"
 			return
 
