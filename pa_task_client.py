@@ -203,6 +203,9 @@ async def page_credentials(session: Any, cache: Optional[dict] = None) -> tuple:
 	if cached and time.time() - cached[0] < _PAGE_TTL:
 		return cached[1], cached[2]
 	response = await asyncio.wait_for(session.get(PAGE_URL), timeout=60)
+	status = getattr(response, "status_code", 0)
+	if status and status != 200:
+		raise pa.PaError(f"官网首页 HTTP {status}")
 	boot = parse_page_bootstrap(getattr(response, "text", "") or "")
 	store[key] = (time.time(), boot["api_key"], boot["server_token"])
 	if cache is None:
@@ -225,7 +228,7 @@ class PaChannel:
 		self.closed = False
 		self.ended = False
 
-	async def send(self, messages: list) -> None:
+	async def send(self, messages: list, *, on_submit: Any = None) -> None:
 		body = pa.encode_uplink(messages, self.ofs)
 		query = (
 			f"VER=8&gsessionid={pa.escape(self.gsessionid)}&SID={pa.escape(self.sid)}"
@@ -233,11 +236,29 @@ class PaChannel:
 		)
 		self.rid += 1
 		self.ofs += len(messages)
-		response = await self.session.post(
-			f"{pa.CHANNEL_URL}?{query}",
-			data=body,
-			headers=pa.channel_request_headers(self.language, method="POST", account_id=self.account_id),
-		)
+		checker = getattr(self.session, "_check_session_closed", None)
+		if callable(checker):
+			try:
+				checker()
+			except Exception as error:
+				_mark_delivery_state(error, "not_sent")
+				raise
+		if on_submit is not None:
+			try:
+				on_submit()
+			except Exception as error:
+				_mark_delivery_state(error, "not_sent")
+				raise
+		try:
+			response = await self.session.post(
+				f"{pa.CHANNEL_URL}?{query}",
+				data=body,
+				headers=pa.channel_request_headers(self.language, method="POST", account_id=self.account_id),
+			)
+		except Exception as error:
+			# post() 抛出时无法知道是否已写入 socket，按未知送达 fail-closed。
+			_mark_delivery_state(error, "unknown")
+			raise
 		status = getattr(response, "status_code", 0)
 		if status and status != 200:
 			raise pa.PaError(f"processSession 上行 HTTP {status}")
@@ -411,6 +432,36 @@ def _is_session_closed(error: BaseException) -> bool:
 	return "Session is closed" in str(error)
 
 
+def _mark_delivery_state(error: BaseException, state: str) -> None:
+	"""在异常上记录 PA 正文是否已交给 HTTP 层；第三方异常不一定允许挂属性。"""
+	try:
+		setattr(error, "_pa_delivery_state", state)
+	except Exception:
+		pass
+
+
+def _delivery_state(error: BaseException) -> str:
+	return str(getattr(error, "_pa_delivery_state", "") or "")
+
+
+def _is_provably_pre_submit_error(error: BaseException) -> bool:
+	"""只接受有证据证明 Task 正文尚未提交的错误进入原账号即时重试。"""
+	state = _delivery_state(error)
+	if state:
+		return state == "not_sent"
+	text = str(error).lower()
+	if _is_session_closed(error):
+		# 兼容 SDK 在建通道/测试桩阶段直接抛出的闭会话异常；实际 POST
+	# 过程中 PaChannel 会把未知送达显式标成 unknown，覆盖这个兜底。
+		return True
+	if "握手" in text or "官网首页 http " in text or "官网页面" in text:
+		return True
+	code = getattr(error, "code", None)
+	if code in {5, 6, 7, 35}:
+		return True
+	return bool(re.search(r"curl:\s*\((?:5|6|7|35)\)(?:\D|$)", text))
+
+
 def _invalidate_page_cache(session: Any) -> None:
 	if session is None:
 		return
@@ -419,24 +470,30 @@ def _invalidate_page_cache(session: Any) -> None:
 	_PAGE_BOOTSTRAP.pop(key, None)
 
 
+class AttachmentUploadError(RuntimeError):
+	"""附件上传失败；不自动重传文件，避免重复消耗出口流量。"""
+
+
 def _is_retryable_pre_send_error(error: BaseException) -> bool:
-	"""发包确认前（尚未触发 on_sent）的可安全自愈重试错误。"""
-	if _is_quota_or_rate_limit_error(error):
+	"""Task 内容尚未交给 processSession 时，可安全进行一次即时自愈。"""
+	if isinstance(error, AttachmentUploadError) or _is_quota_or_rate_limit_error(error):
 		return False
 	if _is_session_closed(error):
 		return True
-	if isinstance(error, (asyncio.TimeoutError, TimeoutError, ConnectionError, OSError)):
+	if isinstance(error, (asyncio.TimeoutError, TimeoutError)):
 		return True
-	text = str(error)
+	if isinstance(error, ConnectionError):
+		return True
+	if isinstance(error, OSError):
+		return getattr(error, "errno", None) in {5, 6, 7, 101, 103, 104, 110, 113, 32}
+	text = str(error).lower()
 	if isinstance(error, pa.PaError) and (
-		any(f"HTTP {code}" in text for code in ("401", "403", "500", "502", "503", "504"))
+		any(f"http {code}" in text for code in ("401", "403", "500", "502", "503", "504"))
 		or "握手没有返回会话" in text
+		or "官网首页 http 5" in text
 	):
 		return True
-	return any(
-		marker in text
-		for marker in ("502", "503", "504", "curl: (28)", "curl: (35)", "curl: (52)", "curl: (56)")
-	)
+	return bool(re.search(r"curl:\s*\((?:5|6|7|18|28|35|52|55|56|92)\)(?:\D|$)", text))
 
 
 def _is_quota_or_rate_limit_error(error: BaseException) -> bool:
@@ -458,14 +515,12 @@ async def generate_task(
 	prompt: str,
 	**kwargs: Any,
 ) -> Any:
-	"""发一次真实 Task。
-
-	建连/上行阶段（on_sent 触发前）若遇 processSession 502/503/504、握手丢失、
-	缓存页凭据过期或 SDK 轮换关连接，清缓存并换新通道自愈重试，不把瞬时错误甩给客户端。
-	一旦 on_sent 已触发，绝不原地重发，交给上层回读兜底。
-	"""
+	"""发一次 Task；只对内容提交前的故障原账号即时重试一次。"""
 	orig_on_sent = kwargs.pop("on_sent", None)
-	max_attempts = 3
+	files = kwargs.pop("files", None)
+	max_attempts = 2
+	preflight_ready = False
+	uploaded_files = None
 	for attempt in range(max_attempts):
 		sent_dispatched = False
 
@@ -475,22 +530,39 @@ async def generate_task(
 			if orig_on_sent is not None:
 				orig_on_sent()
 
-		call_kwargs = {**kwargs, "on_sent": _tracked_on_sent}
 		try:
-			return await _generate_task_once(client, prompt, **call_kwargs)
+			if not preflight_ready:
+				ready = await ensure_task_ready(client)
+				# 旧测试/调用方的兼容桩返回 None；真实辅助函数返回 False
+				# 时不要把失败记成 ready，下一次安全重试仍会再次补初始化。
+				preflight_ready = ready is not False
+			if uploaded_files is None:
+				try:
+					uploaded_files = await _upload_pa_files(client, files)
+				except Exception as error:
+					raise AttachmentUploadError(f"Task attachment upload failed: {error}") from error
+			return await _generate_task_once(
+				client, prompt, **kwargs, uploaded_files=uploaded_files,
+				preflight_ready=True, on_sent=_tracked_on_sent,
+			)
 		except Exception as error:
-			if sent_dispatched or attempt >= max_attempts - 1 or not _is_retryable_pre_send_error(error):
+			if (sent_dispatched or attempt >= max_attempts - 1
+					or not _is_retryable_pre_send_error(error)
+					or not _is_provably_pre_submit_error(error)):
 				raise
-			_invalidate_page_cache(getattr(client, "client", None))
-			if _is_session_closed(error) or "HTTP 401" in str(error) or "HTTP 403" in str(error):
-				logger.warning("Task 通道建连阶段连接/鉴权异常，重连后重试（第 %d/%d 次）：%s", attempt + 1, max_attempts, error)
+			if _is_session_closed(error) or "http 401" in str(error).lower() or "http 403" in str(error).lower():
+				_invalidate_page_cache(getattr(client, "client", None))
+				logger.warning("Task 内容提交前会话失效，原账号立即重连一次：%s", error)
 				init = getattr(client, "init", None)
 				if init is not None:
 					reconnect_timeout = max(float(getattr(client, "timeout", 180.0) or 180.0), 180.0)
 					await init(timeout=reconnect_timeout, auto_refresh=getattr(client, "auto_refresh", True))
+				preflight_ready = False
+			elif "官网首页 http 5" in str(error).lower():
+				# 首页 5xx 只丢页面凭据；客户端登录态仍可复用。
+				_invalidate_page_cache(getattr(client, "client", None))
 			else:
-				logger.warning("Task 上行前遇到瞬时故障，退避后换新通道重试（第 %d/%d 次）：%s", attempt + 1, max_attempts, error)
-				await asyncio.sleep(0.5 * (attempt + 1))
+				logger.warning("Task 内容提交前网络失败，原账号立即重试一次，不退避、不换号：%s", error)
 
 
 async def _upload_pa_files(client: Any, files: Any) -> list[tuple[str, str]]:
@@ -510,26 +582,13 @@ async def _upload_pa_files(client: Any, files: Any) -> list[tuple[str, str]]:
 			file_arg, filename = item
 		else:
 			file_arg, filename = item, parse_file_name(item)
-		last_error: Optional[BaseException] = None
-		for attempt in range(2):
-			try:
-				url = await upload_file(
-					file_arg,
-					client=upload_session,
-					push_id=push_id,
-					filename=filename,
-				)
-				uploaded.append((url, filename))
-				last_error = None
-				break
-			except Exception as error:
-				last_error = error
-				if attempt == 0 and any(code in str(error) for code in ("502", "503", "504")):
-					await asyncio.sleep(0.5)
-					continue
-				raise
-		if last_error is not None:
-			raise last_error
+		url = await upload_file(
+			file_arg,
+			client=upload_session,
+			push_id=push_id,
+			filename=filename,
+		)
+		uploaded.append((url, filename))
 	return uploaded
 
 
@@ -546,6 +605,8 @@ async def _generate_task_once(
 	context_id: str = "",
 	metadata: tuple = (),
 	files: Any = None,
+	uploaded_files: Optional[list[tuple[str, str]]] = None,
+	preflight_ready: bool = False,
 	on_sent: Any = None,
 	timeout: float = DEFAULT_TIMEOUT,
 	readback_delays: tuple = READBACK_DELAYS,
@@ -555,10 +616,16 @@ async def _generate_task_once(
 	if session is None:
 		raise pa.PaError("客户端未初始化，无法建立 Task 通道")
 
-	# 偏好 222 + UVb0T 条款同意都是幂等的，复用问答链路的同一个初始化
-	await ensure_task_ready(client)
-	uploaded_files = await _upload_pa_files(client, files)
-	api_key, server_token = await page_credentials(session)
+	# 直接调用时仍自行预热/上传；重试包装器传入预热结果与同一组已上传文件引用。
+	if not preflight_ready:
+		await ensure_task_ready(client)
+	if uploaded_files is None:
+		uploaded_files = await _upload_pa_files(client, files)
+	try:
+		api_key, server_token = await page_credentials(session)
+	except Exception as error:
+		_mark_delivery_state(error, "not_sent")
+		raise
 	boot = _PAGE_BOOTSTRAP.get(_session_cache_key(session), {})
 	lang = getattr(client, "language", None) or boot.get("language") or language or "zh-CN"
 	build_label = getattr(client, "build_label", None) or boot.get("build_label") or ""
@@ -581,7 +648,11 @@ async def _generate_task_once(
 		build_label=build_label,
 		request_id=request_id,
 	)
-	channel = await open_channel(session, api_key, server_token, effective_header, request_id)
+	try:
+		channel = await open_channel(session, api_key, server_token, effective_header, request_id)
+	except Exception as error:
+		_mark_delivery_state(error, "not_sent")
+		raise
 
 	deadline = time.monotonic() + timeout
 	text = thoughts = cid = rid = rcid = ""
@@ -592,12 +663,8 @@ async def _generate_task_once(
 			pa.build_session_message(model_hash, lang, request_id, inner),
 			pa.build_prompt_message(prompt),
 		]
-		# 从发起提交起即视为“可能送达”：HTTP 连接若在写入部分请求后断开，
-		# 客户端无法证明上游没收到；上层应保留 pending，不能盲目重跑 Task。
-		if on_sent is not None:
-			on_sent()
 		await asyncio.wait_for(
-			channel.send(messages),
+			channel.send(messages, on_submit=on_sent),
 			timeout=30.0,
 		)
 

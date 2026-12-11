@@ -25,6 +25,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 from contextlib import asynccontextmanager, nullcontext
 from datetime import datetime
 from enum import Enum
@@ -34,6 +35,7 @@ import logging
 import math
 import os
 import re
+import socket
 import ssl
 import tempfile
 import time
@@ -580,26 +582,39 @@ def looks_like_auth_failure(message: str) -> bool:
 
 
 def is_transient_network_failure(error: BaseException) -> bool:
-	"""标记与账号身份无关的网络/出口失败，不对 Cookie 槽位施加冷却或降级。"""
+	"""网络路径失败，不将其当作 Cookie/账号故障。"""
 	seen = set()
 	current = error
+	network_errno = {
+		errno.ECONNABORTED, errno.ECONNREFUSED, errno.ECONNRESET, errno.EHOSTUNREACH,
+		errno.ENETUNREACH, errno.ETIMEDOUT, errno.EPIPE,
+	}
+	curl_network_codes = {5, 6, 7, 18, 28, 35, 52, 55, 56, 92}
 	while current is not None and id(current) not in seen:
 		seen.add(id(current))
-		if isinstance(current, (TemporarilyBlockedError, ssl.SSLError)) or (
+		if isinstance(current, (TimeoutError, asyncio.TimeoutError)) and "client.init 超过" in str(current):
+			return False
+		if isinstance(current, (TemporarilyBlockedError, ssl.SSLError, TimeoutError,
+					 asyncio.TimeoutError, ConnectionError, socket.gaierror)) or (
 			CurlSSLError and isinstance(current, CurlSSLError)
 		):
 			return True
+		if isinstance(current, OSError) and getattr(current, 'errno', None) in network_errno:
+			return True
+		response = getattr(current, 'response', None)
+		status = getattr(current, 'status_code', None) or getattr(response, 'status_code', None)
+		if status in {500, 502, 503, 504, 520, 521, 522, 523, 524}:
+			return True
 		message = str(current).lower()
 		if re.search(
-			r"curl:\s*\(?35\)?|ssl_connect|ssl_error_syscall|"
-			r"your ip address has been temporarily flagged or blocked by google",
+			r"curl:\s*\((?:5|6|7|18|28|35|52|55|56|92)\)(?:\D|$)|ssl_connect|ssl_error_syscall|"
+			r"your ip address has been temporarily flagged or blocked by google|"
+			r"\bhttp\s*(?:500|502|503|504|520|521|522|523|524)\b",
 			message,
 		):
 			return True
 		if CurlError and isinstance(current, CurlError):
-			# CurlError also represents timeouts and unrelated transport failures. Treat
-			# only libcurl's explicit TLS handshake error (35) as this transient class.
-			if getattr(current, "code", None) == 35:
+			if getattr(current, "code", None) in curl_network_codes:
 				return True
 		current = current.__cause__ or current.__context__
 	return False
@@ -1529,14 +1544,13 @@ class CookiePool:
 								await asyncio.wait_for(
 									client._sync_activity(),
 									timeout=min(self.init_timeout, 20.0),
-								)
+									)
 								slot.last_activity_at = time.time()
 							except Exception as e:
 								logger.warning("账号 %s 活跃心跳失败：%s", slot.entry.name, str(e) or type(e).__name__)
 								if (
-									_is_unauthenticated(client)
-									or looks_like_auth_failure(str(e))
-									or isinstance(e, (TimeoutError, asyncio.TimeoutError, ConnectionError, OSError))
+									_is_unauthenticated(client) or looks_like_auth_failure(str(e))
+									or is_transient_network_failure(e)
 								):
 									slot.client = None
 									await _safe_close(client)
@@ -2153,9 +2167,9 @@ class CookiePool:
 			or looks_like_auth_failure(slot.last_error)
 		)
 		if transient_network:
-			# SSL/出口 1060 是网络路径状态，不是账号状态；代理可换出口，立刻允许重试。
+			# 网络错误不是账号错误：不冷却、不切号；但坏掉的 HTTP session
+			# 不能留在池里反复复用，丢客户端后仍由同一个账号重新建连接。
 			delay = 0.0
-			# 丢弃失败的连接池，使后续请求重新建连接并有机会取得代理的另一条出口线路。
 			client = slot.client
 			if client is not None:
 				slot.client = None

@@ -676,8 +676,11 @@ def test_http_task_catchup_uploads_only_new_inline_attachments(relay):
 def test_pa_task_post_send_failure_keeps_pending_and_never_resends(relay, monkeypatch):
 	client, upstream = relay
 	sent = []
+	original_send = main.PaTaskSession.send_message
 
 	async def fail_after_send(self, prompt, files=None, **kwargs):
+		if "提交后断开" not in prompt:
+			return await original_send(self, prompt, files=files, **kwargs)
 		on_sent = kwargs.get("on_sent")
 		assert callable(on_sent)
 		on_sent()
@@ -700,10 +703,11 @@ def test_pa_task_post_send_failure_keeps_pending_and_never_resends(relay, monkey
 	assert len(sent) == 1
 	assert len(upstream.calls) == 1
 
-	# Metadata 未到手的已发 Task 会挡住新追问，不能悄悄绕开 pending 再执行。
-	third = complete(client, [message("另一个追问不能重复或并发启动")])
-	assert third.status_code == 503, third.text
+	# 相同请求仍被保护；不同请求使用独立会话，不被这条未知结果挂账挡住。
+	third = complete(client, [message("这是另一个独立请求")])
+	assert third.status_code == 200, third.text
 	assert len(sent) == 1
+	assert len(upstream.calls) == 2
 
 
 def test_task_request_ignores_unrelated_legacy_qa_pending(relay):
@@ -802,8 +806,10 @@ def test_pa_transport_repeated_files_and_session_forwarding(tmp_path, monkeypatc
 	captured = {}
 
 	class FakeChannel:
-		async def send(self, msgs):
+		async def send(self, msgs, *, on_submit=None):
 			captured["msgs"] = msgs
+			if on_submit is not None:
+				on_submit()
 		async def iter_pages(self, timeout=10):
 			yield [[0, None]]
 		async def end(self):
@@ -886,49 +892,38 @@ def test_http_upstream_unconfirmed_clean_none_keeps_pending_and_recovers_without
 	assert len(upstream.calls) == 2
 
 
-def test_http_upstream_unconfirmed_clean_none_expires_after_stale_ttl(relay, monkeypatch):
-	import task_catchup
-
+def test_http_upstream_thinking_does_not_auto_resend_after_timeout(relay, monkeypatch):
 	client, upstream = relay
 	first = message("turn 1")
 	seed = complete(client, [first], model="gemini-4-hydrogen").json()["choices"][0]["message"]
 	turn2 = [first, seed, message("turn 2")]
 
-	original_generate = upstream.generate_content
-	fail_once = True
-
-	async def timeout_once(prompt, files=None, model=None, gem=None, chat=None,
-						 temporary=False, deep_research=False, extended_thinking=False, **kwargs):
-		nonlocal fail_once
-		if fail_once:
-			fail_once = False
-			inner = [None] * 81
-			inner[0], inner[2] = [prompt], list(chat.metadata)
-			upstream.client.stream(
-				"POST", "https://gemini.google.com/StreamGenerate",
-				data={"f.req": json.dumps([None, json.dumps(inner)])},
-				headers={MODEL_HEADER_KEY: model["model_header"][MODEL_HEADER_KEY]},
-			)
-			raise TimeoutError()
-		return await original_generate(
-			prompt, files=files, model=model, gem=gem, chat=chat,
-			temporary=temporary, deep_research=deep_research, extended_thinking=extended_thinking, **kwargs,
+	async def timeout_generate(prompt, files=None, model=None, gem=None, chat=None,
+						   temporary=False, deep_research=False, extended_thinking=False, **kwargs):
+		inner = [None] * 81
+		inner[0], inner[2] = [prompt], list(chat.metadata)
+		upstream.client.stream(
+			"POST", "https://gemini.google.com/StreamGenerate",
+			data={"f.req": json.dumps([None, json.dumps(inner)])},
+			headers={MODEL_HEADER_KEY: model["model_header"][MODEL_HEADER_KEY]},
 		)
+		raise TimeoutError()
 
-	async def always_none(client_obj, metadata, prompt_digest):
+	async def still_thinking(client_obj, metadata, prompt_digest):
 		return None
 
-	monkeypatch.setattr(upstream, "generate_content", timeout_once)
-	monkeypatch.setattr("task_catchup.completed_turn", always_none)
-	monkeypatch.setattr(task_catchup, "PENDING_STALE_SECONDS", 0.0)
+	monkeypatch.setattr(upstream, "generate_content", timeout_generate)
+	monkeypatch.setattr("task_catchup.completed_turn", still_thinking)
+	monkeypatch.setattr(main.ChatCatchupRequest, "readback_delays", (0.0, 0.0))
 
-	# 挂账已超过过期阈值且上游干净返回 None -> 判定为 ABSENT 并清掉挂账，重试可直接重发成功
 	first_503 = complete(client, turn2, model="gemini-4-hydrogen")
 	assert first_503.status_code == 503
-	resent = complete(client, turn2, model="gemini-4-hydrogen")
-	assert resent.status_code == 200
-	assert len(upstream.calls) == 3
+	assert len(upstream.calls) == 2
 
+	# 时间经过也不能证明上游没收到：同一请求继续读回，不能再提交一次。
+	second_503 = complete(client, turn2, model="gemini-4-hydrogen")
+	assert second_503.status_code == 503
+	assert len(upstream.calls) == 2
 
 def test_pa_task_retries_uplink_502_before_on_sent_and_never_resends_after(monkeypatch):
 	import pa_task_client as pc
@@ -940,8 +935,8 @@ def test_pa_task_retries_uplink_502_before_on_sent_and_never_resends_after(monke
 	async def fake_once(client, prompt, **kwargs):
 		nonlocal attempts
 		attempts += 1
-		if attempts <= 2:
-			raise pa.PaError("processSession 上行 HTTP 502")
+		if attempts == 1:
+			raise pa.PaError("processSession 握手 HTTP 502")
 		if kwargs.get("on_sent"):
 			kwargs["on_sent"]()
 		return SimpleNamespace(text="pa ok", thoughts="", images=[], metadata=["cid-1", "rid-1", "rcid-1"])
@@ -956,9 +951,9 @@ def test_pa_task_retries_uplink_502_before_on_sent_and_never_resends_after(monke
 
 	out = asyncio.run(pc.generate_task(fake_client, "hello", on_sent=_mark))
 	assert out.text == "pa ok"
-	assert attempts == 3
+	assert attempts == 2
 	assert sent_marks == 1
-	assert pc._session_cache_key(fake_client.client) not in pc._PAGE_CREDENTIALS
+	assert pc._session_cache_key(fake_client.client) in pc._PAGE_CREDENTIALS
 
 	# 若 on_sent 已触发后才抛 502/断连，绝不重投（交给上层回读）
 	post_send_attempts = 0
@@ -1824,3 +1819,22 @@ def test_relay_path_writes_input_audio_to_temp_file():
 	finally:
 		os.unlink(files[0])
 	assert "听" in text and "[附件：audio.mp3]" in text
+
+
+@pytest.mark.parametrize(("item", "expected_mime", "expected_suffix"), [
+	({"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,aW1hZ2U="}}, "image/jpeg", ".jpg"),
+	({"type": "image_url", "image_url": {"url": "data:image/png;base64,aW1hZ2U="}}, "image/png", ".png"),
+	({"type": "file", "file": {"filename": "photo", "file_data": "data:image/jpeg;base64,aW1hZ2U="}}, "image/jpeg", ".jpg"),
+	({"type": "document", "document": {"filename": "report", "data": "data:application/pdf;base64,aW1hZ2U="}}, "application/pdf", ".pdf"),
+])
+def test_data_url_attachments_keep_mime_in_temp_file_suffix(item, expected_mime, expected_suffix):
+	import mimetypes
+	import os
+
+	_, files = main._message_content_to_text([main.ContentItem.model_validate(item)], [])
+	assert len(files) == 1
+	try:
+		assert files[0].endswith(expected_suffix)
+		assert mimetypes.guess_type(files[0])[0] == expected_mime
+	finally:
+		os.unlink(files[0])

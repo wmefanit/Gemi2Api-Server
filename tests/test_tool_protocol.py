@@ -394,3 +394,17 @@ def test_parallel_tool_calls_instruction_and_multi_fence_parse():
 	assert failures == []
 	assert len(calls) == 2
 	assert [json.loads(c["function"]["arguments"])["path"] for c in calls] == ["a.py", "b.py"]
+
+
+def test_recover_swallowed_tool_name_when_arguments_missing_closing_brace():
+	fence = (
+		'```tool_call\n'
+		'{"arguments":{"action":"call","description":"读取截图","name":"capability"}\n'
+		'```'
+	)
+	clean, calls, failures = gt.parse_tool_calls_with_diagnostics(fence)
+	assert clean == ""
+	assert failures == []
+	assert len(calls) == 1
+	assert calls[0]["function"]["name"] == "capability"
+	assert json.loads(calls[0]["function"]["arguments"]) == {"action": "call", "description": "读取截图"}

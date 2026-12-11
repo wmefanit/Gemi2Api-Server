@@ -649,6 +649,32 @@ def _collect_dict_objects(value: Any) -> List[Dict[str, Any]]:
 	return []
 
 
+def _named_tool_objects(objs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+	"""筛选带工具名的调用对象；若外层漏写闭合 `}` 把 name 吞进 arguments，则安全提回顶层。"""
+	named: List[Dict[str, Any]] = []
+	for obj in objs:
+		if tool_call_name(obj):
+			named.append(obj)
+			continue
+		non_meta = [k for k in obj if k not in TOOL_CALL_META_KEYS]
+		if len(non_meta) != 1 or non_meta[0] not in TOOL_CALL_ARG_KEYS:
+			continue
+		arg_key = non_meta[0]
+		inner = obj.get(arg_key)
+		if not isinstance(inner, dict):
+			continue
+		for name_key in TOOL_CALL_NAME_KEYS:
+			val = inner.get(name_key)
+			if isinstance(val, str) and val.strip():
+				recovered_inner = dict(inner)
+				recovered_obj = dict(obj)
+				recovered_obj[name_key] = recovered_inner.pop(name_key).strip()
+				recovered_obj[arg_key] = recovered_inner
+				named.append(recovered_obj)
+				break
+	return named
+
+
 def _decode_json_stream(text: str) -> Tuple[List[Dict[str, Any]], str]:
 	decoder = json.JSONDecoder(strict=False)
 	objs: List[Dict[str, Any]] = []
@@ -688,7 +714,7 @@ def _decode_tool_objects(raw_body: str) -> Tuple[Optional[List[Dict[str, Any]]],
 	]
 	for label, candidate in candidates:
 		objs, err = _decode_json_stream(candidate)
-		named = [obj for obj in objs if tool_call_name(obj)]
+		named = _named_tool_objects(objs)
 		if named:
 			return named, ""
 		if err:
@@ -706,7 +732,7 @@ def _decode_tool_objects(raw_body: str) -> Tuple[Optional[List[Dict[str, Any]]],
 			("bracket_balanced_quotes", _repair_unescaped_quotes(balanced)),
 		):
 			objs, err = _decode_json_stream(candidate)
-			named = [obj for obj in objs if tool_call_name(obj)]
+			named = _named_tool_objects(objs)
 			if named:
 				return named, ""
 			if err:
@@ -716,7 +742,7 @@ def _decode_tool_objects(raw_body: str) -> Tuple[Optional[List[Dict[str, Any]]],
 	try:
 		py_val = ast.literal_eval(body)
 		normalized = json.loads(json.dumps(py_val, ensure_ascii=False))
-		named = [obj for obj in _collect_dict_objects(normalized) if tool_call_name(obj)]
+		named = _named_tool_objects(_collect_dict_objects(normalized))
 		if named:
 			return named, ""
 		errors.append("ast_literal: dict without tool name")
@@ -735,7 +761,7 @@ def _decode_tool_objects(raw_body: str) -> Tuple[Optional[List[Dict[str, Any]]],
 		("quote_repaired_comments_balanced", _balance_json_brackets(q_comments)),
 	):
 		objs, err = _decode_json_stream(candidate)
-		named = [obj for obj in objs if tool_call_name(obj)]
+		named = _named_tool_objects(objs)
 		if named:
 			return named, ""
 		if err:

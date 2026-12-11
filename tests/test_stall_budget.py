@@ -135,14 +135,15 @@ def test_temporarily_blocked_1060_does_not_cool_or_degrade_account():
 	assert pool._pick(set()) is slot
 
 
-def test_wrapped_ssl_handshake_error_is_transient_but_other_curl_errors_are_not():
+def test_transport_errors_are_transient_but_local_curl_errors_are_not():
 	ssl_error = cookie_pool.CurlSSLError("curl: (35) SSL_connect closed")
 	wrapped = RuntimeError("upstream request failed")
 	wrapped.__cause__ = ssl_error
 	assert cookie_pool.is_transient_network_failure(wrapped)
 
-	timeout = cookie_pool.CurlError("curl: (28) operation timed out")
-	assert not cookie_pool.is_transient_network_failure(timeout)
+	for code in (5, 6, 7, 28, 52, 55, 56, 92):
+		assert cookie_pool.is_transient_network_failure(cookie_pool.CurlError(f"curl: ({code}) transport failure"))
+	assert not cookie_pool.is_transient_network_failure(cookie_pool.CurlError("curl: (23) local write error"))
 	assert cookie_pool.is_transient_network_failure(
 		RuntimeError("Your IP address has been temporarily flagged or blocked by Google")
 	)
@@ -170,6 +171,22 @@ def test_transient_generation_failure_discards_client_but_allows_immediate_retry
 	failed_client, retry_client = asyncio.run(run())
 	assert failed_client is not retry_client
 	assert pool.slots[0].account_failures == 0
+
+
+def test_curl_receive_failure_does_not_cool_or_drop_account():
+	pool = _pool()
+
+	async def run():
+		lease = await pool.acquire()
+		slot, client = lease.slot, lease.client
+		lease.fail(cookie_pool.CurlError("curl: (56) Connection closed abruptly"))
+		# 只丢坏掉的 HTTP session；账号本身不冷却，下一次可立即重建。
+		assert slot.client is None
+		assert slot.account_failures == 0
+		assert slot.cooldown_until <= time.time()
+		lease.release()
+
+	asyncio.run(run())
 
 
 def test_auth_failure_still_gets_long_cooldown(monkeypatch):

@@ -341,7 +341,11 @@ class CatchupRequest:
             # 整轮短轮询都确认上游最新一轮仍是旧 rid：本轮提问没送进去，可直接原会话重发
             return ABSENT
         created_at = (head.get('pending') or {}).get('created_at') or head.get('updated_at')
-        if saw_clean_none and created_at is not None and (time.time() - float(created_at)) >= PENDING_STALE_SECONDS:
+        # Task 的 POST 一旦可能送达，等待多久都不能证明上游没执行；TTL
+        # 只能用于仍可安全确认“未落地”的普通问答，不能拿来换号重跑 Task。
+        if (getattr(self.spec, 'feature', 0) != FEATURE_TASK and saw_clean_none
+                and created_at is not None
+                and (time.time() - float(created_at)) >= PENDING_STALE_SECONDS):
             return STALE_ABSENT
         return None  # 上游可能仍在生成或尚未入库，保留挂账让客户端重试继续捞回
 
@@ -408,11 +412,12 @@ class CatchupRequest:
                 if item['session_key'] != newest_exact['session_key']:
                     self.store.discard_pending(item)
             exact = [newest_exact]
-        unidentified_sent = [item for item in heads if item['pending'] and item['metadata'] is None
-                             and self._pending_may_be_sent(item['pending'])]
+        # metadata 缺失的 Task 无法证明属于当前对话；不能把同一 scope 内任意
+        # 一条未知送达挂账当成当前请求，否则一个断网请求会阻塞所有新对话。
+        # exact 仍是同请求的幂等/读回入口；有 metadata 的 locate_tail 命中则
+        # 是已确认会话的顺序保护，可以继续按原逻辑读回。
         pending_head = exact[0] if exact else (
-            max(unidentified_sent, key=lambda item: item.get('updated_at') or 0)
-            if unidentified_sent else head if head and head['pending'] else None
+            head if head and head['pending'] and head['metadata'] else None
         )
         stale_excluded = set()
         if pending_head:

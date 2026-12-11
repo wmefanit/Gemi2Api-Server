@@ -1104,6 +1104,12 @@ def _content_to_text(content: Union[str, List[ContentItem], None]) -> str:
 	return "\n".join(bits)
 
 
+def _data_url_suffix(header: str, filename: str = "", default: str = ".bin") -> str:
+	"""从 data URL 的完整 MIME 类型推导后缀，必要时回退到原文件名。"""
+	mime_type = header[5:].split(";", 1)[0].strip().lower() if header.lower().startswith("data:") else ""
+	return mimetypes.guess_extension(mime_type) or Path(filename).suffix or default
+
+
 def _message_content_to_text(content: Union[str, List[ContentItem], None], temp_files: List[str]) -> tuple:
 	"""文本 + 图片分开处理：文本进 prompt，base64 图片落成临时文件交给上游上传。"""
 	if content is None:
@@ -1121,10 +1127,7 @@ def _message_content_to_text(content: Union[str, List[ContentItem], None], temp_
 			if image_url.startswith("data:") and "," in image_url:
 				try:
 					header, payload = image_url.split(",", 1)
-					mime = header.split(";")[0].split("/")[-1] if "/" in header else "png"
-					import mimetypes
-
-					suffix = mimetypes.guess_extension(mime) or ".bin"
+					suffix = _data_url_suffix(header, default=".png")
 					image_data = base64.b64decode(payload)
 					with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
 						tmp.write(image_data)
@@ -1158,11 +1161,7 @@ def _message_content_to_text(content: Union[str, List[ContentItem], None], temp_
 			if isinstance(data_url, str) and data_url.startswith("data:") and "," in data_url:
 				try:
 					header, payload = data_url.split(",", 1)
-					suffix = ".bin"
-					if "/" in header:
-						import mimetypes
-
-						suffix = mimetypes.guess_extension(header.split(";")[0].split("/")[-1]) or Path(name).suffix or ".bin"
+					suffix = _data_url_suffix(header, name)
 					with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
 						tmp.write(base64.b64decode(payload))
 						images.append(tmp.name)
@@ -1402,6 +1401,12 @@ async def generate_with_cookie_pool(pool: CookiePool, conversation: str, gen_kwa
 		except Exception as e:
 			last_error = e
 			lease.fail(e)
+			# PA 已在同一账号内部完成一次提交前补偿。Task 的普通
+			# 失败不能再走通用换号循环，否则未知送达会重复执行/上传；
+			# 只有明确额度耗尽才安全换号。
+			if model_spec.feature == FEATURE_TASK and not is_quota_exhausted_error(e):
+				logger.warning("Task 生成失败，保留原账号结果，不换号重投：%s", e)
+				break
 			logger.warning(
 				"账号 %s 生成失败（%s/%s），换号重试：%s",
 				lease.label,

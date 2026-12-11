@@ -23,13 +23,19 @@ logger = logging.getLogger(__name__)
 _TASK_READY: set = set()
 
 
-async def ensure_task_ready(client: Any) -> None:
+def _ready_key(client: Any) -> tuple:
+	# SDK close/init 会替换底层 HTTP session；同一个 GeminiClient 不能
+	# 因为对象 id 没变就跳过新 session 的 Task 初始化。
+	return id(client), id(getattr(client, "client", None))
+
+
+async def ensure_task_ready(client: Any) -> bool:
 	"""尽力让这个客户端可以发 Task 请求；失败只告警，不阻断主流程。"""
 	if client is None:
-		return
-	key = id(client)
+		return False
+	key = _ready_key(client)
 	if key in _TASK_READY:
-		return
+		return True
 
 	ready = True
 	# 1) 偏好 222 = Task 首次使用确认
@@ -60,8 +66,10 @@ async def ensure_task_ready(client: Any) -> None:
 	# 这个客户端整个生命周期都发不出真正的 Task，上游只会回引导话术。
 	if ready:
 		_TASK_READY.add(key)
+		return True
 	else:
 		logger.warning("Task 初始化未完成，下次请求重试")
+		return False
 
 
 def reset_task_ready() -> None:
