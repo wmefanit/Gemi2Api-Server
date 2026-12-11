@@ -134,3 +134,48 @@ def test_attachment_order_and_mime_are_part_of_anchor_identity():
 	stamp = Transcript([first]).stamps[0]
 	assert not stamp.agrees(Transcript([reversed_images]).stamps[0])
 	assert not stamp.agrees(Transcript([different_mime]).stamps[0])
+
+
+def test_input_audio_block_is_extracted_as_audio_attachment():
+	from task_transcript import extract_attachments
+
+	attachments = extract_attachments({'role': 'user', 'content': [
+		{'type': 'text', 'text': '听一下'},
+		{'type': 'input_audio', 'input_audio': {'data': 'YXVkaW8=', 'format': 'wav'}},
+	]})
+	assert len(attachments) == 1
+	item = attachments[0]
+	assert item['type'] == 'file'
+	assert item['mime'] == 'audio/wav'
+	assert item['filename'] == 'audio.wav'
+	assert item['data'] == b'audio'
+
+
+def test_input_audio_identity_tracks_bytes_and_format():
+	from task_transcript import extract_attachments
+
+	def ident(data, fmt):
+		return extract_attachments({'role': 'user', 'content': [
+			{'type': 'input_audio', 'input_audio': {'data': data, 'format': fmt}}]})[0]['identity']
+
+	assert ident('YXVkaW8=', 'wav') != ident('YXVkaW8=', 'mp3')
+	assert ident('YXVkaW8=', 'wav') != ident('b3RoZXI=', 'wav')
+
+
+def test_input_audio_without_data_is_rejected():
+	import pytest
+
+	from task_transcript import extract_attachments
+
+	with pytest.raises(ValueError):
+		extract_attachments({'role': 'user', 'content': [
+			{'type': 'input_audio', 'input_audio': {'format': 'wav'}}]})
+
+
+def test_input_audio_is_hashed_by_identity():
+	normalized = normalize_messages_for_hash([{'role': 'user', 'content': [
+		{'type': 'text', 'text': '听'},
+		{'type': 'input_audio', 'input_audio': {'data': 'YXVkaW8=', 'format': 'wav'}},
+	]}])
+	assert normalized[0]['content'][1]['type'] == 'input_audio'
+	assert 'attachment_identity' in normalized[0]['content'][1]

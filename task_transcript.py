@@ -78,7 +78,7 @@ def _text(content):
                 raise ValueError('Invalid message content part')
             if part.get('type') in {'text', 'input_text', 'output_text'} and isinstance(part.get('text'), str):
                 text.append(part['text'])
-            elif part.get('type') in {'image_url', 'file', 'input_file', 'document'}:
+            elif part.get('type') in {'image_url', 'file', 'input_file', 'document', 'input_audio'}:
                 continue
             else:
                 raise ValueError('Unsupported cross-gateway message content part')
@@ -107,6 +107,15 @@ def extract_attachments(message):
                         if isinstance(descriptor, dict) else None)
             filename = (descriptor.get('filename') or descriptor.get('name')
                         if isinstance(descriptor, dict) else None)
+            attachment_type = 'file'
+        elif kind == 'input_audio':
+            # OpenAI 音频块：裸 base64 + format，没有 data URL 头，这里补成统一的 data URL。
+            descriptor = part.get('input_audio') or {}
+            raw = descriptor.get('data') if isinstance(descriptor, dict) else None
+            fmt = re.sub(r'[^a-z0-9]', '', str(descriptor.get('format') or 'wav').lower()) if isinstance(descriptor, dict) else ''
+            filename = descriptor.get('filename') if isinstance(descriptor, dict) else None
+            data_url = f'data:audio/{fmt or "wav"};base64,{raw}' if isinstance(raw, str) and raw.strip() else None
+            filename = str(filename or f'audio.{fmt or "wav"}')
             attachment_type = 'file'
         else:
             continue
@@ -152,7 +161,7 @@ def normalize_messages_for_hash(messages):
             attachments = iter(extract_attachments(message))
             normalized_parts = []
             for part in content:
-                if isinstance(part, dict) and part.get('type') in {'image_url', 'file', 'input_file', 'document'}:
+                if isinstance(part, dict) and part.get('type') in {'image_url', 'file', 'input_file', 'document', 'input_audio'}:
                     attachment = next(attachments)
                     normalized_parts.append({'type': part.get('type'), 'attachment_identity': attachment['identity']})
                 else:

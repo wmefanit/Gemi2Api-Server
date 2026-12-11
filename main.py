@@ -749,6 +749,7 @@ class ContentItem(BaseModel):
 	file: Optional[Dict[str, Any]] = None
 	input_file: Optional[Dict[str, Any]] = None
 	document: Optional[Dict[str, Any]] = None
+	input_audio: Optional[Dict[str, Any]] = None
 
 
 class Message(BaseModel):
@@ -1132,6 +1133,23 @@ def _message_content_to_text(content: Union[str, List[ContentItem], None], temp_
 						text_bits.append(f"[附件：{item.image_url.get('filename') or 'attachment'}]")
 				except Exception as e:
 					logger.error(f"Error processing base64 image: {str(e)}")
+		elif item.type == "input_audio" and item.input_audio:
+			# OpenAI 音频块是裸 base64 + format；补成临时音频文件走同一条上游上传通道。
+			blob = item.input_audio or {}
+			fmt = re.sub(r"[^a-z0-9]", "", str(blob.get("format") or "wav").lower()) or "wav"
+			name = str(blob.get("filename") or f"audio.{fmt}")
+			payload = blob.get("data") or ""
+			if isinstance(payload, str) and payload.strip():
+				try:
+					encoded = re.sub(r"\s+", "", payload)
+					with tempfile.NamedTemporaryFile(delete=False, suffix=f".{fmt}") as tmp:
+						tmp.write(base64.b64decode(encoded + "=" * (-len(encoded) % 4)))
+						images.append(tmp.name)
+					text_bits.append(f"[附件：{name}]")
+				except Exception as e:
+					logger.error(f"Error processing input_audio attachment: {str(e)}")
+			else:
+				text_bits.append(f"[附件：{name}（客户端未传音频内容）]")
 		elif item.type in ("file", "input_file", "document"):
 			# OpenAI / 客户端常见的文件内容块：{"type":"file","file":{"filename","file_data"}}
 			blob = item.file or item.input_file or item.document or {}
@@ -1728,7 +1746,7 @@ def use_chat_catchup(request: ChatCompletionRequest, spec: ModelSpec, api_key: s
 		return False
 	if any(
 		isinstance(message.content, list) and any(
-			item.type not in {"text", "input_text", "output_text", "image_url", "file", "input_file", "document"}
+			item.type not in {"text", "input_text", "output_text", "image_url", "file", "input_file", "document", "input_audio"}
 			or (item.type in {"text", "input_text", "output_text"} and item.text is None)
 			for item in message.content
 		) for message in request.messages

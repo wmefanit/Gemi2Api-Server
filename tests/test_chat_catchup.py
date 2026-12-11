@@ -1781,3 +1781,46 @@ def test_http_upstream_unconfirmed_stale_thinking_switches_account_and_rebuilds_
 	assert up_a.deleted == []
 	assert len(up_b.calls) == 1
 	assert up_b.calls[0][1] == ["", "", ""]
+
+
+def test_http_task_catchup_accepts_openai_input_audio(monkeypatch, tmp_path):
+	monkeypatch.setattr(main, "TASK_CATCHUP_DB", str(tmp_path / "chat.sqlite"))
+	monkeypatch.setattr(main, "API_KEY", "test-key")
+	monkeypatch.setattr(main, "TEMPORARY_CHAT", False)
+	monkeypatch.setattr(main, "GEM_ID", "")
+	request = main.ChatCompletionRequest.model_validate({
+		"model": "gemini-4-hydrogen-task",
+		"messages": [{"role": "user", "content": [
+			{"type": "text", "text": "这段音频说了什么？"},
+			{"type": "input_audio", "input_audio": {"data": "YXVkaW8=", "format": "wav"}},
+		]}],
+	})
+	spec = main.resolve_model_spec(request.model)
+	assert spec is not None
+	assert main.use_chat_catchup(request, spec, "test-key") is True
+
+	empty = main.ChatCompletionRequest.model_validate({
+		"model": "gemini-4-hydrogen-task",
+		"messages": [{"role": "user", "content": [
+			{"type": "input_audio", "input_audio": {"format": "wav"}},
+		]}],
+	})
+	with pytest.raises(main.HTTPException) as error:
+		main.use_chat_catchup(empty, spec, "test-key")
+	assert error.value.status_code == 400
+
+
+def test_relay_path_writes_input_audio_to_temp_file():
+	import base64 as _b64
+	import os
+
+	text, files = main._message_content_to_text([
+		main.ContentItem.model_validate({"type": "text", "text": "听"}),
+		main.ContentItem.model_validate({"type": "input_audio", "input_audio": {"data": "YXVkaW8=", "format": "mp3"}}),
+	], [])
+	assert len(files) == 1 and files[0].endswith(".mp3")
+	try:
+		assert open(files[0], "rb").read() == _b64.b64decode("YXVkaW8=")
+	finally:
+		os.unlink(files[0])
+	assert "听" in text and "[附件：audio.mp3]" in text
