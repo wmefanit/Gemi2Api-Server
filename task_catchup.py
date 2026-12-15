@@ -38,7 +38,7 @@ class EmptyResponseError(RuntimeError):
 
 MODEL = 'gemini-4-hydrogen-task'
 MODELS = {name: BUILTIN_MODELS[name] for name in (
-    MODEL, 'gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-carbon', 'gemini-4-carbon-task',
+	MODEL, 'gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-neon-task', 'gemini-4-carbon', 'gemini-4-carbon-task',
 )}
 MAX_REPLAY_BYTES = 16 * 1024
 MAX_REWIND_REPLAY_BYTES = 128 * 1024

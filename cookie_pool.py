@@ -306,6 +306,329 @@ def apply_extra_cookies(client: Any, extras: Optional[Dict[str, str]]) -> None:
 	client.cookies = cleaned
 
 
+# 老口径额度桶（x/y credits）属于哪个 usage_info 窗口，只认这两个键。
+USAGE_WINDOW_KEYS = ("current_5h", "weekly")
+# 桶容量与 usage_info 反推容量的允许相对误差
+BUCKET_CAPACITY_TOLERANCE = 0.01
+# 桶 reset 与窗口 reset 的允许偏差（两次 RPC 生成时间不同）
+BUCKET_RESET_TOLERANCE = 60.0
+# 桶 remaining 与窗口 remaining_credits 视为同一窗口的容差（credits）
+BUCKET_REMAINING_TOLERANCE = 1.0
+# 桶反推 usage_level 与窗口 usage_level 视为同一窗口的容差
+USAGE_LEVEL_TOLERANCE = 0.002
+# 窗口已耗尽却拿不到 reset 时的保守回退：宁可晚放号，不可提前放号
+WINDOW_FALLBACK_COOLDOWN = {"current_5h": 5 * 3600.0, "weekly": 7 * 86400.0}
+# 冷却上限 sanity cap：脏 reset（30 天后之类）不能把账号关死
+MAX_COOLDOWN_SANITY = 30 * 86400.0
+QUOTA_RESET_REFRESH_GRACE_SECONDS = 2.0
+
+
+def _usage_windows(info: Any) -> Dict[str, Dict[str, Any]]:
+	"""取出 usage_info 里实际存在的窗口条目（current_5h / weekly）。"""
+	if not isinstance(info, dict):
+		return {}
+	return {key: info[key] for key in USAGE_WINDOW_KEYS if isinstance(info.get(key), dict)}
+
+
+def _usage_window_capacity(metric: Any) -> Optional[float]:
+	"""用精确 usage_level 与剩余额度反推窗口总容量。
+
+	``usage_level`` 是上游给的未取整浮点（0~1）；``usage_percentage`` 是四舍五入到
+	整数的展示值，小额度窗口（如 599/600）反推出来会差出几十倍，所以这里只认
+	usage_level。用满（>=1）时剩余额度已经归零，反推不出容量，交给 reset 兜底。
+	"""
+	if not isinstance(metric, dict):
+		return None
+	remaining = metric.get("remaining_credits")
+	level = metric.get("usage_level")
+	if not isinstance(remaining, (int, float)) or isinstance(remaining, bool):
+		return None
+	if not isinstance(level, (int, float)) or isinstance(level, bool):
+		return None
+	remaining = float(remaining)
+	level = float(level)
+	if not math.isfinite(remaining) or not math.isfinite(level):
+		return None
+	if remaining < 0 or level < 0 or level >= 1:
+		return None
+	if level == 0:
+		return remaining if remaining > 0 else None
+	capacity = remaining / (1.0 - level)
+	return capacity if capacity > 0 else None
+
+
+def _window_by_capacity(item: Dict[str, Any], windows: Dict[str, Dict[str, Any]]) -> tuple[Optional[str], bool]:
+	"""按桶的 total 比对窗口容量。
+
+	返回 ``(窗口, 是否有多个候选)``：唯一命中才返回窗口名；两个窗口容量相同或落进
+	同一个 1% 区间时无法区分，第二个元素为 True，调用方不应再猜。
+	"""
+	total = item.get("total")
+	if not isinstance(total, (int, float)) or isinstance(total, bool):
+		return None, False
+	total = float(total)
+	if not math.isfinite(total) or total <= 0:
+		return None, False
+	capacities = {key: _usage_window_capacity(windows.get(key)) for key in USAGE_WINDOW_KEYS}
+	known = {key: value for key, value in capacities.items() if value is not None}
+	if len(known) == 2:
+		left, right = known.values()
+		if abs(left - right) <= max(left, right) * BUCKET_CAPACITY_TOLERANCE:
+			# 两个窗口容量一样，桶的 total 再准也分不出来
+			return None, True
+	matches = []
+	for key in USAGE_WINDOW_KEYS:
+		capacity = capacities.get(key)
+		if capacity is None:
+			continue
+		if abs(total - capacity) <= capacity * BUCKET_CAPACITY_TOLERANCE:
+			matches.append(key)
+	if len(matches) > 1:
+		return None, True
+	return (matches[0] if matches else None), False
+
+
+def _window_by_reset(item: Dict[str, Any], windows: Dict[str, Dict[str, Any]]) -> Optional[str]:
+	"""按 reset 时间匹配窗口；同时命中两个窗口时返回 None，不按顺序猜。"""
+	reset_ts = _parse_reset_timestamp(item.get("reset_time"))
+	if reset_ts is None:
+		return None
+	matches = []
+	for key in USAGE_WINDOW_KEYS:
+		metric_reset = _parse_reset_timestamp(windows.get(key, {}).get("reset_at"))
+		if metric_reset is not None and abs(metric_reset - reset_ts) <= BUCKET_RESET_TOLERANCE:
+			matches.append(key)
+	return matches[0] if len(matches) == 1 else None
+
+
+def _window_by_remaining(item: Dict[str, Any], windows: Dict[str, Dict[str, Any]]) -> Optional[str]:
+	"""用「是否已用尽」排除窗口：桶已归零就不可能属于还有剩余的窗口，反之亦然。
+
+	窗口用尽时 usage_level 顶到 1，容量反推失效，这条是唯一的数值证据。
+	"""
+	remaining = item.get("remaining")
+	if not isinstance(remaining, (int, float)) or isinstance(remaining, bool):
+		return None
+	remaining = float(remaining)
+	if not math.isfinite(remaining):
+		return None
+	survivors = []
+	for key in USAGE_WINDOW_KEYS:
+		window_remaining = windows.get(key, {}).get("remaining_credits")
+		if not isinstance(window_remaining, (int, float)) or isinstance(window_remaining, bool):
+			continue
+		if (remaining <= 0) != (float(window_remaining) <= 0):
+			continue
+		survivors.append(key)
+	return survivors[0] if len(survivors) == 1 else None
+
+
+def _window_by_exact_remaining(item: Dict[str, Any], windows: Dict[str, Dict[str, Any]]) -> Optional[str]:
+	"""桶 remaining 与窗口 remaining_credits 精确对上（容差 1 credit）时唯一判定。
+
+	老口径桶和 usage_info 是同一时刻的两份快照，剩余量对得上就是同一窗口；这条在
+	桶没有 total（反推不出容量）时仍然有效。
+	"""
+	remaining = item.get("remaining")
+	if not isinstance(remaining, (int, float)) or isinstance(remaining, bool):
+		return None
+	remaining = float(remaining)
+	if not math.isfinite(remaining):
+		return None
+	matches = []
+	for key in USAGE_WINDOW_KEYS:
+		window_remaining = windows.get(key, {}).get("remaining_credits")
+		if not isinstance(window_remaining, (int, float)) or isinstance(window_remaining, bool):
+			continue
+		if abs(remaining - float(window_remaining)) <= BUCKET_REMAINING_TOLERANCE:
+			matches.append(key)
+	return matches[0] if len(matches) == 1 else None
+
+
+def _window_by_usage_level(item: Dict[str, Any], windows: Dict[str, Dict[str, Any]]) -> Optional[str]:
+	"""用桶的 remaining/total 反推 usage_level，与窗口 usage_level 比对。
+
+	容量反推在窗口用尽（usage_level 顶到 1）时失效，但桶自己的用量比例还能算：
+	1 - remaining/total 与窗口 usage_level 一致时就是同一窗口。
+	"""
+	remaining = item.get("remaining")
+	total = item.get("total")
+	if not isinstance(remaining, (int, float)) or isinstance(remaining, bool):
+		return None
+	if not isinstance(total, (int, float)) or isinstance(total, bool):
+		return None
+	remaining = float(remaining)
+	total = float(total)
+	if not math.isfinite(remaining) or not math.isfinite(total) or total <= 0:
+		return None
+	if remaining < 0 or remaining > total:
+		return None
+	bucket_level = 1.0 - remaining / total
+	if bucket_level >= 1.0 - USAGE_LEVEL_TOLERANCE:
+		# 已耗尽的桶 level 恒为 1，对“哪个窗口耗尽”没有区分力
+		return None
+	matches = []
+	for key in USAGE_WINDOW_KEYS:
+		level = windows.get(key, {}).get("usage_level")
+		if not isinstance(level, (int, float)) or isinstance(level, bool):
+			continue
+		if not math.isfinite(float(level)):
+			continue
+		if abs(bucket_level - float(level)) <= USAGE_LEVEL_TOLERANCE:
+			matches.append(key)
+	return matches[0] if len(matches) == 1 else None
+
+
+def _has_numeric_window_evidence(windows: Dict[str, Dict[str, Any]]) -> bool:
+	"""usage_info 是否给出了可用于判定的数值（remaining_credits / usage_level）。
+
+	只有 usage_percentage（四舍五入到整数的展示值）不算数值证据。
+	"""
+	return any(_window_has_numeric_evidence(windows.get(key)) for key in USAGE_WINDOW_KEYS)
+
+
+def _window_has_numeric_evidence(metric: Any) -> bool:
+	"""单个窗口是否带 remaining_credits / usage_level 这类精确数值。"""
+	if not isinstance(metric, dict):
+		return False
+	for field in ("remaining_credits", "usage_level"):
+		value = metric.get(field)
+		if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value)):
+			return True
+	return False
+
+
+def _bucket_reset_matches_window(item: Dict[str, Any], key: str, windows: Dict[str, Dict[str, Any]]) -> bool:
+	"""桶的 reset 是否对得上某个窗口的 reset（两者都有值且足够接近）。"""
+	bucket_reset = _parse_reset_timestamp(item.get("reset_time"))
+	window_reset = _parse_reset_timestamp(windows.get(key, {}).get("reset_at"))
+	if bucket_reset is None or window_reset is None:
+		return False
+	return abs(bucket_reset - window_reset) <= BUCKET_RESET_TOLERANCE
+
+
+def _missing_window_hint(
+	item: Dict[str, Any],
+	windows: Dict[str, Dict[str, Any]],
+	missing_windows: Sequence[str],
+) -> Optional[str]:
+	"""单窗口缺失时，判断这个归不到窗口的桶能不能算缺失窗口的证据。
+
+	先看上游自带的 ``window``，再拿桶的 reset 与缺失窗口的 reset 比对；都对不上就
+	返回 None，由调用方把它的 reset 当保守候选。
+	"""
+	declared = item.get("window")
+	if declared in missing_windows:
+		return declared
+	matches = [key for key in missing_windows if _bucket_reset_matches_window(item, key, windows)]
+	return matches[0] if len(matches) == 1 else None
+
+
+def _bucket_reset_collides_with_known(
+	item: Dict[str, Any],
+	windows: Dict[str, Dict[str, Any]],
+	known_windows: Sequence[str],
+) -> bool:
+	"""桶的 reset 是否撞上了某个已知窗口的 reset。
+
+	上游返回的常是「当前生效窗口」的重置点，所以撞车时这个 reset 不能当成缺失窗口
+	自己的重置时间，得退回保守回退。
+	"""
+	return any(_bucket_reset_matches_window(item, key, windows) for key in known_windows)
+
+
+def _window_is_exhausted(metric: Any) -> bool:
+	"""窗口是否已用尽（剩余 0 / 百分比 100 / usage_level 顶到 1）。"""
+	if not isinstance(metric, dict):
+		return False
+	remaining = metric.get("remaining_credits")
+	if isinstance(remaining, (int, float)) and not isinstance(remaining, bool) and float(remaining) <= 0:
+		return True
+	level = metric.get("usage_level")
+	if isinstance(level, (int, float)) and not isinstance(level, bool) and math.isfinite(float(level)):
+		# usage_level 是精确值；usage_percentage 会四舍五入到 100，0.996 会误判成用尽
+		return float(level) >= 1
+	usage_pct = metric.get("usage_percentage")
+	if isinstance(usage_pct, (int, float)) and not isinstance(usage_pct, bool) and float(usage_pct) >= 100:
+		return True
+	return False
+
+
+def _bucket_is_exhausted(item: Dict[str, Any]) -> bool:
+	"""老口径桶是否已用尽（剩余 0 或百分比 100）。"""
+	remaining = item.get("remaining")
+	if isinstance(remaining, (int, float)) and not isinstance(remaining, bool) and float(remaining) <= 0:
+		return True
+	usage_pct = item.get("usage_percentage")
+	if isinstance(usage_pct, (int, float)) and not isinstance(usage_pct, bool) and float(usage_pct) >= 100:
+		return True
+	return False
+
+
+def resolve_quota_bucket_window(item: Any, usage_info: Any, *, now: Optional[float] = None) -> Optional[str]:
+	"""判定老口径额度桶（x/y credits）属于 usage_info 的哪个窗口。
+
+	优先用数值证据：桶的 ``total`` 对比两个窗口的容量（remaining/(1-usage_level)），
+	只有唯一窗口落在 1% 误差内才算数；窗口用尽导致容量反推失效时，用桶的
+	``1 - remaining/total`` 与窗口 ``usage_level`` 比对（已耗尽的桶不参与，level=1
+	对窗口没有区分力）；随后若桶声明的窗口在 usage_info 里缺失（没有数值证据），
+	采信这个声明；再其次比对桶 ``remaining`` 与窗口 ``remaining_credits``（容差 1
+	credit），最后用「是否已用尽」排除窗口。上游周桶的 ``reset_time`` 有时正好等于
+	5 小时窗口的 reset（RPC 返回的是当前生效窗口的重置点），只按时间匹配会把周额度
+	标成「当前5小时窗口」，所以 reset 只在两个窗口都没有任何数值证据时才兜底。
+
+	恰好一个窗口缺失、桶又已耗尽时按「宁晚放不早放」处理：容量匹配到已知窗口才算
+	已知窗口，否则只认声明或「reset 明显超出已知窗口长度」，再否则返回 None（面板
+	显示窗口未知，冷却按缺失窗口的保守回退），绝不因为 remaining 撞车提前放号。
+
+	返回 None 表示无法确定：面板显示「窗口未知」，冷却也不据此截断。
+	"""
+	if not isinstance(item, dict):
+		return None
+	ts = time.time() if now is None else float(now)
+	windows = _usage_windows(usage_info)
+	numeric_windows = [key for key in USAGE_WINDOW_KEYS if _window_has_numeric_evidence(windows.get(key))]
+	missing_windows = [key for key in USAGE_WINDOW_KEYS if key not in numeric_windows]
+	window, ambiguous = _window_by_capacity(item, windows)
+	if window is not None:
+		return window
+	if ambiguous:
+		# 容量相同/相近时 reset 往往也同时命中，再猜就是复现旧 bug
+		return None
+	window = _window_by_usage_level(item, windows)
+	if window is not None:
+		return window
+	declared = item.get("window")
+	if len(missing_windows) == 1 and _bucket_is_exhausted(item):
+		missing = missing_windows[0]
+		if declared == missing:
+			return missing
+		reset_ts = _parse_reset_timestamp(item.get("reset_time"))
+		known = numeric_windows[0]
+		if reset_ts is not None and reset_ts > ts + WINDOW_FALLBACK_COOLDOWN[known]:
+			# reset 明显超出已知窗口的长度，只可能是缺失窗口的桶
+			return missing
+		return None
+	if declared in USAGE_WINDOW_KEYS and not _window_has_numeric_evidence(windows.get(declared)):
+		# 桶声明的窗口在 usage_info 里没有数值证据：声明比 remaining 碰撞更可信
+		return declared
+	window = _window_by_exact_remaining(item, windows)
+	if window is not None:
+		return window
+	window = _window_by_remaining(item, windows)
+	if window is not None:
+		return window
+	if not _has_numeric_window_evidence(windows):
+		# 两个窗口都没有数值证据时才允许按 reset 兜底（旧行为）
+		window = _window_by_reset(item, windows)
+		if window is not None:
+			return window
+		if declared in USAGE_WINDOW_KEYS:
+			return declared
+	# 有数值证据却对不上任何窗口：不猜
+	return None
+
+
 def quota_view(client: Any) -> Optional[Dict[str, Any]]:
 	"""把 gemini-webapi 客户端的额度/套餐信息压成管理面板能直接渲染的结构。
 
@@ -346,19 +669,39 @@ def quota_view(client: Any) -> Optional[Dict[str, Any]]:
 			continue
 		if item.get("remaining") is None and item.get("total") is None:
 			continue
+		# 老口径的 quota RPC 不带窗口名，按数值证据判定（周桶的 reset 常与 5 小时
+		# 窗口重合，只按时间匹配会把周额度标成 5 小时窗口）。
+		window = resolve_quota_bucket_window(item, info)
 		view["buckets"].append(
 			{
 				"label": item.get("label") or quota_id,
 				"remaining": item.get("remaining"),
 				"total": item.get("total"),
 				"usage_percentage": item.get("usage_percentage"),
-				"window": item.get("window"),
+				"window": window,
 			}
 		)
 
 	if not view["tier"] and not view["windows"] and not view["buckets"]:
 		return None
 	return view
+
+
+def _next_quota_reset_at(view: Any, now: Optional[float] = None) -> Optional[float]:
+	if not isinstance(view, dict) or not isinstance(view.get("windows"), list):
+		return None
+	ts = time.time() if now is None else float(now)
+	resets = []
+	for window in view["windows"]:
+		if not isinstance(window, dict):
+			continue
+		name = str(window.get("window") or "").strip().lower()
+		if name not in {"5h", "current_5h", "weekly", "week", "7d"}:
+			continue
+		reset_at = _parse_reset_timestamp(window.get("reset_at"))
+		if reset_at is not None and ts < reset_at <= ts + MAX_COOLDOWN_SANITY:
+			resets.append(reset_at)
+	return min(resets) if resets else None
 
 # 命中这些字样就认为会话本身失效了，得丢掉客户端重建（而不是只冷却一下）
 AUTH_FAILURE_HINTS = (
@@ -659,19 +1002,22 @@ def quota_bucket_for_spec(spec: Any) -> str:
 
 
 def _parse_reset_timestamp(raw: Any) -> Optional[float]:
-	if isinstance(raw, (int, float)) and raw > 0:
-		return float(raw)
-	if isinstance(raw, str) and raw.strip():
+	value: Optional[float] = None
+	if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+		value = float(raw)
+	elif isinstance(raw, str) and raw.strip():
 		text = raw.strip()
 		try:
-			return float(text)
+			value = float(text)
 		except ValueError:
-			pass
-		try:
-			return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
-		except ValueError:
-			return None
-	return None
+			try:
+				value = datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+			except ValueError:
+				return None
+	# NaN/Inf/负值都是脏数据，按缺失处理
+	if value is None or not math.isfinite(value) or value <= 0:
+		return None
+	return value
 
 
 def extract_quota_reset_until(
@@ -680,11 +1026,46 @@ def extract_quota_reset_until(
 	*,
 	now: Optional[float] = None,
 	default_cooldown: Optional[float] = 900.0,
-	max_cooldown: float = 86400.0,
 ) -> float:
-	"""仅从客户端内存已缓存的配额数据里提取重置时间，不额外发网络查询。"""
+	"""仅从客户端内存已缓存的配额数据里提取重置时间，不额外发网络查询。
+
+	证据强度从高到低：
+
+	1. usage_info 的窗口数值是权威：窗口耗尽且带 reset_at 时直接用它；
+	2. 窗口耗尽但缺 reset_at 时，用能归属到该窗口的老口径桶 reset 补，并按该窗口
+	   自身的长度夹紧（5h 最多 5 小时、weekly 最多 7 天），脏 reset 不会把号关很久；
+	3. 仍然没有就按窗口保守回退（5h → 5 小时，weekly → 7 天），不退回默认 900s；
+	4. 只有 current_5h 与 weekly **两个窗口都有数值证据**时，无法归属的老口径桶才
+	   一律不参与（避免陈旧/脏桶把账号关几十天）；只缺一个窗口时，无法归属的桶是
+	   该缺失窗口的唯一证据，按「自带 window → reset 比对 → 至少当保守候选」处理。
+	   缺失窗口的桶 reset 若与已知窗口的 reset 撞车（上游返回的是当前生效窗口的
+	   重置点），不采信，直接按该窗口保守回退。
+
+	已知上游 reset 不按 24 小时截断（否则周额度耗尽会被提前放号），只有
+	``MAX_COOLDOWN_SANITY``（30 天）的脏数据上限。
+	"""
 	ts = time.time() if now is None else float(now)
-	candidates: List[float] = []
+	info = getattr(client, "usage_info", None) if client is not None else None
+	info = info if isinstance(info, dict) else {}
+	windows = _usage_windows(info)
+	numeric_windows = [key for key in USAGE_WINDOW_KEYS if _window_has_numeric_evidence(windows.get(key))]
+	missing_windows = [key for key in USAGE_WINDOW_KEYS if key not in numeric_windows]
+	# 归不到任何窗口、且没有缺失窗口可挂靠时的保守证据
+	legacy_candidates: List[float] = []
+	# 能归属到某窗口的桶 reset，用来补该窗口缺失的 reset_at（按窗口长度夹紧）
+	window_reset_hints: Dict[str, float] = {}
+	# 缺失窗口已有耗尽证据，但桶的 reset 不可信（缺失或与已知窗口撞车）
+	missing_exhausted: Set[str] = set()
+	# 归不到窗口的桶只能当缺失窗口的证据，不能超过缺失窗口自身的长度
+	legacy_ceiling = ts + (
+		max(WINDOW_FALLBACK_COOLDOWN[key] for key in missing_windows) if missing_windows else 0.0
+	)
+
+	def _add_hint(key: str, value: float) -> None:
+		# 窗口自己的长度就是该窗口 reset 的天然上限，脏 reset 不能超过它
+		ceiling = ts + WINDOW_FALLBACK_COOLDOWN[key]
+		window_reset_hints[key] = max(window_reset_hints.get(key, 0.0), min(value, ceiling))
+
 	if client is not None:
 		quotas = getattr(client, "quotas", None)
 		if isinstance(quotas, dict):
@@ -707,31 +1088,93 @@ def extract_quota_reset_until(
 				if not exhausted:
 					continue
 				reset_ts = _parse_reset_timestamp(item.get("reset_time"))
-				if reset_ts is not None and reset_ts > ts:
-					candidates.append(reset_ts)
-		info = getattr(client, "usage_info", None)
-		if isinstance(info, dict):
-			for key in ("current_5h", "weekly"):
-				window = info.get(key)
-				if not isinstance(window, dict):
+				# 与面板共用同一套判定：容量/用量比例强匹配已知窗口优先，否则桶声明
+				# 的缺失窗口优先，再否则按 remaining/reset 兜底（见 resolve 的文档）。
+				window = resolve_quota_bucket_window(item, info, now=ts)
+				if window is None:
+					if not missing_windows:
+						# 两个窗口都有数值证据：归不到窗口的桶一律不参与冷却
+						continue
+					hint = _missing_window_hint(item, windows, missing_windows)
+					if hint is None:
+						if len(missing_windows) == 1 and _bucket_is_exhausted(item):
+							# 只有一个窗口缺失且桶已耗尽：无法证明它不属于缺失窗口，
+							# 按缺失窗口的保守回退，不能提前按已知窗口放号
+							missing_exhausted.add(missing_windows[0])
+							continue
+						# 仍然归不到缺失窗口：至少把它的 reset 当保守候选，别直接丢
+						if reset_ts is not None and reset_ts > ts:
+							legacy_candidates.append(min(reset_ts, legacy_ceiling))
+						continue
+					window = hint
+				if window in numeric_windows:
+					metric = windows.get(window)
+					if not _window_is_exhausted(metric):
+						# usage_info 已刷新且该窗口还有额度，陈旧桶快照不能延长冷却；
+						# 但 reset 对不上已知窗口时，它可能是缺失窗口的桶
+						if missing_windows and not _bucket_reset_matches_window(item, window, windows):
+							if reset_ts is not None and reset_ts > ts:
+								_add_hint(missing_windows[0], reset_ts)
+						continue
+					if _parse_reset_timestamp(metric.get("reset_at")) is not None:
+						if missing_windows and not _bucket_reset_matches_window(item, window, windows):
+							if reset_ts is not None and reset_ts > ts:
+								_add_hint(missing_windows[0], reset_ts)
+						continue
+					if reset_ts is not None and reset_ts > ts:
+						_add_hint(window, reset_ts)
 					continue
-				remaining = window.get("remaining_credits")
-				usage_pct = window.get("usage_percentage")
-				exhausted = (
-					(isinstance(remaining, (int, float)) and remaining <= 0)
-					or (isinstance(usage_pct, (int, float)) and usage_pct >= 100)
+				# 桶属于缺失窗口：这是该窗口唯一的 reset 证据。只有 reset 比已知窗口
+				# 还长时才采信；否则它多半是「当前生效窗口」的重置点（上游就这么报），
+				# 按该缺失窗口保守回退，宁晚放不早放。
+				known_ceiling = (
+					ts + WINDOW_FALLBACK_COOLDOWN[numeric_windows[0]] if len(numeric_windows) == 1 else None
 				)
-				if not exhausted:
-					continue
-				reset_ts = _parse_reset_timestamp(window.get("reset_at"))
-				if reset_ts is not None and reset_ts > ts:
-					candidates.append(reset_ts)
+				if (
+					reset_ts is not None
+					and reset_ts > ts
+					and not _bucket_reset_collides_with_known(item, windows, numeric_windows)
+					and (known_ceiling is None or reset_ts > known_ceiling)
+				):
+					_add_hint(window, reset_ts)
+				else:
+					# 桶已耗尽但 reset 不可信：按该窗口保守回退
+					missing_exhausted.add(window)
+	candidates: List[float] = []
+	for key in USAGE_WINDOW_KEYS:
+		metric = windows.get(key)
+		hint = window_reset_hints.get(key)
+		if _window_is_exhausted(metric):
+			reset_ts = _parse_reset_timestamp(metric.get("reset_at"))
+			if reset_ts is not None and reset_ts > ts:
+				candidates.append(reset_ts)
+				continue
+			if hint is not None:
+				candidates.append(hint)
+				continue
+			# 窗口已耗尽却没有任何 reset 证据：按窗口保守回退，不能退回 900s 默认值
+			candidates.append(ts + WINDOW_FALLBACK_COOLDOWN[key])
+			continue
+		if key in missing_windows:
+			if hint is not None:
+				# 缺失窗口没有数值，只能靠桶证据；按耗尽处理（保守）
+				candidates.append(hint)
+			elif key in missing_exhausted:
+				# 有耗尽证据但 reset 不可信：按窗口保守回退
+				candidates.append(ts + WINDOW_FALLBACK_COOLDOWN[key])
+	# 只有每个缺失窗口都已有证据时，归不到窗口的脏桶才不再掺和
+	if not all(key in window_reset_hints or key in missing_exhausted for key in missing_windows):
+		candidates.extend(legacy_candidates)
 	if candidates:
-		target = min(candidates) + 2.0
-		return min(ts + max(60.0, float(max_cooldown)), max(ts + 60.0, target))
+		# When multiple account-wide windows are exhausted, the account cannot
+		# resume until the last exhausted window resets. Do not cap weekly
+		# cooldowns at 24 hours or use the earliest reset.
+		target = max(candidates) + 2.0
+		return max(ts + 60.0, min(target, ts + MAX_COOLDOWN_SANITY))
 	if default_cooldown is None:
 		return 0.0
 	return ts + max(60.0, float(default_cooldown))
+
 async def _safe_close(client: Any) -> None:
 	try:
 		await client.close()
@@ -929,12 +1372,14 @@ class QuotaTracker:
 		if view:
 			slot.quota_cache = view
 			self.enforce_5h_reserve(slot)
+		self.schedule_reset_refresh(slot)
 
 	def on_success(self, slot: "ClientSlot") -> None:
 		view = quota_view(slot.client)
 		if view:
 			slot.quota_cache = view
 			self.enforce_5h_reserve(slot)
+		self.schedule_reset_refresh(slot)
 		interval = self.effective_sync_interval(slot)
 		if slot.client is not None and (time.time() - slot.last_quota_sync_at) >= interval:
 			self.schedule_refresh(slot, update_cooldown=False)
@@ -988,70 +1433,148 @@ class QuotaTracker:
 			return
 		slot._quota_refresh_task = loop.create_task(self.refresh_slot(slot, client))
 
+	def cancel_reset_refresh(self, slot: "ClientSlot") -> None:
+		handle = slot._quota_reset_handle
+		slot._quota_reset_handle = None
+		slot._quota_reset_at = 0.0
+		slot._quota_reset_client = None
+		if handle is not None:
+			handle.cancel()
+
+	def cancel_refresh(self, slot: "ClientSlot") -> None:
+		task = slot._quota_refresh_task
+		slot._quota_refresh_task = None
+		try:
+			current_task = asyncio.current_task()
+		except RuntimeError:
+			current_task = None
+		if task is not None and not task.done() and task is not current_task:
+			task.cancel()
+
+	def schedule_reset_refresh(self, slot: "ClientSlot", *, now: Optional[float] = None) -> None:
+		"""按 5h / weekly 最近的 reset_at 安排一次额度刷新。"""
+		try:
+			loop = asyncio.get_running_loop()
+		except RuntimeError:
+			return
+		ts = time.time() if now is None else float(now)
+		client = slot.client
+		if client is None or not slot.is_probe_eligible():
+			self.cancel_reset_refresh(slot)
+			return
+		reset_at = _next_quota_reset_at(slot.quota_cache, now=ts)
+		if reset_at is None:
+			self.cancel_reset_refresh(slot)
+			return
+		existing = slot._quota_reset_handle
+		if existing is not None and not existing.cancelled():
+			if slot._quota_reset_client is client and slot._quota_reset_at == reset_at:
+				return
+			existing.cancel()
+
+		slot._quota_reset_at = reset_at
+		slot._quota_reset_client = client
+		slot._quota_reset_handle = loop.call_later(
+			max(0.0, reset_at + QUOTA_RESET_REFRESH_GRACE_SECONDS - time.time()),
+			self._on_quota_reset_due,
+			slot,
+			client,
+			reset_at,
+		)
+
+	def _on_quota_reset_due(self, slot: "ClientSlot", client: Any, reset_at: float) -> None:
+		if slot.client is not client or slot._quota_reset_client is not client or slot._quota_reset_at != reset_at:
+			return
+		if not slot.is_probe_eligible():
+			self.cancel_reset_refresh(slot)
+			return
+		# 清掉已触发的句柄；失败时仍可把另一个尚未到期的窗口挂上，
+		# 不会因旧 reset_at 过期而立刻循环请求。
+		slot._quota_reset_handle = None
+		slot._quota_reset_at = 0.0
+		slot._quota_reset_client = None
+		logger.info("账号 %s 的 5h/weekly 重置点已到，刷新额度", _slot_log_name(slot))
+		self.schedule_refresh(slot, update_cooldown=False)
+		if slot._quota_refresh_task is None:
+			logger.warning("账号 %s 重置点额度刷新未启动", _slot_log_name(slot))
+		else:
+			slot._quota_refresh_task.add_done_callback(lambda _: self.schedule_reset_refresh(slot))
+
 	async def refresh_slot(self, slot: "ClientSlot", client: Optional[Any] = None) -> Optional[Dict[str, Any]]:
 		target_client = client if client is not None else slot.client
-		if target_client is None:
+		if target_client is None or slot.client is not target_client or not slot.is_probe_eligible():
 			return None
+		refresh_lock = slot._quota_refresh_lock
 		try:
-			fetch_usage = getattr(target_client, "_fetch_usage_info", None)
-			if fetch_usage is not None:
-				try:
-					await asyncio.wait_for(fetch_usage(), timeout=10.0)
-				except Exception:
-					pass
-			view = quota_view(target_client)
-			if not view or (not view.get("windows") and not view.get("buckets")):
-				fetch_quota = getattr(target_client, "_fetch_quota", None)
-				if fetch_quota is not None:
+			async with refresh_lock:
+				fetch_usage = getattr(target_client, "_fetch_usage_info", None)
+				fetch_succeeded = False
+				if fetch_usage is not None:
 					try:
-						await asyncio.wait_for(fetch_quota(), timeout=10.0)
+						await asyncio.wait_for(fetch_usage(), timeout=10.0)
+						fetch_succeeded = True
 					except Exception:
 						pass
-					view = quota_view(target_client)
-			now = time.time()
-			slot.last_quota_sync_at = now
-			if view:
-				prev_rem, _ = _extract_5h_window_status(slot.quota_cache)
-				new_rem, _ = _extract_5h_window_status(view)
-				slot.quota_cache = view
-				if new_rem is not None and (
-					prev_rem is None
-					or abs(new_rem - prev_rem) >= 0.5
-					or new_rem <= max(self.reserve_5h_pct * 3.0, 15.0)
-				):
-					logger.info(
-						"账号 %s 额度刷新：5h 剩 %.1f%%（此前 %s，保护阈值 %.1f%%）",
-						_slot_log_name(slot),
-						new_rem,
-						f"{prev_rem:.1f}%" if prev_rem is not None else "未知",
-						self.reserve_5h_pct,
-					)
-				self.enforce_5h_reserve(slot, now=now)
-				if self._on_tier_learned is not None:
-					self._on_tier_learned(slot, target_client)
-			while slot._pending_quota_cooldown_buckets:
-				bucket = slot._pending_quota_cooldown_buckets.pop()
-				if slot.quota_cooldown_until.get(bucket, 0.0) <= now:
-					continue
-				reset_until = extract_quota_reset_until(
-					target_client,
-					bucket,
-					now=now,
-					default_cooldown=None,
-				)
-				if reset_until > now:
-					slot.quota_cooldown_until[bucket] = reset_until
-					slot.quota_cooldown_set_at[bucket] = now
-					if self._on_cooldown_updated is not None:
-						self._on_cooldown_updated(slot, bucket, reset_until)
-					logger.info(
-						"账号 %s 刷新额度后校正冷却（bucket=%s）：%.0fs 后重试（%s）",
-						_slot_log_name(slot),
+				view = quota_view(target_client)
+				if not fetch_succeeded or not view or (not view.get("windows") and not view.get("buckets")):
+					fetch_quota = getattr(target_client, "_fetch_quota", None)
+					if fetch_quota is not None:
+						try:
+							await asyncio.wait_for(fetch_quota(), timeout=10.0)
+							fetch_succeeded = True
+						except Exception:
+							pass
+						view = quota_view(target_client)
+				if not fetch_succeeded:
+					slot.last_quota_sync_at = time.time()
+					return None
+				if slot.client is not target_client or not slot.is_probe_eligible():
+					return None
+				now = time.time()
+				slot.last_quota_sync_at = now
+				if view:
+					prev_rem, _ = _extract_5h_window_status(slot.quota_cache)
+					new_rem, _ = _extract_5h_window_status(view)
+					slot.quota_cache = view
+					if new_rem is not None and (
+						prev_rem is None
+						or abs(new_rem - prev_rem) >= 0.5
+						or new_rem <= max(self.reserve_5h_pct * 3.0, 15.0)
+					):
+						logger.info(
+							"账号 %s 额度刷新：5h 剩 %.1f%%（此前 %s，保护阈值 %.1f%%）",
+							_slot_log_name(slot),
+							new_rem,
+							f"{prev_rem:.1f}%" if prev_rem is not None else "未知",
+							self.reserve_5h_pct,
+						)
+					self.enforce_5h_reserve(slot, now=now)
+					if self._on_tier_learned is not None:
+						self._on_tier_learned(slot, target_client)
+					self.schedule_reset_refresh(slot, now=now)
+				while slot._pending_quota_cooldown_buckets:
+					bucket = slot._pending_quota_cooldown_buckets.pop()
+					if slot.quota_cooldown_until.get(bucket, 0.0) <= now:
+						continue
+					reset_until = extract_quota_reset_until(
+						target_client,
 						bucket,
-						max(0.0, reset_until - now),
-						datetime.fromtimestamp(reset_until).strftime("%H:%M:%S"),
+						now=now,
+						default_cooldown=None,
 					)
-			return view
+					if reset_until > now:
+						slot.quota_cooldown_until[bucket] = reset_until
+						slot.quota_cooldown_set_at[bucket] = now
+						if self._on_cooldown_updated is not None:
+							self._on_cooldown_updated(slot, bucket, reset_until)
+						logger.info(
+							"账号 %s 刷新额度后校正冷却（bucket=%s）：%.0fs 后重试（%s）",
+							_slot_log_name(slot),
+							bucket,
+							max(0.0, reset_until - now),
+							datetime.fromtimestamp(reset_until).strftime("%H:%M:%S"),
+						)
+				return view
 		except asyncio.CancelledError:
 			return None
 		except Exception as e:
@@ -1063,10 +1586,8 @@ class QuotaTracker:
 
 	def cancel_all(self, slots: List["ClientSlot"]) -> None:
 		for slot in slots:
-			refresh_task = slot._quota_refresh_task
-			slot._quota_refresh_task = None
-			if refresh_task is not None and not refresh_task.done():
-				refresh_task.cancel()
+			self.cancel_reset_refresh(slot)
+			self.cancel_refresh(slot)
 
 
 class ClientSlot:
@@ -1099,6 +1620,10 @@ class ClientSlot:
 		self.quota_cache: Optional[Dict[str, Any]] = None
 		self.last_quota_sync_at: float = 0.0
 		self._quota_refresh_task: Optional[asyncio.Task] = None
+		self._quota_refresh_lock = asyncio.Lock()
+		self._quota_reset_handle: Optional[asyncio.TimerHandle] = None
+		self._quota_reset_at: float = 0.0
+		self._quota_reset_client: Optional[Any] = None
 		self._pending_quota_cooldown_buckets: Set[str] = set()
 
 	def mark_healthy(self, quota_bucket: Optional[str] = None, *, lease_acquired_at: Optional[float] = None) -> None:
@@ -1448,6 +1973,8 @@ class CookiePool:
 					slot.last_error = "账号在 Cookie Keeper 中已设为 standby 或已移除"
 					stale = slot.client
 					if stale is not None:
+						self.quota_tracker.cancel_reset_refresh(slot)
+						self.quota_tracker.cancel_refresh(slot)
 						slot.client = None
 						_schedule_close(stale)
 					updated += 1
@@ -1468,6 +1995,8 @@ class CookiePool:
 			if changed:
 				updated += 1
 			if became_unusable:
+				self.quota_tracker.cancel_reset_refresh(slot)
+				self.quota_tracker.cancel_refresh(slot)
 				stale = slot.client
 				if stale is not None:
 					slot.client = None
@@ -1535,6 +2064,8 @@ class CookiePool:
 				client = slot.client
 				if client is not None:
 					if _is_unauthenticated(client):
+						self.quota_tracker.cancel_reset_refresh(slot)
+						self.quota_tracker.cancel_refresh(slot)
 						slot.client = None
 						await _safe_close(client)
 					else:
@@ -1550,8 +2081,10 @@ class CookiePool:
 								logger.warning("账号 %s 活跃心跳失败：%s", slot.entry.name, str(e) or type(e).__name__)
 								if (
 									_is_unauthenticated(client) or looks_like_auth_failure(str(e))
-									or is_transient_network_failure(e)
+								or is_transient_network_failure(e)
 								):
+									self.quota_tracker.cancel_reset_refresh(slot)
+									self.quota_tracker.cancel_refresh(slot)
 									slot.client = None
 									await _safe_close(client)
 								else:
@@ -1585,9 +2118,11 @@ class CookiePool:
 					logger.info(
 						"账号 %s 保活巡检：轮换任务在跑，缓存 1PSIDTS %s",
 						slot.entry.name,
-						"已更新" if self._cache_rotated(slot) else "未更新",
-					)
+					"已更新" if self._cache_rotated(slot) else "未更新",
+				)
 					continue
+				self.quota_tracker.cancel_reset_refresh(slot)
+				self.quota_tracker.cancel_refresh(slot)
 				slot.client = None
 				await _safe_close(client)
 			if slot.init_lock.locked() or not slot.available():
@@ -1810,6 +2345,8 @@ class CookiePool:
 				# 档位是 init 之后才探测到的：免费号跑 Task / Neon / Carbon 会一直挂到超时，
 				# 这里直接换号，并把原因说清楚，别让调用方以为是网络问题。
 				errors.append(f"{slot.entry.name}: 免费账号不支持 Neon / Carbon")
+				self.quota_tracker.cancel_reset_refresh(slot)
+				self.quota_tracker.cancel_refresh(slot)
 				slot.client = None
 				_schedule_close(client)
 				continue
@@ -1936,7 +2473,7 @@ class CookiePool:
 						slot.cooldown_until = 0.0
 						slot.last_error = ""
 						slot.last_activity_at = time.time()
-						slot.last_quota_sync_at = slot.last_activity_at
+						self.quota_tracker.on_initialized(slot, client)
 						self._learn_tier(slot, client)
 						if not slot.email:
 							self._schedule_learn_email(slot, client)
@@ -1960,6 +2497,8 @@ class CookiePool:
 							if restricted_detail:
 								reason = f"Google 账号受限/停用：{restricted_detail}"
 								slot.mark_restricted(reason, cooldown_until=time.time() + self.cooldown_max)
+								self.quota_tracker.cancel_reset_refresh(slot)
+								self.quota_tracker.cancel_refresh(slot)
 								await self._report_restricted_to_keeper(slot, reason)
 								raise CookiePoolUnauthenticated(reason) from e
 
@@ -2027,9 +2566,6 @@ class CookiePool:
 		"""
 		view = quota_view(client) or {}
 		label = str(view.get("tier") or "").strip()
-		if view:
-			slot.quota_cache = view
-			self.quota_tracker.enforce_5h_reserve(slot)
 		normalized = "unknown"
 		low = label.lower()
 		if low:
@@ -2120,6 +2656,8 @@ class CookiePool:
 		client = slot.client
 		if client is None or (expected_client is not None and client is not expected_client):
 			return
+		self.quota_tracker.cancel_reset_refresh(slot)
+		self.quota_tracker.cancel_refresh(slot)
 		slot.client = None
 		_schedule_close(client)
 
@@ -2172,6 +2710,8 @@ class CookiePool:
 			delay = 0.0
 			client = slot.client
 			if client is not None:
+				self.quota_tracker.cancel_reset_refresh(slot)
+				self.quota_tracker.cancel_refresh(slot)
 				slot.client = None
 				_schedule_close(client)
 		else:
@@ -2186,6 +2726,8 @@ class CookiePool:
 		client = slot.client
 		dropped = ""
 		if client is not None and slot.auth_failed:
+			self.quota_tracker.cancel_reset_refresh(slot)
+			self.quota_tracker.cancel_refresh(slot)
 			slot.client = None
 			dropped = "，已丢弃会话待重建"
 			_schedule_close(client)

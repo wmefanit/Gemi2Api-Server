@@ -1736,9 +1736,13 @@
                             const remaining = bucket && bucket.remaining;
                             const total = bucket && bucket.total;
                             const name = (bucket && bucket.label) ? String(bucket.label) : '额度';
-                            const text = (remaining !== null && remaining !== undefined && total !== null && total !== undefined)
-                                ? `${name} ${remaining}/${total}`
-                                : name;
+                            const windowName = bucket && bucket.window === 'weekly'
+                                ? '当前周窗口'
+                                : (bucket && bucket.window === 'current_5h' ? '当前5小时窗口' : '窗口未知');
+                            const amount = (remaining !== null && remaining !== undefined && total !== null && total !== undefined)
+                                ? `${remaining}/${total}`
+                                : '额度未知';
+                            const text = `${windowName} ${amount}（${name}查询）`;
                             quotaBox.appendChild(createElement('span', 'cookie-pool-quota-chip', text));
                         });
                         if (quota.ai_credits_remaining !== null && quota.ai_credits_remaining !== undefined) {

@@ -60,6 +60,7 @@ cases = {
 	"neon": (gm.HEX_NEON_4, 3, 1),
 	"gemini-4-neon-thinking": (gm.HEX_NEON_4, 3, 2),
 	"gemini-4-neon-high": (gm.HEX_NEON_4, 3, 2),
+	"gemini-4-neon-task": (gm.HEX_NEON_4, 3, 1),
 	"gemini-3.1-pro": (gm.HEX_PRO_31, 3, 1),
 	"gemini-4-hydrogen-task": (gm.HEX_HYDROGEN_4, 1, 1),
 	"gemini-4-carbon-task": (gm.HEX_ARGON_4, 8, 1),

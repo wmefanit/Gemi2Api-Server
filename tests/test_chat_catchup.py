@@ -21,6 +21,8 @@ def relay(monkeypatch, tmp_path):
 			self.calls = []
 			self.replies = []
 			self.uploaded_files = []
+			self.task_specs = []
+			self.acquire_calls = []
 			self.client = SimpleNamespace(stream=self.send)
 			self.account_status = SimpleNamespace(name="AVAILABLE")
 
@@ -66,6 +68,7 @@ def relay(monkeypatch, tmp_path):
 
 	async def acquire(exclude, requires_paid=False, requires_free=False):
 		# 重试时产品会把试过的账号排掉；这里只有一个假账号，直接给它
+		upstream.acquire_calls.append({"requires_paid": requires_paid, "requires_free": requires_free})
 		return SimpleNamespace(
 			client=upstream, psid="account-A", label="account-A",
 			release=lambda: None, succeed=lambda: None, fail=lambda e: None,
@@ -80,6 +83,7 @@ def relay(monkeypatch, tmp_path):
 
 	async def pa_send_message(self, prompt, files=None, **kwargs):
 		# 测试里 PA 通道复用假 Upstream：只记录调用并推进 metadata
+		upstream.task_specs.append((self._hash, self._mode, self._think))
 		number = len(upstream.calls) + 1
 		# 和 StreamGenerate 的记录格式对齐：新建会话时 metadata 是空的
 		upstream.calls.append((prompt, list(self.metadata) or ["", "", ""], 40))
@@ -239,6 +243,15 @@ def test_task_and_chat_models_never_share_a_chat(relay, caplog):
 	back = complete(client, turn, model="gemini-4-hydrogen-task")
 	assert back.status_code == 200, back.text
 	assert upstream.calls[-1][1] == ["", "", ""], "Task 模型不该续到问答会话上"
+
+
+def test_neon_task_uses_paid_task_route(relay):
+	client, upstream = relay
+	response = complete(client, [message("run this as a Neon task")], model="gemini-4-neon-task")
+	assert response.status_code == 200, response.text
+	assert response.json()["choices"][0]["message"]["content"] == "reply 1"
+	assert upstream.task_specs == [(main.resolve_model_spec("gemini-4-neon-task").hex_id, 3, 1)]
+	assert upstream.acquire_calls == [{"requires_paid": True, "requires_free": False}]
 
 
 def test_http_resumes_same_chat_and_logs_short_fallback(relay, caplog):

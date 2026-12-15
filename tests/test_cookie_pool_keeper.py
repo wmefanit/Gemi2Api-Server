@@ -1,6 +1,7 @@
 """网关对接 Cookie Keeper：禁 SDK 轮换、清旧缓存、本地兜底与自管活跃心跳。"""
 
 import asyncio
+import math
 import os
 import sys
 import time
@@ -342,6 +343,12 @@ def test_task_catchup_lease_requests_paid_account(monkeypatch):
 	asyncio.run(conv._acquire())
 	assert seen == {"requires_paid": False, "requires_free": False}
 
+	# Neon Task shares the paid tier requirement of ordinary Neon.
+	seen.clear()
+	conv.spec = task_catchup.MODELS["gemini-4-neon-task"]
+	asyncio.run(conv._acquire())
+	assert seen == {"requires_paid": True, "requires_free": False}
+
 	# 免费通道（4 Hydrogen 普通问答）默认要求仅发免费号
 	seen.clear()
 	monkeypatch.delenv("HYDROGEN_FREE_ONLY", raising=False)
@@ -427,6 +434,14 @@ def test_hydrogen_free_only_routes_to_free_accounts_and_can_disable(monkeypatch)
 	assert asyncio.run(pick_once(requires_free=True)) == "free-1"
 	assert main.model_requires_paid(main.resolve_model_spec("gemini-4-carbon-task")) is True
 	assert main.model_requires_paid(main.resolve_model_spec("gemini-4-neon")) is True
+	neon_task = main.resolve_model_spec("gemini-4-neon-task")
+	assert neon_task is not None
+	assert (neon_task.name, neon_task.mode, neon_task.feature) == ("gemini-4-neon-task", 3, main.FEATURE_TASK)
+	assert main.model_requires_paid(neon_task) is True
+	assert main.model_requires_free(neon_task) is False
+	assert main.resolve_model_spec("neon-task").feature == main.FEATURE_TASK
+	from task_catchup import MODELS as CATCHUP_MODELS
+	assert CATCHUP_MODELS["gemini-4-neon-task"] == neon_task
 
 	# 关闭开关后：放开限制，排在前面的 pro-1 也能承接
 	monkeypatch.setattr(main, "HYDROGEN_FREE_ONLY", False)
@@ -434,6 +449,8 @@ def test_hydrogen_free_only_routes_to_free_accounts_and_can_disable(monkeypatch)
 	assert asyncio.run(pick_once(requires_free=False)) == "pro-1"
 	# 4 Hydrogen Task 免费号与付费号均可承接（不因 HYDROGEN_FREE_ONLY 排除付费号）
 	assert asyncio.run(pick_once(requires_paid=main.model_requires_paid(h_task), requires_free=main.model_requires_free(h_task))) == "free-1"
+	# Neon Task remains restricted to paid accounts even when Hydrogen's free-only rule is disabled.
+	assert asyncio.run(pick_once(requires_paid=main.model_requires_paid(neon_task))) == "pro-1"
 
 
 def test_hydrogen_task_can_run_on_free_only_pool():
@@ -513,6 +530,928 @@ def test_quota_exhausted_cools_until_cached_reset_and_switches_bucket():
 		assert "quota_cooldowns" in pool.snapshot()[0]
 
 	asyncio.run(run())
+
+
+def test_quota_cooldown_waits_for_last_exhausted_window_even_over_24h():
+	from cookie_pool import extract_quota_reset_until
+
+	now = time.time()
+	client = _KeeperFakeGeminiClient("psid-weekly", "ts")
+	client.quotas = {}
+	client.usage_info = {
+		"current_5h": {"remaining_credits": 0, "usage_percentage": 100, "reset_at": now + 3600},
+		"weekly": {"remaining_credits": 0, "usage_percentage": 100, "reset_at": now + 8 * 86400},
+	}
+	assert extract_quota_reset_until(client, "pro", now=now) >= now + 8 * 86400
+
+	# If only the 5-hour window is exhausted, its reset remains the correct target.
+	client.usage_info["weekly"] = {
+		"remaining_credits": 100,
+		"usage_percentage": 50,
+		"reset_at": now + 8 * 86400,
+	}
+	assert extract_quota_reset_until(client, "pro", now=now) < now + 2 * 3600
+
+
+def test_quota_view_labels_legacy_bucket_with_matched_usage_window():
+	from cookie_pool import quota_view
+
+	now = time.time()
+	client = _KeeperFakeGeminiClient("psid-weekly", "ts")
+	client.usage_info = {
+		"tier": {"label": "PRO"},
+		"current_5h": {"remaining_credits": 2400, "usage_percentage": 0, "reset_at": now + 18000},
+		"weekly": {"remaining_credits": 47837, "usage_percentage": 1, "reset_at": now + 8 * 86400},
+	}
+	client.quotas = {
+		"None-4": {
+			"label": "Gemini Pro [None-4]",
+			"remaining": 47837,
+			"total": 48384,
+			"usage_percentage": 1,
+			"reset_time": now + 8 * 86400,
+			"window": None,
+		}
+	}
+	view = quota_view(client)
+	assert view["buckets"][0]["window"] == "weekly"
+
+
+def test_quota_cooldown_ignores_stale_legacy_bucket_when_window_is_refreshed():
+	from cookie_pool import extract_quota_reset_until
+
+	now = time.time()
+	client = _KeeperFakeGeminiClient("psid-stale-quota", "ts")
+	client.usage_info = {
+		"current_5h": {"remaining_credits": 2000, "usage_percentage": 10, "reset_at": now + 3600},
+		"weekly": {"remaining_credits": 47837, "usage_percentage": 1, "reset_at": now + 8 * 86400},
+	}
+	client.quotas = {
+		"None-4": {
+			"action_id": 4,
+			"label": "Gemini Pro [None-4]",
+			"remaining": 0,
+			"total": 48384,
+			"usage_percentage": 100,
+			"reset_time": now + 8 * 86400,
+			"window": "weekly",
+		}
+	}
+	# New usage_info has refreshed the weekly window and shows it is not exhausted.
+	assert extract_quota_reset_until(client, "pro", now=now) < now + 2 * 3600
+
+
+def test_quota_view_labels_pro_weekly_bucket_by_capacity_when_reset_matches_5h():
+	"""acc_a 真实形状：周桶 reset 与 5h 窗口 reset 相同，仍必须判为 weekly。"""
+	from cookie_pool import quota_view
+
+	now = time.time()
+	client = _KeeperFakeGeminiClient("psid-acc-a", "ts")
+	client.usage_info = {
+		"tier": {"label": "PRO"},
+		"current_5h": {
+			"window": "5h",
+			"remaining_credits": 2394,
+			"usage_level": 0.0025,
+			"usage_percentage": 0,
+			"reset_at": now + 3600,
+		},
+		"weekly": {
+			"window": "weekly",
+			"remaining_credits": 47837,
+			"usage_level": 0.0113,
+			"usage_percentage": 1,
+			"reset_at": now + 7 * 86400,
+		},
+	}
+	client.quotas = {
+		"None-4": {
+			"action_id": 4,
+			"label": "Gemini Pro [None-4]",
+			"remaining": 47837,
+			"total": 48384,
+			"usage_percentage": 1,
+			# 上游返回的是当前生效窗口的重置点，正好等于 5h 窗口 reset
+			"reset_time": now + 3600,
+			"window": None,
+		}
+	}
+	view = quota_view(client)
+	assert view["buckets"][0]["window"] == "weekly"
+
+
+def test_quota_view_labels_free_tier_buckets_by_capacity_not_reset():
+	"""acc_b 真实形状：两个桶 reset 都是 5h reset，按容量分别判 5h / weekly。"""
+	from cookie_pool import quota_view
+
+	now = time.time()
+	client = _KeeperFakeGeminiClient("psid-acc-b", "ts")
+	client.usage_info = {
+		"tier": {"label": "FREE"},
+		"current_5h": {
+			"window": "5h",
+			"remaining_credits": 599,
+			"usage_level": 1 / 600,
+			"usage_percentage": 0,
+			"reset_at": now + 3600,
+		},
+		"weekly": {
+			"window": "weekly",
+			"remaining_credits": 12095,
+			"usage_level": 1 / 12096,
+			"usage_percentage": 0,
+			"reset_at": now + 3600,
+		},
+	}
+	client.quotas = {
+		"None-11": {
+			"action_id": 11,
+			"label": "Gemini Flash [None-11]",
+			"remaining": 599,
+			"total": 600,
+			"usage_percentage": 0,
+			"reset_time": now + 3600,
+			"window": None,
+		},
+		"None-11-w": {
+			"action_id": 11,
+			"label": "Gemini Flash [None-11-w]",
+			"remaining": 12095,
+			"total": 12096,
+			"usage_percentage": 0,
+			"reset_time": now + 3600,
+			"window": None,
+		},
+	}
+	view = quota_view(client)
+	windows = {bucket["label"]: bucket["window"] for bucket in view["buckets"]}
+	assert windows["Gemini Flash [None-11]"] == "current_5h"
+	assert windows["Gemini Flash [None-11-w]"] == "weekly"
+
+
+def test_quota_view_leaves_window_unknown_when_capacity_cannot_decide():
+	"""两窗口容量相同（或桶没有 total/reset）时不能猜，返回 None。"""
+	from cookie_pool import quota_view
+
+	now = time.time()
+	client = _KeeperFakeGeminiClient("psid-ambiguous", "ts")
+	client.usage_info = {
+		"tier": {"label": "FREE"},
+		"current_5h": {"remaining_credits": 599, "usage_level": 1 / 600, "reset_at": now + 3600},
+		"weekly": {"remaining_credits": 599, "usage_level": 1 / 600, "reset_at": now + 3600},
+	}
+	client.quotas = {
+		"same-capacity": {
+			"label": "same-capacity",
+			"remaining": 599,
+			"total": 600,
+			"reset_time": now + 3600,
+			"window": None,
+		},
+		"no-total-no-reset": {
+			"label": "no-total-no-reset",
+			"remaining": 42,
+			"total": None,
+			"reset_time": None,
+			"window": None,
+		},
+	}
+	view = quota_view(client)
+	assert [bucket["window"] for bucket in view["buckets"]] == [None, None]
+
+
+def test_quota_view_fails_closed_when_numeric_evidence_matches_no_window():
+	"""有数值证据却对不上任何窗口时不猜（fail-closed），不再按 reset 硬塞。"""
+	from cookie_pool import quota_view
+
+	now = time.time()
+	client = _KeeperFakeGeminiClient("psid-fallback", "ts")
+	client.usage_info = {
+		"tier": {"label": "PRO"},
+		"current_5h": {"remaining_credits": 2394, "usage_level": 0.0025, "reset_at": now + 3600},
+		"weekly": {"remaining_credits": 47837, "usage_level": 0.0113, "reset_at": now + 7 * 86400},
+	}
+	client.quotas = {
+		"None-4": {
+			"action_id": 4,
+			"label": "Gemini Pro [None-4]",
+			"remaining": 1000,
+			"total": 99999,
+			"reset_time": now + 7 * 86400,
+			"window": None,
+		}
+	}
+	view = quota_view(client)
+	assert view["buckets"][0]["window"] is None
+
+
+def test_quota_view_uses_reset_only_when_no_window_has_numeric_evidence():
+	"""usage_info 只有四舍五入的 usage_percentage 时，reset 兜底仍然可用。"""
+	from cookie_pool import quota_view
+
+	now = time.time()
+	client = _KeeperFakeGeminiClient("psid-reset-only", "ts")
+	client.usage_info = {
+		"tier": {"label": "PRO"},
+		"current_5h": {"usage_percentage": 0, "reset_at": now + 3600},
+		"weekly": {"usage_percentage": 1, "reset_at": now + 7 * 86400},
+	}
+	client.quotas = {
+		"None-4": {
+			"action_id": 4,
+			"label": "Gemini Pro [None-4]",
+			"remaining": 1000,
+			"total": 99999,
+			"reset_time": now + 7 * 86400,
+			"window": None,
+		}
+	}
+	view = quota_view(client)
+	assert view["buckets"][0]["window"] == "weekly"
+
+
+def test_weekly_bucket_does_not_extend_5h_cooldown():
+	"""5h 耗尽时，被正确归到 weekly 的桶不能把冷却拉到周窗口 reset。"""
+	from cookie_pool import extract_quota_reset_until
+
+	now = time.time()
+	client = _KeeperFakeGeminiClient("psid-weekly-bucket", "ts")
+	client.usage_info = {
+		"current_5h": {
+			"remaining_credits": 0,
+			"usage_level": 1.0,
+			"usage_percentage": 100,
+			"reset_at": now + 3600,
+		},
+		"weekly": {
+			"remaining_credits": 47837,
+			"usage_level": 0.0113,
+			"usage_percentage": 1,
+			"reset_at": now + 7 * 86400,
+		},
+	}
+	client.quotas = {
+		"None-4": {
+			"action_id": 4,
+			"label": "Gemini Pro [None-4]",
+			"remaining": 0,
+			"total": 48384,
+			"usage_percentage": 100,
+			"reset_time": now + 3600,
+			"window": None,
+		}
+	}
+	until = extract_quota_reset_until(client, "pro", now=now)
+	assert now + 3600 <= until < now + 2 * 3600
+
+
+def test_5h_exhaustion_still_cools_to_5h_reset_with_weekly_bucket_present():
+	"""5h 桶（600 容量）耗尽仍按 5h reset 冷却，不被同 reset 的周桶带偏。"""
+	from cookie_pool import extract_quota_reset_until
+
+	now = time.time()
+	client = _KeeperFakeGeminiClient("psid-5h-bucket", "ts")
+	client.usage_info = {
+		"current_5h": {
+			"remaining_credits": 0,
+			"usage_level": 1.0,
+			"usage_percentage": 100,
+			"reset_at": now + 3600,
+		},
+		"weekly": {
+			"remaining_credits": 12095,
+			"usage_level": 1 / 12096,
+			"usage_percentage": 0,
+			"reset_at": now + 3600,
+		},
+	}
+	client.quotas = {
+		"None-11": {
+			"action_id": 11,
+			"label": "Gemini Flash [None-11]",
+			"remaining": 0,
+			"total": 600,
+			"usage_percentage": 100,
+			"reset_time": now + 3600,
+			"window": None,
+		}
+	}
+	until = extract_quota_reset_until(client, "flash", now=now)
+	assert now + 3600 <= until < now + 2 * 3600
+
+
+def test_exhausted_weekly_bucket_cools_to_weekly_reset_not_5h():
+	"""周桶用尽（容量反推失效）时按剩余量归到 weekly，冷却到周 reset 而非 5h reset。"""
+	from cookie_pool import extract_quota_reset_until, quota_view
+
+	now = time.time()
+	client = _KeeperFakeGeminiClient("psid-weekly-exhausted", "ts")
+	client.usage_info = {
+		"current_5h": {
+			"remaining_credits": 2394,
+			"usage_level": 0.0025,
+			"usage_percentage": 0,
+			"reset_at": now + 3600,
+		},
+		"weekly": {
+			"remaining_credits": 0,
+			"usage_level": 1.0,
+			"usage_percentage": 100,
+			"reset_at": now + 7 * 86400,
+		},
+	}
+	client.quotas = {
+		"None-4": {
+			"action_id": 4,
+			"label": "Gemini Pro [None-4]",
+			"remaining": 0,
+			"total": 48384,
+			"usage_percentage": 100,
+			# 用尽时上游给的仍是当前生效窗口的重置点（等于 5h reset）
+			"reset_time": now + 3600,
+			"window": None,
+		}
+	}
+	assert quota_view(client)["buckets"][0]["window"] == "weekly"
+	until = extract_quota_reset_until(client, "pro", now=now)
+	assert until >= now + 7 * 86400
+
+
+def test_unattributable_legacy_bucket_does_not_extend_cooldown():
+	"""两窗口都健康时，归不到窗口的脏桶（30 天后 reset）不能把账号关 30 天。"""
+	from cookie_pool import extract_quota_reset_until
+
+	now = time.time()
+	client = _KeeperFakeGeminiClient("psid-junk-bucket", "ts")
+	client.usage_info = {
+		"current_5h": {"remaining_credits": 2394, "usage_level": 0.0025, "reset_at": now + 3600},
+		"weekly": {"remaining_credits": 47837, "usage_level": 0.0113, "reset_at": now + 7 * 86400},
+	}
+	client.quotas = {
+		"None-4": {
+			"action_id": 4,
+			"label": "Gemini Pro [None-4]",
+			"remaining": 0,
+			"total": None,
+			"usage_percentage": 100,
+			"reset_time": now + 30 * 86400,
+			"window": None,
+		}
+	}
+	until = extract_quota_reset_until(client, "pro", now=now)
+	assert until <= now + 901.0
+
+
+def test_exhausted_5h_without_reset_uses_attributable_bucket_reset():
+	"""5h 已耗尽但 reset_at 缺失时，用能归属到 5h 的桶 reset 补，不退默认 900s。"""
+	from cookie_pool import extract_quota_reset_until
+
+	now = time.time()
+	client = _KeeperFakeGeminiClient("psid-no-5h-reset", "ts")
+	client.usage_info = {
+		"current_5h": {"remaining_credits": 0, "usage_level": 1.0, "usage_percentage": 100},
+		"weekly": {"remaining_credits": 47837, "usage_level": 0.0113, "reset_at": now + 7 * 86400},
+	}
+	client.quotas = {
+		"None-4": {
+			"action_id": 4,
+			"label": "Gemini Pro [None-4]",
+			"remaining": 0,
+			"total": 600,
+			"usage_percentage": 100,
+			"reset_time": now + 3600,
+			"window": None,
+		}
+	}
+	until = extract_quota_reset_until(client, "pro", now=now)
+	assert now + 3600 <= until < now + 2 * 3600
+
+
+def test_both_windows_exhausted_without_reset_take_last_conservative_fallback():
+	"""两窗口都耗尽且都没 reset 时，按窗口保守回退并取最晚（不是 900s，也不是只按 5h）。"""
+	from cookie_pool import extract_quota_reset_until
+
+	now = time.time()
+	client = _KeeperFakeGeminiClient("psid-no-resets", "ts")
+	client.usage_info = {
+		"current_5h": {"remaining_credits": 0, "usage_level": 1.0, "usage_percentage": 100},
+		"weekly": {"remaining_credits": 0, "usage_level": 1.0, "usage_percentage": 100},
+	}
+	client.quotas = {
+		"None-4": {
+			"action_id": 4,
+			"label": "Gemini Pro [None-4]",
+			"remaining": 0,
+			"total": 600,
+			"usage_percentage": 100,
+			"reset_time": now + 3600,
+			"window": None,
+		}
+	}
+	until = extract_quota_reset_until(client, "pro", now=now)
+	assert until >= now + 7 * 86400
+	assert until < now + 8 * 86400
+
+
+def test_bucket_with_matching_remaining_is_attributed_when_reset_collides_with_5h():
+	"""total 缺失时用 remaining 精确匹配：47837 只可能是 weekly，reset 撞 5h 也不影响。"""
+	from cookie_pool import quota_view, resolve_quota_bucket_window
+
+	now = time.time()
+	usage_info = {
+		"tier": {"label": "PRO"},
+		"current_5h": {"remaining_credits": 2394, "usage_level": 0.0025, "reset_at": now + 3600},
+		"weekly": {"remaining_credits": 47837, "usage_level": 0.0113, "reset_at": now + 7 * 86400},
+	}
+	item = {
+		"action_id": 4,
+		"label": "Gemini Pro [None-4]",
+		"remaining": 47837,
+		"total": None,
+		"reset_time": now + 3600,
+		"window": None,
+	}
+	assert resolve_quota_bucket_window(item, usage_info) == "weekly"
+	client = _KeeperFakeGeminiClient("psid-remaining-match", "ts")
+	client.usage_info = usage_info
+	client.quotas = {"None-4": dict(item)}
+	assert quota_view(client)["buckets"][0]["window"] == "weekly"
+
+
+def test_dirty_far_future_reset_is_capped_at_30_days():
+	"""脏 reset（90 天后）夹到 30 天上限，避免账号被关死。"""
+	from cookie_pool import MAX_COOLDOWN_SANITY, extract_quota_reset_until
+
+	now = time.time()
+	client = _KeeperFakeGeminiClient("psid-dirty-reset", "ts")
+	client.usage_info = {
+		"current_5h": {"remaining_credits": 0, "usage_level": 1.0, "reset_at": now + 90 * 86400},
+	}
+	client.quotas = {}
+	until = extract_quota_reset_until(client, "pro", now=now)
+	assert until == now + MAX_COOLDOWN_SANITY
+
+
+def test_non_finite_reset_is_treated_as_missing():
+	"""NaN/Inf reset 当缺失处理，走窗口保守回退而不是把 NaN 传出去。"""
+	from cookie_pool import extract_quota_reset_until
+
+	now = time.time()
+	client = _KeeperFakeGeminiClient("psid-nan-reset", "ts")
+	client.usage_info = {
+		"current_5h": {"remaining_credits": 0, "usage_level": 1.0, "reset_at": float("inf")},
+	}
+	client.quotas = {}
+	until = extract_quota_reset_until(client, "pro", now=now)
+	assert math.isfinite(until)
+	assert now + 5 * 3600 <= until < now + 6 * 3600
+
+
+def test_legacy_bucket_fallback_still_works_without_usage_info_windows():
+	"""usage_info 完全没有窗口数据时，仍然允许老口径桶兜底（旧行为）。"""
+	from cookie_pool import extract_quota_reset_until
+
+	now = time.time()
+	client = _KeeperFakeGeminiClient("psid-legacy-only", "ts")
+	client.usage_info = {"tier": {"label": "PRO"}}
+	client.quotas = {
+		"None-4": {
+			"action_id": 4,
+			"label": "Gemini Pro [None-4]",
+			"remaining": 0,
+			"total": 48384,
+			"usage_percentage": 100,
+			"reset_time": now + 7 * 86400,
+			"window": None,
+		}
+	}
+	until = extract_quota_reset_until(client, "pro", now=now)
+	assert until >= now + 7 * 86400
+
+
+def test_missing_weekly_window_keeps_unattributable_legacy_bucket_evidence():
+	"""复现 A：usage_info 只有 current_5h，周桶只能靠 legacy 桶证明，不能只冷却 900s。"""
+	from cookie_pool import extract_quota_reset_until
+
+	now = time.time()
+	client = _KeeperFakeGeminiClient("psid-missing-weekly-a", "ts")
+	client.usage_info = {
+		"current_5h": {"remaining_credits": 2394, "usage_level": 0.0025, "reset_at": now + 3600},
+	}
+	client.quotas = {
+		"None-4": {
+			"action_id": 4,
+			"label": "Gemini Pro [None-4]",
+			"remaining": 0,
+			"total": 48384,
+			"usage_percentage": 100,
+			"reset_time": now + 7 * 86400,
+			"window": None,
+		}
+	}
+	until = extract_quota_reset_until(client, "pro", now=now)
+	assert until >= now + 7 * 86400
+	assert until < now + 8 * 86400
+
+
+def test_missing_weekly_window_with_5h_exhausted_waits_for_weekly():
+	"""复现 B：5h 耗尽 + 周桶耗尽（weekly 窗口缺失）时取 7 天，不是只按 5h reset。"""
+	from cookie_pool import extract_quota_reset_until
+
+	now = time.time()
+	client = _KeeperFakeGeminiClient("psid-missing-weekly-b", "ts")
+	client.usage_info = {
+		"current_5h": {"remaining_credits": 0, "usage_level": 1.0, "reset_at": now + 3600},
+	}
+	client.quotas = {
+		"None-4": {
+			"action_id": 4,
+			"label": "Gemini Pro [None-4]",
+			"remaining": 0,
+			"total": 48384,
+			"usage_percentage": 100,
+			"reset_time": now + 7 * 86400,
+			"window": None,
+		}
+	}
+	until = extract_quota_reset_until(client, "pro", now=now)
+	assert until >= now + 7 * 86400
+
+
+def test_missing_window_uses_declared_bucket_window():
+	"""单窗口缺失时优先用桶自带的 window 判定缺失窗口的证据。"""
+	from cookie_pool import extract_quota_reset_until
+
+	now = time.time()
+	client = _KeeperFakeGeminiClient("psid-declared-window", "ts")
+	client.usage_info = {
+		"current_5h": {"remaining_credits": 2394, "usage_level": 0.0025, "reset_at": now + 3600},
+	}
+	client.quotas = {
+		"None-4": {
+			"action_id": 4,
+			"label": "Gemini Pro [None-4]",
+			"remaining": 0,
+			"total": None,
+			"usage_percentage": 100,
+			"reset_time": now + 7 * 86400,
+			"window": "weekly",
+		}
+	}
+	until = extract_quota_reset_until(client, "pro", now=now)
+	assert until >= now + 7 * 86400
+
+
+def test_missing_window_uses_bucket_reset_match():
+	"""缺失窗口没有数值但报了 reset_at 时，用桶 reset 比对归位。"""
+	from cookie_pool import extract_quota_reset_until
+
+	now = time.time()
+	client = _KeeperFakeGeminiClient("psid-reset-hint", "ts")
+	client.usage_info = {
+		"current_5h": {"remaining_credits": 2394, "usage_level": 0.0025, "reset_at": now + 3600},
+		"weekly": {"reset_at": now + 7 * 86400},
+	}
+	client.quotas = {
+		"None-4": {
+			"action_id": 4,
+			"label": "Gemini Pro [None-4]",
+			"remaining": 0,
+			"total": None,
+			"usage_percentage": 100,
+			"reset_time": now + 7 * 86400,
+			"window": None,
+		}
+	}
+	until = extract_quota_reset_until(client, "pro", now=now)
+	assert until >= now + 7 * 86400
+
+
+def test_unattributable_bucket_is_still_dropped_when_both_windows_have_numbers():
+	"""对照：两个窗口都有数值证据时，对不上窗口的脏桶仍被丢弃（不延长冷却）。"""
+	from cookie_pool import extract_quota_reset_until
+
+	now = time.time()
+	client = _KeeperFakeGeminiClient("psid-both-numeric", "ts")
+	client.usage_info = {
+		"current_5h": {"remaining_credits": 0, "usage_level": 1.0, "reset_at": now + 3600},
+		"weekly": {"remaining_credits": 47837, "usage_level": 0.0113, "reset_at": now + 7 * 86400},
+	}
+	client.quotas = {
+		"None-4": {
+			"action_id": 4,
+			"label": "Gemini Pro [None-4]",
+			"remaining": 0,
+			"total": None,
+			"usage_percentage": 100,
+			"reset_time": now + 30 * 86400,
+			"window": None,
+		}
+	}
+	until = extract_quota_reset_until(client, "pro", now=now)
+	assert now + 3600 <= until < now + 2 * 3600
+
+
+def test_usage_level_beats_rounded_percentage_for_exhaustion():
+	"""usage_percentage 四舍五入到 100 但 usage_level < 1 时不算耗尽。"""
+	from cookie_pool import extract_quota_reset_until
+
+	now = time.time()
+	client = _KeeperFakeGeminiClient("psid-rounded-pct", "ts")
+	client.usage_info = {
+		"current_5h": {
+			"remaining_credits": 1,
+			"usage_level": 0.996,
+			"usage_percentage": 100,
+			"reset_at": now + 3600,
+		},
+	}
+	client.quotas = {}
+	until = extract_quota_reset_until(client, "pro", now=now)
+	assert until <= now + 901.0
+
+
+def test_legacy_reset_hint_is_clamped_to_its_window_length():
+	"""两窗口都有数值、5h 缺 reset_at 时，脏桶的 30 天 reset 只算 5 小时。"""
+	from cookie_pool import extract_quota_reset_until
+
+	now = time.time()
+	client = _KeeperFakeGeminiClient("psid-clamped-hint", "ts")
+	client.usage_info = {
+		"current_5h": {"remaining_credits": 0, "usage_level": 1.0, "usage_percentage": 100},
+		"weekly": {"remaining_credits": 47837, "usage_level": 0.0113, "reset_at": now + 7 * 86400},
+	}
+	client.quotas = {
+		"None-4": {
+			"action_id": 4,
+			"label": "Gemini Pro [None-4]",
+			"remaining": 0,
+			"total": None,
+			"usage_percentage": 100,
+			"reset_time": now + 30 * 86400,
+			"window": None,
+		}
+	}
+	until = extract_quota_reset_until(client, "pro", now=now)
+	assert now + 5 * 3600 <= until < now + 5 * 3600 + 120
+
+
+def test_declared_missing_window_wins_over_exact_remaining_collision():
+	"""weekly 缺失且桶声明 weekly、reset 撞 5h 时，按 weekly 保守回退而不是 1 小时。"""
+	from cookie_pool import extract_quota_reset_until
+
+	now = time.time()
+	client = _KeeperFakeGeminiClient("psid-declared-collision", "ts")
+	client.usage_info = {
+		"current_5h": {"remaining_credits": 0, "usage_level": 1.0, "reset_at": now + 3600},
+	}
+	client.quotas = {
+		"None-4": {
+			"action_id": 4,
+			"label": "Gemini Pro [None-4]",
+			"remaining": 0,
+			"total": None,
+			"usage_percentage": 100,
+			"reset_time": now + 3600,
+			"window": "weekly",
+		}
+	}
+	until = extract_quota_reset_until(client, "pro", now=now)
+	assert until >= now + 7 * 86400
+
+
+def test_dirty_legacy_bucket_ignored_when_missing_window_already_has_hint():
+	"""缺失窗口已有桶证据时，归不到窗口的脏桶不再把冷却拉长。"""
+	from cookie_pool import extract_quota_reset_until
+
+	now = time.time()
+	client = _KeeperFakeGeminiClient("psid-hint-wins", "ts")
+	client.usage_info = {
+		"current_5h": {"remaining_credits": 2394, "usage_level": 0.0025, "reset_at": now + 3600},
+	}
+	client.quotas = {
+		"None-4-w": {
+			"action_id": 4,
+			"label": "Gemini Pro [None-4-w]",
+			"remaining": 0,
+			"total": None,
+			"usage_percentage": 100,
+			"reset_time": now + 7 * 86400,
+			"window": "weekly",
+		},
+		"None-4-junk": {
+			"action_id": 4,
+			"label": "Gemini Pro [None-4-junk]",
+			"remaining": 0,
+			"total": None,
+			"usage_percentage": 100,
+			"reset_time": now + 20 * 86400,
+			"window": None,
+		},
+	}
+	until = extract_quota_reset_until(client, "pro", now=now)
+	assert now + 7 * 86400 <= until < now + 8 * 86400
+
+
+def test_legacy_candidate_is_clamped_to_missing_window_length():
+	"""单窗口缺失、无 hint 时，脏桶 30 天 reset 只能当 weekly 的 7 天证据。"""
+	from cookie_pool import extract_quota_reset_until
+
+	now = time.time()
+	client = _KeeperFakeGeminiClient("psid-legacy-clamp", "ts")
+	client.usage_info = {
+		"current_5h": {"remaining_credits": 2394, "usage_level": 0.0025, "reset_at": now + 3600},
+	}
+	client.quotas = {
+		"None-4": {
+			"action_id": 4,
+			"label": "Gemini Pro [None-4]",
+			"remaining": 0,
+			"total": 48384,
+			"usage_percentage": 100,
+			"reset_time": now + 30 * 86400,
+			"window": None,
+		}
+	}
+	until = extract_quota_reset_until(client, "pro", now=now)
+	assert now + 7 * 86400 <= until < now + 8 * 86400
+
+
+def test_legacy_evidence_kept_when_other_missing_window_has_no_hint():
+	"""两窗口都缺失时，一个窗口有 1h hint 不能把另一个窗口的 7d 桶丢掉。"""
+	from cookie_pool import extract_quota_reset_until
+
+	now = time.time()
+	client = _KeeperFakeGeminiClient("psid-two-missing", "ts")
+	client.usage_info = {}
+	client.quotas = {
+		"None-4-5h": {
+			"action_id": 4,
+			"label": "Gemini Pro [None-4-5h]",
+			"remaining": 0,
+			"total": None,
+			"usage_percentage": 100,
+			"reset_time": now + 3600,
+			"window": "current_5h",
+		},
+		"None-4-w": {
+			"action_id": 4,
+			"label": "Gemini Pro [None-4-w]",
+			"remaining": 0,
+			"total": None,
+			"usage_percentage": 100,
+			"reset_time": now + 7 * 86400,
+			"window": None,
+		},
+	}
+	until = extract_quota_reset_until(client, "pro", now=now)
+	assert until >= now + 7 * 86400
+	assert until < now + 8 * 86400
+
+
+def test_exhausted_bucket_with_declared_weekly_stays_conservative():
+	"""P1-C 的有意取舍：桶 total=600 声明 weekly、weekly 缺失时不追 1h。
+
+	total=600 无法证明它不属于缺失的 weekly（周窗口容量也可能小），按“宁晚放不早放”
+	归到 weekly 并等满 7 天，不再因为 5h 用量比例同为 1 就判成 current_5h。
+	"""
+	from cookie_pool import extract_quota_reset_until, quota_view
+
+	now = time.time()
+	client = _KeeperFakeGeminiClient("psid-usage-level", "ts")
+	client.usage_info = {
+		"current_5h": {"remaining_credits": 0, "usage_level": 1.0, "reset_at": now + 3600},
+	}
+	client.quotas = {
+		"None-4": {
+			"action_id": 4,
+			"label": "Gemini Pro [None-4]",
+			"remaining": 0,
+			"total": 600,
+			"usage_percentage": 100,
+			"reset_time": now + 3600,
+			"window": "weekly",
+		}
+	}
+	assert quota_view(client)["buckets"][0]["window"] == "weekly"
+	until = extract_quota_reset_until(client, "pro", now=now)
+	assert until >= now + 7 * 86400
+
+
+def test_declared_weekly_bucket_with_weekly_capacity_is_not_released_at_5h_reset():
+	"""复现 A：周桶 total=48384、reset 撞 5h reset，weekly 缺失时不能按 5h 放号。"""
+	from cookie_pool import extract_quota_reset_until, quota_view
+
+	now = time.time()
+	client = _KeeperFakeGeminiClient("psid-declared-weekly-48384", "ts")
+	client.usage_info = {
+		"current_5h": {"remaining_credits": 0, "usage_level": 1.0, "reset_at": now + 3600},
+	}
+	client.quotas = {
+		"None-4": {
+			"action_id": 4,
+			"label": "Gemini Pro [None-4]",
+			"remaining": 0,
+			"total": 48384,
+			"usage_percentage": 100,
+			"reset_time": now + 3600,
+			"window": "weekly",
+		}
+	}
+	assert quota_view(client)["buckets"][0]["window"] == "weekly"
+	until = extract_quota_reset_until(client, "pro", now=now)
+	assert until >= now + 7 * 86400
+
+
+def test_near_exhausted_5h_window_does_not_release_declared_weekly_bucket():
+	"""复现 B：5h 剩 1（level 0.999）且无 reset_at 时，周桶也不能被 1h 放号。"""
+	from cookie_pool import extract_quota_reset_until, quota_view
+
+	now = time.time()
+	client = _KeeperFakeGeminiClient("psid-near-exhausted", "ts")
+	client.usage_info = {
+		"current_5h": {"remaining_credits": 1, "usage_level": 0.999},
+	}
+	client.quotas = {
+		"None-4": {
+			"action_id": 4,
+			"label": "Gemini Pro [None-4]",
+			"remaining": 0,
+			"total": 48384,
+			"usage_percentage": 100,
+			"reset_time": now + 3600,
+			"window": "weekly",
+		}
+	}
+	assert quota_view(client)["buckets"][0]["window"] == "weekly"
+	until = extract_quota_reset_until(client, "pro", now=now)
+	assert until >= now + 7 * 86400
+
+
+def test_both_windows_numeric_keeps_existing_cooldowns():
+	"""两窗口都有数值时原有行为不变：脏桶丢弃 900s、5h 耗尽 3602s。"""
+	from cookie_pool import extract_quota_reset_until
+
+	now = time.time()
+	healthy = _KeeperFakeGeminiClient("psid-both-healthy", "ts")
+	healthy.usage_info = {
+		"current_5h": {"remaining_credits": 2394, "usage_level": 0.0025, "reset_at": now + 3600},
+		"weekly": {"remaining_credits": 47837, "usage_level": 0.0113, "reset_at": now + 7 * 86400},
+	}
+	healthy.quotas = {
+		"None-4": {
+			"action_id": 4,
+			"label": "Gemini Pro [None-4]",
+			"remaining": 0,
+			"total": None,
+			"usage_percentage": 100,
+			"reset_time": now + 30 * 86400,
+			"window": None,
+		}
+	}
+	assert extract_quota_reset_until(healthy, "pro", now=now) <= now + 901.0
+
+	exhausted = _KeeperFakeGeminiClient("psid-both-5h-exhausted", "ts")
+	exhausted.usage_info = {
+		"current_5h": {"remaining_credits": 0, "usage_level": 1.0, "reset_at": now + 3600},
+		"weekly": {"remaining_credits": 47837, "usage_level": 0.0113, "reset_at": now + 7 * 86400},
+	}
+	exhausted.quotas = {
+		"None-4": {
+			"action_id": 4,
+			"label": "Gemini Pro [None-4]",
+			"remaining": 0,
+			"total": None,
+			"usage_percentage": 100,
+			"reset_time": now + 30 * 86400,
+			"window": None,
+		}
+	}
+	until = extract_quota_reset_until(exhausted, "pro", now=now)
+	assert now + 3600 <= until < now + 2 * 3600
+
+
+def test_quota_view_uses_declared_missing_window_over_remaining_collision():
+	"""面板与冷却同源：声明 weekly 且 weekly 缺失时，remaining 撞 5h 也标 weekly。"""
+	from cookie_pool import quota_view
+
+	now = time.time()
+	client = _KeeperFakeGeminiClient("psid-panel-consistent", "ts")
+	client.usage_info = {
+		"current_5h": {"remaining_credits": 0, "usage_level": 1.0, "reset_at": now + 3600},
+	}
+	client.quotas = {
+		"None-4": {
+			"action_id": 4,
+			"label": "Gemini Pro [None-4]",
+			"remaining": 0,
+			"total": None,
+			"usage_percentage": 100,
+			"reset_time": now + 3600,
+			"window": "weekly",
+		}
+	}
+	assert quota_view(client)["buckets"][0]["window"] == "weekly"
 
 
 def test_pool_sync_respects_standby_removal_and_restore():
@@ -1073,3 +2012,118 @@ def test_fetch_all_slot_quotas_skips_restricted_and_excluded_slots(monkeypatch):
 	ok_count = asyncio.run(gw_main.fetch_all_slot_quotas(pool))
 	assert ok_count == 1
 	assert probed == ["psid-ok"]
+
+
+@pytest.mark.parametrize("earliest_window", ["current_5h", "weekly"])
+def test_quota_reset_timer_refreshes_both_windows_and_rearms(earliest_window, monkeypatch):
+	monkeypatch.setattr(cookie_pool, "QUOTA_RESET_REFRESH_GRACE_SECONDS", 0.0)
+	pool = CookiePool([CookieEntry("psid-reset", "ts", "reset")])
+	slot = pool.slots[0]
+	now = time.time()
+	five_hour_reset = now + (30.0 if earliest_window == "weekly" else 0.03)
+	weekly_reset = now + (0.03 if earliest_window == "weekly" else 30.0)
+
+	class _QuotaClient:
+		def __init__(self):
+			self.usage_info = {
+				"current_5h": {"remaining_credits": 3, "usage_percentage": 97, "reset_at": five_hour_reset},
+				"weekly": {"remaining_credits": 92, "usage_percentage": 8, "reset_at": weekly_reset},
+			}
+			self.quotas = {}
+			self.calls = 0
+			self.fetched = asyncio.Event()
+
+		async def _fetch_usage_info(self):
+			self.calls += 1
+			self.usage_info = {
+				"current_5h": {"remaining_credits": 100, "usage_percentage": 0, "reset_at": time.time() + 3600},
+				"weekly": {"remaining_credits": 200, "usage_percentage": 0, "reset_at": time.time() + 7200},
+			}
+			self.fetched.set()
+
+	client = _QuotaClient()
+	slot.client = client
+	slot.quota_cache = cookie_pool.quota_view(client)
+	tracker = pool.quota_tracker
+
+	async def run():
+		tracker.on_initialized(slot, client)
+		assert slot._quota_reset_at == min(five_hour_reset, weekly_reset)
+		await asyncio.sleep(0.05)
+		await asyncio.wait_for(client.fetched.wait(), timeout=1.0)
+		assert client.calls == 1
+		assert slot.quota_cache["windows"][0]["remaining"] == 100
+		assert slot.quota_cache["windows"][1]["remaining"] == 200
+		assert slot._quota_reset_at > time.time()
+		assert slot._quota_reset_at < time.time() + 4000
+		tracker.cancel_all([slot])
+
+	asyncio.run(run())
+
+
+def test_quota_reset_timer_skips_restricted_account(monkeypatch):
+	monkeypatch.setattr(cookie_pool, "QUOTA_RESET_REFRESH_GRACE_SECONDS", 0.0)
+	pool = CookiePool([CookieEntry("psid-restricted", "ts", "restricted")])
+	slot = pool.slots[0]
+	now = time.time()
+
+	class _QuotaClient:
+		calls = 0
+		usage_info = {"current_5h": {"remaining_credits": 3, "reset_at": now + 0.02}}
+		quotas = {}
+
+		async def _fetch_usage_info(self):
+			self.calls += 1
+
+	client = _QuotaClient()
+	slot.client = client
+	slot.quota_cache = cookie_pool.quota_view(client)
+	tracker = pool.quota_tracker
+
+	async def run():
+		tracker.schedule_reset_refresh(slot)
+		handle = slot._quota_reset_handle
+		assert handle is not None
+		slot.mark_restricted("restricted by keeper")
+		tracker.schedule_reset_refresh(slot)
+		assert slot._quota_reset_handle is None
+		await asyncio.sleep(0.05)
+		assert client.calls == 0
+		tracker.cancel_all([slot])
+
+	asyncio.run(run())
+
+
+def test_quota_reset_timer_does_not_retry_failed_fetch(monkeypatch):
+	monkeypatch.setattr(cookie_pool, "QUOTA_RESET_REFRESH_GRACE_SECONDS", 0.0)
+	pool = CookiePool([CookieEntry("psid-failed-reset", "ts", "failed")])
+	slot = pool.slots[0]
+	now = time.time()
+
+	class _QuotaClient:
+		def __init__(self):
+			self.usage_info = {"current_5h": {"remaining_credits": 3, "reset_at": now + 0.02}}
+			self.quotas = {}
+			self.calls = 0
+			self.fetched = asyncio.Event()
+
+		async def _fetch_usage_info(self):
+			self.calls += 1
+			self.fetched.set()
+			raise RuntimeError("simulated quota fetch failure")
+
+	client = _QuotaClient()
+	slot.client = client
+	slot.quota_cache = cookie_pool.quota_view(client)
+	tracker = pool.quota_tracker
+
+	async def run():
+		tracker.schedule_reset_refresh(slot)
+		assert slot._quota_reset_handle is not None
+		await asyncio.wait_for(client.fetched.wait(), timeout=1.0)
+		await asyncio.sleep(0)
+		assert client.calls == 1
+		assert slot._quota_reset_handle is None
+		tracker.cancel_all([slot])
+
+	asyncio.run(run())

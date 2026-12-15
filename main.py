@@ -1598,6 +1598,7 @@ async def fetch_all_slot_quotas(pool: Optional[CookiePool]) -> int:
 		slot.last_quota_sync_at = now
 		LAST_QUOTA = view
 		if tracker is not None:
+			tracker.schedule_reset_refresh(slot, now=now)
 			tracker.enforce_5h_reserve(slot, now=now)
 		tier_label = str(view.get("tier") or "").strip()
 		if tier_label:

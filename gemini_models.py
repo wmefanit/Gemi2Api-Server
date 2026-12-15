@@ -199,7 +199,7 @@ BUILTIN_MODELS: Dict[str, ModelSpec] = {
 		needs_login=True,
 	),
 	# Task 模式（featureMode 40）：官网「Task / 代为执行任务」，同一批 Chat 模型套 Task 外壳。
-	# 4 Hydrogen Task 免费号与付费号均可使用；4 Carbon Task 仍建议走付费/Ultra 档。
+	# 4 Hydrogen Task 免费号与付费号均可使用；Neon/Carbon Task 仅付费/Ultra 号可用。
 	# 必须走持久会话（不能 temporary），且需要先写偏好 222 + UVb0T 条款（见 gemini_task.py）。
 	"gemini-4-hydrogen-task": ModelSpec(
 		name="gemini-4-hydrogen-task",
@@ -210,6 +210,17 @@ BUILTIN_MODELS: Dict[str, ModelSpec] = {
 		display="4 Hydrogen Task",
 		description="4 Hydrogen 的 Task 模式：代为执行任务，需登录且在官网 Task 菜单可见",
 		aliases=("hydrogen-task", "4-hydrogen-task"),
+		needs_login=True,
+	),
+	"gemini-4-neon-task": ModelSpec(
+		name="gemini-4-neon-task",
+		hex_id=HEX_NEON_4,
+		mode=3,
+		feature=FEATURE_TASK,
+		capacity=2,
+		display="4 Neon Task",
+		description="4 Neon 的 Task 模式：代为执行任务，付费/Ultra 账号专属",
+		aliases=("neon-task", "4-neon-task"),
 		needs_login=True,
 	),
 	"gemini-4-carbon-task": ModelSpec(
@@ -285,6 +296,7 @@ for _key, _spec in BUILTIN_MODELS.items():
 #: 关键词兜底：客户端乱传模型名时按关键词挑一个，避免整条链路 500
 _KEYWORD_ROUTES: tuple = (
 	(("hydrogen", "flash", "fast"), "gemini-4-hydrogen"),
+	(("neon-task", "4-neon-task"), "gemini-4-neon-task"),
 	(("neon", "deeper"), "gemini-4-neon"),
 	(("carbon", "argon", "pro", "ultra", "reason"), "gemini-4-carbon"),
 	(("lite", "light", "mini"), "gemini-3.5-flash-lite"),
