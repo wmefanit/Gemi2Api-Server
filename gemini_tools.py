@@ -51,6 +51,14 @@ TOOL_CALL_ARG_KEYS = ("arguments", "parameters", "input", "args")
 #: 平铺兜底时要跳过的非参数键
 TOOL_CALL_META_KEYS = ("function", "type", "id", "thought")
 
+_RAW_TEXT_PREFIX_RE = re.compile(
+	r'^\{\s*(?:"(?P<name_key>' + "|".join(TOOL_CALL_NAME_KEYS) + r')"\s*:\s*"(?P<name>[^"\n]+)"\s*,\s*)?'
+	r'"(?P<arg_key>' + "|".join(TOOL_CALL_ARG_KEYS) + r')"\s*:\s*\{'
+	r'(?P<mid>[\s\S]{0,600}?)"(?P<field>command|content|input)"\s*:\s*"'
+)
+#: 原始正文的结束引号后面必须马上回到 JSON 结构（逗号或闭合括号）
+_RAW_TEXT_SUFFIX_RE = re.compile(r'^"(?:\s*[,}\]])')
+
 #: 从工具结果里抠退出码（Codex 的 shell 结果是一段带 "Process exited with code N" 的包装）
 _EXIT_CODE_RE = re.compile(r"exit(?:ed with|\s*code)?\s*(?:code\s*)?(\d+)", re.IGNORECASE)
 
@@ -697,6 +705,53 @@ def _decode_json_stream(text: str) -> Tuple[List[Dict[str, Any]], str]:
 	return objs, last_err
 
 
+def _recover_raw_text_tool_object(body: str) -> Optional[Dict[str, Any]]:
+	"""把「外壳明确、正文是未编码源码」的单个 tool_call 还原成 JSON 对象。
+
+	只认 ``name``（可缺省）+ 一个参数容器 + ``command``/``content``/``input`` 开头；
+	把正文做一次标准 JSON 字符串编码后，拼回原有的字段和闭合括号，再整体严格解码。
+	不猜正文里的引号、不删注释、不改源码，也不接受普通散文。
+	"""
+	s = body.strip()
+	match = _RAW_TEXT_PREFIX_RE.match(s)
+	if match is None:
+		return None
+	raw_value = s[match.end():]
+	# 结束引号后面必须立即回到 JSON 结构；中间的引号/``` 都算正文。
+	suffix_idx = -1
+	for idx in range(len(raw_value) - 1, -1, -1):
+		if raw_value[idx] == '"' and _RAW_TEXT_SUFFIX_RE.match(raw_value[idx:]):
+			suffix_idx = idx
+			break
+	if suffix_idx <= 0:
+		return None
+	content = raw_value[:suffix_idx]
+	if not content.strip():
+		return None
+
+	name_json = ""
+	name_key = match.group("name_key")
+	if name_key:
+		name_json = json.dumps({name_key: match.group("name").strip()}, ensure_ascii=False)[1:-1] + ","
+	arg_key = match.group("arg_key")
+	field = match.group("field")
+	mid = match.group("mid").strip()
+	mid_json = mid if mid.endswith(",") else (mid + "," if mid else "")
+	encoded = json.dumps(content, ensure_ascii=False)[1:-1]
+	suffix = raw_value[suffix_idx + 1:].strip()
+	rebuilt = "{" + name_json + '"' + arg_key + '":{' + mid_json + '"' + field + '":"' + encoded + '"' + suffix
+	try:
+		value = json.loads(rebuilt)
+	except (json.JSONDecodeError, ValueError):
+		return None
+	if not isinstance(value, dict) or not tool_call_name(value):
+		return None
+	args = next((value.get(key) for key in TOOL_CALL_ARG_KEYS if key in value), None)
+	if not _args_object(args):
+		return None
+	return value
+
+
 def _decode_tool_objects(raw_body: str) -> Tuple[Optional[List[Dict[str, Any]]], str]:
 	"""尽可能宽松地从围栏文本解出工具调用对象列表，失败时返回 (None, 诊断信息)。"""
 	body = (raw_body or "").strip()
@@ -767,6 +822,10 @@ def _decode_tool_objects(raw_body: str) -> Tuple[Optional[List[Dict[str, Any]]],
 		if err:
 			errors.append(f"{label}: {err}")
 
+	recovered = _recover_raw_text_tool_object(body)
+	if recovered:
+		return [recovered], ""
+	errors.append("raw_text_shell: no recognizable raw-text tool shell")
 	return None, "; ".join(errors)
 
 
@@ -811,8 +870,12 @@ def tool_fence_end(text: str, final: bool) -> Tuple[int, int, bool]:
 			cand = text.find(TOOL_FENCE_CLOSE, scan, search_limit)
 			if cand < 0:
 				break
-			objs, _ = _decode_tool_objects(text[:cand])
-			if objs:
+			# 严格解码出的完整 JSON 优先；若整段只是未编码源码，宁可继续找
+			# 后面的闭合围栏，也不要被 quote_repaired 截出一个半截命令。
+			objs, _ = _decode_json_stream(text[:cand].strip())
+			if _named_tool_objects(objs):
+				return cand, cand + len(TOOL_FENCE_CLOSE), True
+			if _recover_raw_text_tool_object(text[:cand]):
 				return cand, cand + len(TOOL_FENCE_CLOSE), True
 			scan = cand + len(TOOL_FENCE_CLOSE)
 

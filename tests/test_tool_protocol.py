@@ -352,6 +352,34 @@ def test_parse_unescaped_quotes_comments_hex_and_missing_outer_brace():
 	assert "\\x00" in args["content"]
 
 
+def test_recover_raw_command_text_with_unescaped_quotes_and_nested_fences():
+	"""脚本正文没做 JSON 编码、且内含 ``` 时，仍按最后一个闭合围栏原样恢复。"""
+	command = (
+		"python3 - << 'EOF'\n"
+		'import os\nbase = os.environ["PAPERCLIP_API_URL"].rstrip("/")\n'
+		'print("```bash\n" + base + "\n```")\n'
+		'EOF'
+	)
+	fence = '```tool_call\n{"name": "bash", "arguments": {"command": "' + command + '"}}\n```'
+	clean, calls, failures = gt.parse_tool_calls_with_diagnostics(fence)
+	assert clean == ""
+	assert failures == []
+	assert len(calls) == 1
+	assert calls[0]["function"]["name"] == "bash"
+	assert json.loads(calls[0]["function"]["arguments"]) == {"command": command}
+
+def test_raw_command_recovery_rejects_prose_and_keeps_valid_json():
+	"""散文不匹配工具外壳；合法 JSON 仍走常规解码，不进入原始正文兜底。"""
+	prose = '```tool_call\n这是说明文字，不是工具调用\n```'
+	_clean, calls, failures = gt.parse_tool_calls_with_diagnostics(prose)
+	assert calls == []
+	assert len(failures) == 1
+	valid = '```tool_call\n' + json.dumps({"name": "run_command", "arguments": {"command": 'echo "ok"'}}) + '\n```'
+	_clean, calls, failures = gt.parse_tool_calls_with_diagnostics(valid)
+	assert failures == []
+	assert json.loads(calls[0]["function"]["arguments"]) == {"command": 'echo "ok"'}
+
+
 def test_replay_all_unparsed_tool_call_logs():
 	"""回放本地记录的所有真实 tool_call 解析失败样例，确保无回归。"""
 	from pathlib import Path
